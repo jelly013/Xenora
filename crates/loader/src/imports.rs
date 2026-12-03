@@ -7,7 +7,7 @@
 //! guest services without exposing raw host function pointers.
 
 use crate::cpu::{CpuState, ExitReason, Register};
-use crate::import_table::{ImportName, ImportTableError, MAX_NAME_LEN, parse_imports};
+use crate::import_table::{ImportKind, ImportName, ImportTableError, MAX_NAME_LEN, parse_imports};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::ParsedPe;
 use std::collections::HashMap;
@@ -43,6 +43,11 @@ impl std::error::Error for ImportError {}
 /// Why a service could not be added to the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistryError {
+    /// The module identity was reserved for a provisioned guest image.
+    ImageProviderSelected {
+        module: String,
+        symbol: String,
+    },
     /// The key already names a different service.
     Duplicate {
         module: String,
@@ -62,6 +67,11 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (problem, module, symbol) = match self {
+            Self::ImageProviderSelected { module, symbol } => (
+                "is owned by a selected guest image provider",
+                module,
+                symbol,
+            ),
             Self::Duplicate { module, symbol } => ("is already registered", module, symbol),
             Self::UnknownTarget { module, symbol } => ("is not registered", module, symbol),
             Self::InvalidName { module, symbol } => ("is not a valid name", module, symbol),
@@ -133,6 +143,35 @@ pub type ServiceHandler = Box<
     dyn Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason> + Send + Sync,
 >;
 
+/// The guest-visible value written for one import slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotBinding {
+    /// A dispatch trampoline the engine intercepts before execution.
+    Function {
+        trampoline: u64,
+        service_index: usize,
+    },
+    /// The address of a service-owned variable cell.
+    Data { address: u64, service_index: usize },
+}
+
+impl SlotBinding {
+    /// The eight-byte value stored in the import slot.
+    pub fn address(self) -> u64 {
+        match self {
+            Self::Function { trampoline, .. } => trampoline,
+            Self::Data { address, .. } => address,
+        }
+    }
+}
+
+/// Provider of the guest address of a data import's variable cell. The CRT
+/// variables live behind the same state the modern accessors use, so the
+/// provider allocates or finds the cell through it; the address is stable
+/// once handed out, and the cell's content can still change as the CRT
+/// startup runs.
+pub type DataProvider = Box<dyn Fn(&mut GuestMemory) -> Result<u64, MemoryError> + Send + Sync>;
+
 /// Scope of a registered handler's implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceStatus {
@@ -151,12 +190,104 @@ impl ServiceStatus {
     }
 }
 
+/// Why an import was recorded as a diagnostic. This reports unsupported
+/// contracts; it is deliberately not a service status and never contributes to
+/// implemented-service coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportDiagnosticStatus {
+    /// No binding exists for the exact import key.
+    Missing,
+    /// An explicitly registered unsupported service was invoked. Its own
+    /// handler still decides the guest result; no value is synthesized here.
+    UnsupportedStub,
+}
+
+impl ImportDiagnosticStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::UnsupportedStub => "unsupported-stub",
+        }
+    }
+}
+
+/// One structured import diagnostic, recorded separately from the service
+/// registry so coverage accounting stays independent of observed failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDiagnostic {
+    /// Requested module spelling, exactly as written in the import descriptor.
+    pub module: String,
+    /// Requested symbol display: a name or an `Ordinal#n` spelling.
+    pub symbol: String,
+    /// Whether the request was a name or an ordinal.
+    pub kind: ImportKind,
+    /// Owning image file name when the consuming image is known. A standalone
+    /// PE has no package identity, so this is `None` in that path.
+    pub image: Option<String>,
+    /// Import address table RVA when the entry came from a PE import table.
+    pub iat_rva: Option<u32>,
+    /// Why the import was recorded.
+    pub status: ImportDiagnosticStatus,
+}
+
+/// Shareable log of structured import diagnostics. A caller can keep a handle
+/// while moving the registry into startup, then read what the loader observed.
+#[derive(Clone, Default)]
+pub struct ImportDiagnosticLog(Arc<Mutex<Vec<ImportDiagnostic>>>);
+
+impl ImportDiagnosticLog {
+    /// Snapshot the recorded diagnostics in observation order.
+    pub fn snapshot(&self) -> Vec<ImportDiagnostic> {
+        self.0.lock().expect("import diagnostics").clone()
+    }
+
+    /// Remove recorded diagnostics; registrations are unaffected.
+    pub fn clear(&self) {
+        self.0.lock().expect("import diagnostics").clear();
+    }
+
+    fn record(&self, diagnostic: ImportDiagnostic) {
+        self.0.lock().expect("import diagnostics").push(diagnostic);
+    }
+}
+
 /// Registration entry for an imported symbol.
 pub struct ServiceDescriptor {
     pub module: String,
+    /// Display form of the canonical symbol. Use [`Self::kind`] together with
+    /// this field for identity: a name spelled `Ordinal#7` and ordinal 7 have
+    /// the same display form but are different imports.
     pub symbol: String,
+    /// Whether the canonical registration key is a symbolic name or an ordinal.
+    pub kind: ImportKind,
     pub handler: ServiceHandler,
     pub status: ServiceStatus,
+    /// Whether the status came from an explicit status argument or a later
+    /// [`ImportRegistry::set_status`] call. [`ImportRegistry::register`] uses
+    /// `implemented` as its default and leaves this false so audits can tell
+    /// that default apart from a reviewed status.
+    pub status_explicit: bool,
+    /// Whether binding writes the address of a data cell rather than a dispatch
+    /// trampoline. This metadata does not change how a function is dispatched.
+    pub data_import: bool,
+    /// Whether dispatch hands control flow to the service instead of returning
+    /// through the ordinary Win64 nonvolatile-register contract.
+    pub context_service: bool,
+}
+
+impl ServiceDescriptor {
+    /// Reconstruct the exact typed canonical import key for this descriptor.
+    pub fn import_name(&self) -> ImportName {
+        match self.kind {
+            ImportKind::Name => ImportName::Name(self.symbol.clone()),
+            ImportKind::Ordinal => ImportName::Ordinal(
+                self.symbol
+                    .strip_prefix("Ordinal#")
+                    .and_then(|digits| digits.parse::<u16>().ok())
+                    .expect("ordinal descriptor symbol"),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -215,18 +346,12 @@ fn callback_depth(memory: &GuestMemory, teb: u64) -> usize {
         .count()
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GuestCallback {
     pub(crate) entry: u64,
     pub(crate) context: u64,
     pub(crate) cancelled: bool,
-    /// Optional host continuation after the guest callback returns. Used by
-    /// queued `XAsyncRun` so work can update status and schedule completion.
-    pub(crate) task: Option<Arc<Mutex<Box<dyn CallbackTask>>>>,
 }
-
-type CallbackDispatch = Box<
-    dyn Fn(&Win64Args, &GuestMemory) -> Result<Option<GuestCallback>, ExitReason> + Send + Sync,
->;
 
 /// What a callback-driven service does next.
 pub(crate) enum CallbackStep {
@@ -284,18 +409,29 @@ pub(crate) struct CallbackFrame {
 
 /// Registry for resolving and binding import symbols to guest trampoline VAs.
 pub struct ImportRegistry {
+    image_providers: std::collections::BTreeSet<String>,
     /// Set by the standard services so a call can end the caller's turn.
     pub(crate) hooks: Option<Arc<crate::services::threads::SchedulerHooks>>,
     // (lower-case module, name) -> service index. Symbol names keep their case.
     services: HashMap<(String, ImportName), usize>,
     handlers: Vec<ServiceDescriptor>,
-    callback_dispatchers: HashMap<usize, CallbackDispatch>,
     callback_tasks: HashMap<usize, TaskStart>,
     /// Services that set the whole CPU state themselves, such as exception
     /// dispatch entering a guest handler or installing an unwind target.
     context_services: std::collections::HashSet<usize>,
+    /// Services that are data objects, not functions: binding writes the
+    /// variable cell's address into the IAT slot instead of a trampoline.
+    data_providers: HashMap<usize, DataProvider>,
     dynamic_trampolines: DynamicTrampolines,
     trampoline_to_service: HashMap<u64, usize>, // Trampoline VA -> service_index
+    /// Module identity/export catalog owned by this service registry. Kernel32
+    /// initializes its built-in portion during service registration; the
+    /// dynamic half is crate-internal and per registry, not process-global.
+    pub(crate) module_catalog: crate::services::modules::ModuleCatalog,
+    /// Structured import diagnostics observed through this registry. Kept
+    /// separate from `handlers` so an observed failure never counts as a
+    /// registered or implemented service.
+    diagnostics: ImportDiagnosticLog,
 }
 
 impl Default for ImportRegistry {
@@ -307,15 +443,75 @@ impl Default for ImportRegistry {
 impl ImportRegistry {
     pub fn new() -> Self {
         Self {
+            image_providers: Default::default(),
             hooks: None,
             services: HashMap::new(),
             handlers: Vec::new(),
-            callback_dispatchers: HashMap::new(),
             callback_tasks: HashMap::new(),
             context_services: Default::default(),
+            data_providers: HashMap::new(),
             trampoline_to_service: HashMap::new(),
             dynamic_trampolines: DynamicTrampolines::default(),
+            module_catalog: crate::services::modules::ModuleCatalog::default(),
+            diagnostics: ImportDiagnosticLog::default(),
         }
+    }
+
+    /// Construct a registry with explicit guest-image ownership.
+    ///
+    /// Reservations must be chosen before host service registration,
+    /// module catalog construction, or import binding. The caller must
+    /// still admit the actual image into the provisioned module store.
+    pub fn with_image_providers(
+        modules: &[&str],
+    ) -> Result<Self, crate::module_graph::FileNameError> {
+        let mut registry = Self::new();
+
+        for module in modules {
+            crate::module_graph::validate_file_name(module)?;
+            registry.image_providers.insert(module.to_ascii_lowercase());
+        }
+
+        Ok(registry)
+    }
+
+    pub fn is_image_provider(&self, module: &str) -> bool {
+        self.image_providers.contains(&module.to_ascii_lowercase())
+    }
+
+    fn check_provider(&self, module: &str, name: &ImportName) -> Result<(), RegistryError> {
+        if self.is_image_provider(module) {
+            return Err(RegistryError::ImageProviderSelected {
+                module: module.to_owned(),
+                symbol: name.to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn record_diagnostic(&self, diagnostic: ImportDiagnostic) {
+        self.diagnostics.record(diagnostic);
+    }
+
+    /// Snapshot of structured import diagnostics recorded by this registry, in
+    /// observation order. Missing imports are recorded at binding time; an
+    /// explicitly registered unsupported service is recorded when invoked.
+    /// Diagnostics are not service registrations and do not change binding.
+    pub fn diagnostics(&self) -> Vec<ImportDiagnostic> {
+        self.diagnostics.snapshot()
+    }
+
+    /// Shareable handle to the same diagnostics. Keep it before moving the
+    /// registry into startup to inspect what the loader observed afterwards.
+    pub fn diagnostic_log(&self) -> ImportDiagnosticLog {
+        self.diagnostics.clone()
+    }
+
+    /// Remove previously recorded diagnostics. A later binding attempt starts
+    /// with a clean observation log; service registrations are unaffected.
+    pub fn clear_diagnostics(&self) {
+        self.diagnostics.clear();
     }
 
     /// The one lookup used by binding, inspection and reports. Module names
@@ -396,7 +592,15 @@ impl ImportRegistry {
         self.service_index(module, symbol).is_some()
     }
 
+    /// Check whether an exact typed import key has a binding. Unlike
+    /// [`Self::has_binding`], this preserves the distinction between an ordinal
+    /// and a named export that happens to be spelled like an ordinal.
+    pub fn has_binding_key(&self, module: &str, name: &ImportName) -> bool {
+        self.index(module, name).is_some()
+    }
+
     /// Register a host-provided guest service under a name or an ordinal.
+    /// The caller passes a status explicitly, so it is marked as such.
     pub fn try_register(
         &mut self,
         module: &str,
@@ -404,7 +608,19 @@ impl ImportRegistry {
         status: ServiceStatus,
         handler: ServiceHandler,
     ) -> Result<(), RegistryError> {
+        self.try_register_inner(module, name, status, true, handler)
+    }
+
+    fn try_register_inner(
+        &mut self,
+        module: &str,
+        name: ImportName,
+        status: ServiceStatus,
+        status_explicit: bool,
+        handler: ServiceHandler,
+    ) -> Result<(), RegistryError> {
         Self::check_key(module, &name)?;
+        self.check_provider(module, &name)?;
         let key = (module.to_ascii_lowercase(), name);
         if self.services.contains_key(&key) {
             return Err(RegistryError::Duplicate {
@@ -416,14 +632,22 @@ impl ImportRegistry {
         self.handlers.push(ServiceDescriptor {
             module: key.0.clone(),
             symbol: key.1.to_string(),
+            kind: key.1.kind(),
             handler,
             status,
+            status_explicit,
+            data_import: false,
+            context_service: false,
         });
         self.services.insert(key, index);
         Ok(())
     }
 
     /// Register a named service.
+    ///
+    /// The status defaults to `implemented` and is marked as implicit. Use
+    /// [`Self::register_with_status`] or [`Self::set_status`] to record a
+    /// reviewed status.
     ///
     /// # Panics
     ///
@@ -436,13 +660,67 @@ impl ImportRegistry {
             + Sync
             + 'static,
     {
-        self.register_with_status(module, symbol, ServiceStatus::Implemented, handler);
+        self.register_inner(module, symbol, ServiceStatus::Implemented, false, handler);
+    }
+
+    fn register_inner<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        status_explicit: bool,
+        handler: F,
+    ) where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let name = ImportName::Name(symbol.to_owned());
+        if let Err(error) =
+            self.try_register_inner(module, name, status, status_explicit, Box::new(handler))
+        {
+            panic!("{error}");
+        }
     }
 
     /// Describe the canonical binding behind an import without calling it.
     pub fn binding(&self, module: &str, symbol: &str) -> Option<&ServiceDescriptor> {
         self.service_index(module, symbol)
             .map(|index| &self.handlers[index])
+    }
+
+    /// Resolve an exact typed import key to its service descriptor.
+    pub fn binding_key(&self, module: &str, name: &ImportName) -> Option<&ServiceDescriptor> {
+        self.index(module, name).map(|index| &self.handlers[index])
+    }
+
+    /// Service index of one resolution key, for runtime callers that bind
+    /// through the shared dynamic-trampoline table instead of the registry.
+    pub(crate) fn resolution_index(&self, module: &str, name: &ImportName) -> Option<usize> {
+        self.index(module, name)
+    }
+
+    /// Test support: invoke the start closure of a callback-task service
+    /// directly. Production dispatch goes through the frame machinery in
+    /// [`ImportRegistry::dispatch`], which needs a guest stack; unit tests of
+    /// service semantics only need the closure itself.
+    #[cfg(test)]
+    pub(crate) fn start_callback_task(
+        &self,
+        module: &str,
+        name: &ImportName,
+        args: &Win64Args,
+        teb: u64,
+        memory: &mut GuestMemory,
+        scratch: u64,
+    ) -> Result<CallbackStart, ExitReason> {
+        let index = self.index(module, name).expect("callback task service");
+        let start = self
+            .callback_tasks
+            .get(&index)
+            .expect("registered callback task");
+        start(args, teb, memory, scratch)
     }
 
     /// Iterate all canonical registered (module, symbol, status) tuples.
@@ -453,6 +731,24 @@ impl ImportRegistry {
         self.handlers
             .iter()
             .map(|d| (d.module.as_str(), d.symbol.as_str(), d.status))
+    }
+
+    /// Iterate every canonical service descriptor exactly once. Unlike
+    /// [`Self::iter_registered`], this exposes the descriptor's metadata, including
+    /// whether its status was explicit.
+    pub fn iter_service_descriptors(&self) -> impl Iterator<Item = &ServiceDescriptor> {
+        self.handlers.iter()
+    }
+
+    /// Iterate every key that can resolve an import: canonical keys, named
+    /// cross-module aliases, same-module aliases and ordinal aliases. The
+    /// descriptor is the canonical service the key resolves to.
+    pub fn iter_resolution_keys(
+        &self,
+    ) -> impl Iterator<Item = (&str, &ImportName, &ServiceDescriptor)> {
+        self.services
+            .iter()
+            .map(|((module, name), &index)| (module.as_str(), name, &self.handlers[index]))
     }
 
     /// Return (alias_module_lowercase, symbol) pairs that resolve to a canonical handler
@@ -482,6 +778,7 @@ impl ImportRegistry {
             .service_index(module, symbol)
             .expect("registered service");
         self.handlers[index].status = status;
+        self.handlers[index].status_explicit = true;
     }
 
     /// Register a named service with an explicit implementation status.
@@ -541,6 +838,7 @@ impl ImportRegistry {
         key: ImportName,
     ) -> Result<(), RegistryError> {
         Self::check_key(module, &key)?;
+        self.check_provider(module, &key)?;
         let index =
             self.service_index(target, symbol)
                 .ok_or_else(|| RegistryError::UnknownTarget {
@@ -561,6 +859,77 @@ impl ImportRegistry {
         }
     }
 
+    /// Register a data import: a symbol the exporting module documents as a
+    /// variable, not a function. The IAT slot of a bound image then holds the
+    /// variable cell's guest address, as it does on Windows. The registered
+    /// handler exists only so inspection and reports resolve the symbol like
+    /// any other; nothing ever calls it, because the slot is not a trampoline,
+    /// and it stops the guest as a runtime-limit fault if somehow reached.
+    pub(crate) fn register_data(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        provider: impl Fn(&mut GuestMemory) -> Result<u64, MemoryError> + Send + Sync + 'static,
+    ) {
+        self.register_with_status(module, symbol, status, |_, _, _| {
+            Err(ExitReason::IllegalInstruction(0xff))
+        });
+        let index = self
+            .service_index(module, symbol)
+            .expect("registered data service");
+        self.handlers[index].data_import = true;
+        self.data_providers.insert(index, Box::new(provider));
+    }
+
+    /// Bind one import slot to the service registered for `module` and `name`.
+    ///
+    /// This is the single-slot form used by the multi-module startup path,
+    /// where in-package exports and host services share one image's import
+    /// table. Resolution and the guest memory write happen together: an
+    /// unresolved key or an unmapped slot changes nothing. Data imports write
+    /// the provider's variable-cell address instead of a dispatch trampoline.
+    pub fn bind_slot(
+        &mut self,
+        module: &str,
+        name: &ImportName,
+        slot_address: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<SlotBinding, ImportError> {
+        let Some(index) = self.index(module, name) else {
+            self.record_diagnostic(ImportDiagnostic {
+                module: module.to_owned(),
+                symbol: name.to_string(),
+                kind: name.kind(),
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::Missing,
+            });
+            return Err(ImportError::UnresolvedImport {
+                module: module.to_owned(),
+                symbol: name.to_string(),
+            });
+        };
+        // The loader writes slots regardless of page permissions, so only
+        // mapping is checked here.
+        memory.read_u64_bypass(slot_address)?;
+        if let Some(provider) = self.data_providers.get(&index) {
+            let cell = provider(memory)?;
+            memory.write_u64_bypass(slot_address, cell)?;
+            return Ok(SlotBinding::Data {
+                address: cell,
+                service_index: index,
+            });
+        }
+        let trampoline = IMPORT_TRAMPOLINE_BASE_VA + (index as u64) * IMPORT_TRAMPOLINE_STRIDE;
+        memory.write_u64_bypass(slot_address, trampoline)?;
+        self.trampoline_to_service.insert(trampoline, index);
+        Ok(SlotBinding::Function {
+            trampoline,
+            service_index: index,
+        })
+    }
+
     /// Bind the PE's Import Address Table (IAT) in guest memory to synthetic trampoline VAs.
     pub fn bind_imports(
         &mut self,
@@ -569,10 +938,10 @@ impl ImportRegistry {
         loaded_base: u64,
         memory: &mut GuestMemory,
     ) -> Result<usize, ImportError> {
-        let Some(directory) = find_import_directory(bytes) else {
+        let Some((rva, size)) = find_import_directory(bytes) else {
             return Ok(0);
         };
-        let (entries, error) = parse_imports(bytes, directory, |rva| pe.rva_to_file_offset(rva));
+        let (entries, error) = parse_imports(bytes, rva, size, |rva| pe.rva_to_file_offset(rva));
         if let Some(error) = error {
             return Err(ImportError::Table(error));
         }
@@ -580,44 +949,32 @@ impl ImportRegistry {
         // Resolve everything first: a refused image must leave memory unbound.
         let mut slots = Vec::with_capacity(entries.len());
         for entry in entries {
-            let Some(index) = self.index(&entry.module, &entry.name) else {
+            if self.index(&entry.module, &entry.name).is_none() {
+                self.record_diagnostic(ImportDiagnostic {
+                    module: entry.module.clone(),
+                    symbol: entry.name.to_string(),
+                    kind: entry.name.kind(),
+                    image: None,
+                    iat_rva: Some(entry.iat_rva),
+                    status: ImportDiagnosticStatus::Missing,
+                });
                 return Err(ImportError::UnresolvedImport {
                     module: entry.module,
                     symbol: entry.name.to_string(),
                 });
-            };
+            }
             let address = loaded_base
                 .checked_add(u64::from(entry.iat_rva))
                 .ok_or(MemoryError::Overflow)?;
             // The loader writes slots regardless of page permissions, so only
             // mapping is checked here.
             memory.read_u64_bypass(address)?;
-            slots.push((address, index));
+            slots.push((address, entry.module, entry.name));
         }
-        for &(address, index) in &slots {
-            let trampoline = IMPORT_TRAMPOLINE_BASE_VA + (index as u64) * IMPORT_TRAMPOLINE_STRIDE;
-            memory.write_u64_bypass(address, trampoline)?;
-            self.trampoline_to_service.insert(trampoline, index);
+        for (address, module, name) in &slots {
+            self.bind_slot(module, name, *address, memory)?;
         }
         Ok(slots.len())
-    }
-
-    pub(crate) fn register_callback_dispatch(
-        &mut self,
-        module: &str,
-        symbol: &str,
-        handler: impl Fn(&Win64Args, &GuestMemory) -> Result<Option<GuestCallback>, ExitReason>
-        + Send
-        + Sync
-        + 'static,
-    ) {
-        self.register_with_status(module, symbol, ServiceStatus::Partial, |_, _, _| {
-            Err(ExitReason::IllegalInstruction(0xff))
-        });
-        let index = self
-            .service_index(module, symbol)
-            .expect("registered dispatcher");
-        self.callback_dispatchers.insert(index, Box::new(handler));
     }
 
     /// Register a service that may call guest code before returning. `start`
@@ -633,9 +990,32 @@ impl ImportRegistry {
         + Sync
         + 'static,
     ) {
-        self.register_with_status(module, symbol, status, |_, _, _| {
-            Err(ExitReason::IllegalInstruction(0xff))
-        });
+        self.register_callback_task_with_handler(
+            module,
+            symbol,
+            status,
+            |_, _, _| Err(ExitReason::IllegalInstruction(0xff)),
+            start,
+        );
+    }
+
+    /// A callback task with a direct host handler for invocations that need
+    /// no guest callback. Engine execution always uses the task start.
+    pub(crate) fn register_callback_task_with_handler(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: impl Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason>
+        + Send
+        + Sync
+        + 'static,
+        start: impl Fn(&Win64Args, u64, &mut GuestMemory, u64) -> Result<CallbackStart, ExitReason>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.register_with_status(module, symbol, status, handler);
         let index = self
             .service_index(module, symbol)
             .expect("registered callback task");
@@ -651,6 +1031,23 @@ impl ImportRegistry {
         status: ServiceStatus,
         handler: fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>,
     ) {
+        self.register_context_service_with(module, symbol, status, handler);
+    }
+
+    /// Register a context service whose handler captures per-registry state,
+    /// such as the trampoline addresses of helper services.
+    pub(crate) fn register_context_service_with<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: F,
+    ) where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
         self.register_with_status(module, symbol, status, move |args, cpu, memory| {
             handler(args, cpu, memory).map(|()| 0)
         });
@@ -658,10 +1055,12 @@ impl ImportRegistry {
             .service_index(module, symbol)
             .expect("registered context service");
         self.context_services.insert(index);
+        self.handlers[index].context_service = true;
     }
 
     /// Enter a guest callback from the task frame whose return slot is `slot`.
     fn enter_task_callback(
+        &self,
         cpu: &mut CpuState,
         memory: &mut GuestMemory,
         frame: CallbackFrame,
@@ -675,9 +1074,21 @@ impl ImportRegistry {
         {
             return Err(ExitReason::ServiceAbiViolation);
         }
-        memory
-            .fetch_instruction_byte(entry)
-            .map_err(ExitReason::MemoryFault)?;
+        // A callback entry can be an imported function's resolved address:
+        // the mingw runtime registers WSACleanup through `_onexit` this way
+        // after WSAStartup, which is valid on Windows because the pointer
+        // the import address table holds is the callable function. Service
+        // trampolines are synthetic and have no guest bytes to pre-flight;
+        // the dispatcher recognizes them when execution reaches them. Any
+        // other entry must be backed by guest memory, exactly as jumping to
+        // unmapped memory faults on Windows.
+        let trampoline = self.trampoline_to_service.contains_key(&entry)
+            || self.dynamic_trampolines.get(entry).is_some();
+        if !trampoline {
+            memory
+                .fetch_instruction_byte(entry)
+                .map_err(ExitReason::MemoryFault)?;
+        }
         memory
             .write_u64(slot, CALLBACK_RETURN)
             .map_err(ExitReason::MemoryFault)?;
@@ -699,6 +1110,11 @@ impl ImportRegistry {
             || rip == ENTRY_RETURN
             || rip == crate::exceptions::EXCEPTION_RETURN
             || rip == crate::exceptions::SCOPE_RETURN
+            || rip == crate::exceptions::FILTER_RETURN
+            || rip == crate::exceptions::EH3_RETURN
+            || rip == crate::exceptions::EH3_CATCH
+            || rip == crate::tls::TLS_CALLBACK_RETURN
+            || rip == crate::services::threads::THREAD_RETURN
             || self.trampoline_to_service.contains_key(&rip)
             || self.dynamic_trampolines.get(rip).is_some()
     }
@@ -720,6 +1136,21 @@ impl ImportRegistry {
             else {
                 return Err(exit);
             };
+            if self.callback_tasks.contains_key(&index) {
+                // RET popped the root return slot. Restore the Win64 call
+                // frame so a callback-driven ExitProcess can use the same
+                // dispatch path as an explicit guest call.
+                let rsp = cpu
+                    .get(Register::Rsp)
+                    .checked_sub(8)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                memory
+                    .write_u64(rsp, ENTRY_RETURN)
+                    .map_err(ExitReason::MemoryFault)?;
+                cpu.set(Register::Rsp, rsp);
+                cpu.set(Register::Rcx, u64::from(status));
+                return self.dispatch_service(index, cpu, memory);
+            }
             let mut args = Win64Args::new(cpu);
             args.rcx = u64::from(status);
             return Err((self.handlers[index].handler)(&args, cpu, memory)
@@ -731,6 +1162,19 @@ impl ImportRegistry {
         }
         if rip == crate::exceptions::SCOPE_RETURN {
             return crate::exceptions::scope_resume(cpu, memory);
+        }
+        if rip == crate::exceptions::FILTER_RETURN {
+            return crate::exceptions::filter_resume(cpu, memory);
+        }
+        if rip == crate::exceptions::EH3_RETURN {
+            return crate::exceptions::eh3_resume(cpu, memory);
+        }
+        if rip == crate::exceptions::EH3_CATCH {
+            return crate::exceptions::eh3_catch(cpu, memory);
+        }
+        if rip == crate::tls::TLS_CALLBACK_RETURN || rip == crate::services::threads::THREAD_RETURN
+        {
+            return Err(ExitReason::CallbackReturned);
         }
         if rip == CALLBACK_RETURN {
             let key = (cpu.gs_base, cpu.get(Register::Rsp));
@@ -754,7 +1198,7 @@ impl ImportRegistry {
             return match step {
                 CallbackStep::Call { entry, args } => {
                     let slot = key.1 - 8;
-                    Self::enter_task_callback(cpu, memory, frame, slot, entry, args)
+                    self.enter_task_callback(cpu, memory, frame, slot, entry, args)
                 }
                 CallbackStep::Return(value) => {
                     cpu.set(Register::Rax, value);
@@ -770,8 +1214,42 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
+        if std::env::var_os("XENORA_SERVICE_TRACE").is_some() {
+            let descriptor = &self.handlers[service_idx];
+            eprintln!(
+                "[service-enter] module={} symbol={:?} status={:?}",
+                descriptor.module, descriptor.symbol, descriptor.status,
+            );
+            let result = self.dispatch_service(service_idx, cpu, memory);
+            eprintln!(
+                "[service-leave] result={result:?} rax={:#x}",
+                cpu.get(Register::Rax),
+            );
+            return result;
+        }
+        self.dispatch_service(service_idx, cpu, memory)
+    }
 
+    fn dispatch_service(
+        &self,
+        service_idx: usize,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+    ) -> Result<(), ExitReason> {
         let descriptor = &self.handlers[service_idx];
+        if descriptor.status == ServiceStatus::Stub && descriptor.status_explicit {
+            // Record the invocation without changing the call: the registered
+            // handler still decides whether to refuse, and no return value is
+            // synthesized for a contract we do not implement.
+            self.record_diagnostic(ImportDiagnostic {
+                module: descriptor.module.clone(),
+                symbol: descriptor.symbol.clone(),
+                kind: descriptor.kind,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::UnsupportedStub,
+            });
+        }
 
         // Read the return address first, so a call that cannot return has no effect.
         let rsp = cpu.get(Register::Rsp);
@@ -808,44 +1286,9 @@ impl ImportRegistry {
                         task: Some(Arc::new(Mutex::new(task))),
                         after,
                     };
-                    Self::enter_task_callback(cpu, memory, frame, slot, entry, args)?;
+                    self.enter_task_callback(cpu, memory, frame, slot, entry, args)?;
                 }
             }
-            return Ok(());
-        }
-        if let Some(dispatcher) = self.callback_dispatchers.get(&service_idx) {
-            let key = (cpu.gs_base, after);
-            if callback_depth(memory, cpu.gs_base) >= MAX_CALLBACK_DEPTH
-                || memory.callback_frames.contains_key(&key)
-            {
-                return Err(ExitReason::ServiceAbiViolation);
-            }
-            memory
-                .check_write(rsp, 8)
-                .map_err(ExitReason::MemoryFault)?;
-            if let Some(callback) = dispatcher(&args, memory)? {
-                memory
-                    .write_u64(rsp, CALLBACK_RETURN)
-                    .map_err(ExitReason::MemoryFault)?;
-                let mut preserved = preserved;
-                preserved.gpr[4] = after;
-                memory.callback_frames.insert(
-                    key,
-                    CallbackFrame {
-                        resume: ret_addr,
-                        preserved,
-                        task: callback.task,
-                        after,
-                    },
-                );
-                cpu.set(Register::Rcx, callback.context);
-                cpu.set(Register::Rdx, u64::from(callback.cancelled));
-                cpu.rip = callback.entry;
-                return Ok(());
-            }
-            cpu.set(Register::Rax, 0);
-            cpu.set(Register::Rsp, after);
-            cpu.rip = ret_addr;
             return Ok(());
         }
         let value = (descriptor.handler)(&args, cpu, memory)?;
@@ -887,20 +1330,20 @@ impl Nonvolatile {
     }
 }
 
-/// RVA of the import directory, if the image has one.
-pub(crate) fn find_import_directory(bytes: &[u8]) -> Option<u32> {
+/// RVA and size of the import directory, if the image has one.
+pub(crate) fn find_import_directory(bytes: &[u8]) -> Option<(u32, u32)> {
     let field = |offset: usize, len: usize| bytes.get(offset..offset.checked_add(len)?);
     let u32_at = |offset| Some(u32::from_le_bytes(field(offset, 4)?.try_into().ok()?));
     let coff = (u32_at(0x3C)? as usize).checked_add(4)?;
     let optional = coff.checked_add(20)?;
     let optional_len = u16::from_le_bytes(field(coff + 16, 2)?.try_into().ok()?);
     // The import directory is data directory 1, at offset 120.
-    if optional_len < 128 {
+    if optional_len < 128 || u32_at(optional.checked_add(108)?)? < 2 {
         return None;
     }
     let rva = u32_at(optional.checked_add(120)?)?;
     let size = u32_at(optional.checked_add(124)?)?;
-    (rva != 0 && size != 0).then_some(rva)
+    (rva != 0).then_some((rva, size))
 }
 
 #[cfg(test)]
@@ -949,5 +1392,339 @@ mod tests {
         );
         args.rsp = u64::MAX - 39;
         assert_eq!(args.get(4, &memory), Err(MemoryError::Overflow));
+    }
+
+    #[test]
+    fn service_status_explicitness_is_tracked_without_changing_the_status() {
+        let mut registry = ImportRegistry::new();
+        registry.register("kernel32.dll", "Defaulted", |_, _, _| Ok(0));
+        let defaulted = registry
+            .binding("KERNEL32.DLL", "Defaulted")
+            .expect("defaulted service");
+        assert_eq!(defaulted.status, ServiceStatus::Implemented);
+        assert!(!defaulted.status_explicit);
+
+        registry.set_status("kernel32.dll", "Defaulted", ServiceStatus::Implemented);
+        let reviewed = registry
+            .binding("kernel32.dll", "Defaulted")
+            .expect("reviewed service");
+        assert_eq!(reviewed.status, ServiceStatus::Implemented);
+        assert!(reviewed.status_explicit);
+
+        registry.register_with_status("kernel32.dll", "Stopped", ServiceStatus::Stub, |_, _, _| {
+            Ok(0)
+        });
+        assert!(
+            registry
+                .binding("kernel32.dll", "Stopped")
+                .expect("explicit service")
+                .status_explicit
+        );
+
+        registry
+            .try_register(
+                "xenora.dll",
+                ImportName::Name("Direct".to_owned()),
+                ServiceStatus::Partial,
+                Box::new(|_, _, _| Ok(0)),
+            )
+            .expect("direct registration");
+        assert!(
+            registry
+                .binding("xenora.dll", "Direct")
+                .expect("try_register service")
+                .status_explicit
+        );
+    }
+
+    #[test]
+    fn resolution_keys_cover_canonical_named_and_ordinal_bindings() {
+        let mut registry = ImportRegistry::new();
+        registry.register("kernel32.dll", "SyntheticExport", |_, _, _| Ok(0));
+        registry
+            .try_alias(
+                "api-ms-win-core-test-l1-1-0.dll",
+                "kernel32.dll",
+                "SyntheticExport",
+            )
+            .expect("named alias");
+        registry
+            .try_ordinal_alias("kernel32.dll", "SyntheticExport", 42)
+            .expect("ordinal alias");
+
+        let rows: Vec<(String, String, ImportKind, String, String, ImportKind)> = registry
+            .iter_resolution_keys()
+            .map(|(module, name, descriptor)| {
+                (
+                    module.to_owned(),
+                    name.to_string(),
+                    name.kind(),
+                    descriptor.module.clone(),
+                    descriptor.symbol.clone(),
+                    descriptor.kind,
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (module, symbol, kind) in [
+            ("kernel32.dll", "SyntheticExport", ImportKind::Name),
+            (
+                "api-ms-win-core-test-l1-1-0.dll",
+                "SyntheticExport",
+                ImportKind::Name,
+            ),
+            ("kernel32.dll", "Ordinal#42", ImportKind::Ordinal),
+        ] {
+            assert!(
+                rows.iter().any(|row| {
+                    row.0 == module
+                        && row.1 == symbol
+                        && row.2 == kind
+                        && row.3 == "kernel32.dll"
+                        && row.4 == "SyntheticExport"
+                        && row.5 == ImportKind::Name
+                }),
+                "missing resolution key {module}!{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_identity_distinguishes_a_name_spelled_like_an_ordinal() {
+        let mut registry = ImportRegistry::new();
+        registry.register("collision.dll", "Ordinal#7", |_, _, _| Ok(1));
+        registry
+            .try_register(
+                "collision.dll",
+                ImportName::Ordinal(7),
+                ServiceStatus::Partial,
+                Box::new(|_, _, _| Ok(2)),
+            )
+            .expect("ordinal registration");
+
+        let named = registry
+            .resolve("collision.dll", &ImportName::Name("Ordinal#7".into()))
+            .expect("named service");
+        let ordinal = registry
+            .resolve("collision.dll", &ImportName::Ordinal(7))
+            .expect("ordinal service");
+        assert!(!std::ptr::eq(named, ordinal));
+        assert_eq!(named.kind, ImportKind::Name);
+        assert_eq!(ordinal.kind, ImportKind::Ordinal);
+        assert_eq!(named.symbol, "Ordinal#7");
+        assert_eq!(ordinal.symbol, "Ordinal#7");
+
+        let identities: Vec<_> = registry
+            .iter_service_descriptors()
+            .map(|service| {
+                (
+                    service.module.as_str(),
+                    service.kind,
+                    service.symbol.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("collision.dll", ImportKind::Name, "Ordinal#7"),
+                ("collision.dll", ImportKind::Ordinal, "Ordinal#7"),
+            ]
+        );
+        let mut resolution_rows: Vec<_> = registry
+            .iter_resolution_keys()
+            .map(|(module, name, descriptor)| (module.to_owned(), name.clone(), descriptor.kind))
+            .collect();
+        resolution_rows.sort();
+        assert_eq!(
+            resolution_rows,
+            [
+                (
+                    "collision.dll".to_owned(),
+                    ImportName::Name("Ordinal#7".to_owned()),
+                    ImportKind::Name,
+                ),
+                (
+                    "collision.dll".to_owned(),
+                    ImportName::Ordinal(7),
+                    ImportKind::Ordinal,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_import_diagnostic_keeps_exact_key_and_kind() {
+        let mut registry = ImportRegistry::new();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x2000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let ordinal = ImportName::Ordinal(42);
+        let error = registry
+            .bind_slot("absent.dll", &ordinal, 0x2000, &mut memory)
+            .unwrap_err();
+        // Normal rejection is unchanged.
+        assert_eq!(
+            error,
+            ImportError::UnresolvedImport {
+                module: "absent.dll".to_owned(),
+                symbol: "Ordinal#42".to_owned(),
+            }
+        );
+        assert_eq!(
+            registry.diagnostics(),
+            vec![ImportDiagnostic {
+                module: "absent.dll".to_owned(),
+                symbol: "Ordinal#42".to_owned(),
+                kind: ImportKind::Ordinal,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::Missing,
+            }]
+        );
+        // A named spelling that looks like an ordinal stays a name.
+        registry.clear_diagnostics();
+        let named = ImportName::Name("Ordinal#42".to_owned());
+        let _ = registry
+            .bind_slot("absent.dll", &named, 0x2000, &mut memory)
+            .unwrap_err();
+        assert_eq!(registry.diagnostics()[0].kind, ImportKind::Name);
+        assert!(
+            registry
+                .diagnostics()
+                .iter()
+                .all(|d| d.image.is_none() && d.iat_rva.is_none())
+        );
+    }
+
+    #[test]
+    fn bind_imports_records_missing_import_with_iat_rva() {
+        let bytes = include_bytes!("../../../fixtures/pe/trusted-runner.exe");
+        let pe = ParsedPe::parse(bytes).unwrap();
+        let mut memory = pe.load_into_memory(bytes).unwrap().memory;
+        let mut registry = ImportRegistry::new();
+        let error = registry
+            .bind_imports(&pe, bytes, pe.image_base, &mut memory)
+            .unwrap_err();
+        assert!(matches!(error, ImportError::UnresolvedImport { .. }));
+        let missing = registry
+            .diagnostics()
+            .into_iter()
+            .find(|diagnostic| diagnostic.symbol == "fixture_draw")
+            .expect("the fixture's unregistered draw import is reported");
+        assert_eq!(missing.module.to_ascii_lowercase(), "xenora.dll");
+        assert_eq!(missing.kind, ImportKind::Name);
+        assert!(missing.iat_rva.is_some());
+        assert_eq!(missing.status, ImportDiagnosticStatus::Missing);
+        // No successful slot binding is reported for an unresolved image.
+        assert!(
+            registry
+                .diagnostics()
+                .iter()
+                .all(|d| d.kind == ImportKind::Name)
+        );
+    }
+
+    #[test]
+    fn explicit_unsupported_stub_invocation_is_recorded_without_a_value() {
+        let mut registry = ImportRegistry::new();
+        registry.register_with_status("trap.dll", "RefuseMe", ServiceStatus::Stub, |_, _, _| {
+            Err(ExitReason::IllegalInstruction(0xFE))
+        });
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x3000, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(0x3000, 0x4000).unwrap(); // return address
+        let slot = 0x3010;
+        let binding = registry
+            .bind_slot(
+                "trap.dll",
+                &ImportName::Name("RefuseMe".to_owned()),
+                slot,
+                &mut memory,
+            )
+            .unwrap();
+        let SlotBinding::Function { trampoline, .. } = binding else {
+            panic!("a function stub binds as a function import");
+        };
+        assert!(registry.diagnostics().is_empty());
+
+        let mut cpu = CpuState::new(trampoline, 0x3000);
+        assert_eq!(
+            registry.dispatch(trampoline, &mut cpu, &mut memory),
+            Err(ExitReason::IllegalInstruction(0xFE))
+        );
+        assert_eq!(
+            registry.diagnostics(),
+            vec![ImportDiagnostic {
+                module: "trap.dll".to_owned(),
+                symbol: "RefuseMe".to_owned(),
+                kind: ImportKind::Name,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::UnsupportedStub,
+            }]
+        );
+        // The handler did not complete: no return address was consumed and no
+        // value was fabricated by the diagnostic layer.
+        assert_eq!(cpu.get(Register::Rsp), 0x3000);
+    }
+}
+
+#[cfg(test)]
+mod wave78_provider_tests {
+    use super::*;
+
+    #[test]
+    fn wave78_default_registry_preserves_host_provider() {
+        let mut registry = ImportRegistry::new();
+
+        registry.register("xenora_provider_test.dll", "Probe", |_, _, _| Ok(78));
+
+        assert!(registry.has_binding("xenora_provider_test.dll", "Probe"));
+    }
+
+    #[test]
+    fn wave78_selected_image_rejects_host_registration() {
+        let mut registry =
+            ImportRegistry::with_image_providers(&["xenora_provider_test.dll"]).unwrap();
+
+        let result = registry.try_register(
+            "XENORA_PROVIDER_TEST.DLL",
+            ImportName::Name("Probe".to_owned()),
+            ServiceStatus::Implemented,
+            Box::new(|_, _, _| Ok(78)),
+        );
+
+        assert!(matches!(
+            result,
+            Err(RegistryError::ImageProviderSelected { .. })
+        ));
+
+        assert!(!registry.has_binding("xenora_provider_test.dll", "Probe"));
+
+        assert!(registry.is_image_provider("XENORA_PROVIDER_TEST.DLL"));
+    }
+
+    #[test]
+    fn wave78_alias_cannot_override_image_provider() {
+        let mut registry =
+            ImportRegistry::with_image_providers(&["xenora_provider_test.dll"]).unwrap();
+
+        registry.register("xenora_host_test.dll", "Probe", |_, _, _| Ok(78));
+
+        let result =
+            registry.try_alias("xenora_provider_test.dll", "xenora_host_test.dll", "Probe");
+
+        assert!(matches!(
+            result,
+            Err(RegistryError::ImageProviderSelected { .. })
+        ));
+
+        assert!(registry.has_binding("xenora_host_test.dll", "Probe"));
+
+        assert!(!registry.has_binding("xenora_provider_test.dll", "Probe"));
     }
 }

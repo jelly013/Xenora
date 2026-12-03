@@ -169,18 +169,32 @@ fn rejects_either_out_of_domain_operand_even_if_the_product_is_normal() {
     let subnormal = 0x0000_0001; // 2^-149, yielding exact 2^-23 with large_normal.
     let negative_one = (-1.0f32).to_bits();
     assert_eq!(multiply(large_normal, one), Ok(vec![large_normal]));
-    for (a, b) in [
-        (subnormal, large_normal),
-        (large_normal, subnormal),
-        (negative_one, one),
-        (one, negative_one),
-    ] {
+    // A subnormal operand is outside the domain whatever the product would be.
+    for (a, b) in [(subnormal, large_normal), (large_normal, subnormal)] {
         assert_eq!(
             multiply(a, b),
             Err(ReferenceError {
                 offset: 16,
-                detail: "float operation outside positive, normal, exact binary32 domain",
+                detail: "binary32 operand or result outside domain",
             })
         );
     }
+    // The guide's rule has no sign restriction (guide 12.7, page 131), so a
+    // negative operand is multiplied like any other.
+    assert_eq!(multiply(negative_one, one), Ok(vec![negative_one]));
+    assert_eq!(multiply(one, negative_one), Ok(vec![negative_one]));
+}
+
+#[test]
+fn mubuf_atomic_fixture_interleaves_output_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
+    let input = vec![0_u32; 64];
+    let mut expected = vec![0_u32; 64];
+    for lane in 0..16_u32 {
+        let base = (lane * 4) as usize;
+        expected[base] = 0;
+        expected[base + 1] = 1;
+        expected[base + 2] = lane + 1;
+    }
+    assert_eq!(execute(code, &input), Ok(expected));
 }

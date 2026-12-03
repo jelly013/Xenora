@@ -111,6 +111,9 @@ struct TexturedFrame {
 
 /// The frame and audio status produced by running the audio/VFS fixture (Gate 6, #284).
 struct AudioVfsFrame {
+    static let expectedSamples: UInt32 = 256
+    static let expectedPCMBytes = Int(expectedSamples) * 2
+
     let status: Int32
     let width: Int
     let height: Int
@@ -118,12 +121,20 @@ struct AudioVfsFrame {
     let totalAudioBytes: UInt64
     let rgba: [UInt8]
     let pcm: [UInt8]
+    let audioCaptureError: String?
 
-    static func run(captureAudio: Bool = false) -> AudioVfsFrame {
+    var previewPCM: [UInt8]? {
+        guard status == XENORA_OK, audioCaptureError == nil, pcm.count == Self.expectedPCMBytes else { return nil }
+        return pcm
+    }
+
+    static func run() -> AudioVfsFrame {
         var session: xenora_session = 0
         var status = xenora_session_create(XENORA_ABI_VERSION, &session)
         guard status == XENORA_OK else {
-            return AudioVfsFrame(status: status, width: 0, height: 0, samples: 0, totalAudioBytes: 0, rgba: [], pcm: [])
+            return AudioVfsFrame(
+                status: status, width: 0, height: 0, samples: 0, totalAudioBytes: 0,
+                rgba: [], pcm: [], audioCaptureError: nil)
         }
         defer { _ = xenora_session_destroy(session) }
         var rgba = [UInt8](repeating: 0, count: 16)
@@ -137,16 +148,28 @@ struct AudioVfsFrame {
         var queued: UInt32 = 0
         var underruns: UInt32 = 0
         var total: UInt64 = 0
-        _ = xenora_session_audio_status(session, &queued, &underruns, &total)
         var pcm: [UInt8] = []
-        if captureAudio && status == XENORA_OK && queued > 0 && queued <= 256 * 1024 {
-            pcm = [UInt8](repeating: 0, count: Int(queued))
-            var read: UInt64 = 0
-            let readStatus = pcm.withUnsafeMutableBufferPointer { buffer in
-                xenora_session_audio_read(session, buffer.baseAddress, UInt64(buffer.count), &read)
-            }
-            if readStatus != XENORA_OK || read != UInt64(queued) {
-                pcm.removeAll()
+        var audioCaptureError: String?
+        if status == XENORA_OK {
+            let audioStatus = xenora_session_audio_status(session, &queued, &underruns, &total)
+            if audioStatus != XENORA_OK {
+                audioCaptureError = "Could not read the fixture audio status (status \(audioStatus))."
+            } else if samples != expectedSamples || queued != UInt32(expectedPCMBytes)
+                        || total != UInt64(expectedPCMBytes) || underruns != 0 {
+                audioCaptureError = "The fixture returned an unexpected audio length or an underrun."
+            } else {
+                var bytes = [UInt8](repeating: 0, count: expectedPCMBytes)
+                var read: UInt64 = 0
+                let readStatus = bytes.withUnsafeMutableBufferPointer { buffer in
+                    xenora_session_audio_read(session, buffer.baseAddress, UInt64(buffer.count), &read)
+                }
+                if readStatus != XENORA_OK {
+                    audioCaptureError = "Could not capture fixture audio (status \(readStatus))."
+                } else if read != UInt64(expectedPCMBytes) {
+                    audioCaptureError = "The fixture audio sample was incomplete."
+                } else {
+                    pcm = bytes
+                }
             }
         }
         return AudioVfsFrame(
@@ -156,7 +179,8 @@ struct AudioVfsFrame {
             samples: samples,
             totalAudioBytes: total,
             rgba: status == XENORA_OK ? rgba : [],
-            pcm: pcm
+            pcm: pcm,
+            audioCaptureError: audioCaptureError
         )
     }
 
@@ -175,7 +199,7 @@ struct AudioVfsFrame {
     }
 }
 
-private enum FixturePlaybackError: Error {
+private enum FixturePlaybackError: LocalizedError {
     case invalidPCM
     case noDefaultOutput(OSStatus)
     case deviceDiscovery(OSStatus)
@@ -185,7 +209,41 @@ private enum FixturePlaybackError: Error {
     case unexpectedOutput(AudioDeviceID)
     case queueFailure(Int32)
     case queueShortfall(UInt64)
+    case interrupted
     case timedOut
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidPCM:
+            "The fixture audio sample is invalid."
+        case .noDefaultOutput(let status):
+            "No default audio output is available (status \(status))."
+        case .deviceDiscovery(let status):
+            "Could not list audio outputs (status \(status))."
+        case .unavailableOutput(let device):
+            "Audio output \(device) is unavailable."
+        case .outputUnitUnavailable:
+            "The audio engine has no output unit."
+        case .outputRouting(let status):
+            "Could not route audio to the output device (status \(status))."
+        case .unexpectedOutput(let device):
+            "The audio engine reported unexpected output \(device)."
+        case .queueFailure(let status):
+            "The fixture audio queue failed (status \(status))."
+        case .queueShortfall(let supplied):
+            "The fixture audio queue returned only \(supplied) bytes."
+        case .interrupted:
+            "Audio output stopped before the preview completed."
+        case .timedOut:
+            "Audio playback did not complete before the deadline."
+        }
+    }
+}
+
+private enum FixturePlaybackMode {
+    case sample
+    case preview
+    case stream
 }
 
 private struct FixturePlayback {
@@ -251,21 +309,35 @@ private func audioOutputDevices() throws -> [AudioDeviceID] {
     }.sorted()
 }
 
+extension AudioVfsPlaybackModel {
+    /// The model the main window uses: Listen plays the fixture's PCM through
+    /// the default output device.
+    static func playingFixturePreview() -> AudioVfsPlaybackModel {
+        AudioVfsPlaybackModel { pcm in
+            try await Task.detached(priority: .userInitiated) {
+                _ = try playFixturePCM(pcm, mode: .preview)
+            }.value
+        }
+    }
+}
+
 private func playFixturePCM(
-    _ pcm: [UInt8], requestedOutput: AudioDeviceID? = nil, streamingFixture: Bool = false
+    _ pcm: [UInt8], requestedOutput: AudioDeviceID? = nil, mode: FixturePlaybackMode
 ) throws -> FixturePlayback {
     // The embedded audio/VFS fixture submits mono 48 kHz S16LE frames.
-    guard !pcm.isEmpty, pcm.count.isMultiple(of: 2),
+    guard pcm.count == AudioVfsFrame.expectedPCMBytes,
           let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) else {
         throw FixturePlaybackError.invalidPCM
     }
     let sourceFrames = pcm.count / 2
-    let frames = sourceFrames * (streamingFixture ? 32 : 1)
-    let framesPerBuffer = streamingFixture ? 1024 : 128
+    // The single sample block is shorter than six milliseconds. Repeat it
+    // for a short preview at a fixed, low player gain.
+    let frames = sourceFrames * (mode == .sample ? 1 : 32)
+    let framesPerBuffer = mode == .sample ? 128 : 1024
     let bufferWindow = 3
     var streamSession: xenora_session = 0
     let producer = DispatchQueue(label: "xenora.fixture.pcm")
-    if streamingFixture {
+    if mode == .stream {
         let createStatus = xenora_session_create(XENORA_ABI_VERSION, &streamSession)
         guard createStatus == XENORA_OK else { throw FixturePlaybackError.queueFailure(createStatus) }
     }
@@ -295,6 +367,9 @@ private func playFixturePCM(
         guard status == noErr else { throw FixturePlaybackError.outputRouting(status) }
     }
     let player = AVAudioPlayerNode()
+    if mode == .preview {
+        player.volume = 0.15
+    }
     let played = DispatchSemaphore(value: 0)
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: format)
@@ -322,7 +397,7 @@ private func playFixturePCM(
         let firstByte = first * 2
         let byteCount = count * 2
         if session == 0 {
-            return Array(pcm[firstByte..<(firstByte + byteCount)])
+            return (0..<byteCount).map { pcm[(firstByte + $0) % pcm.count] }
         }
         let submitted = DispatchSemaphore(value: 0)
         producer.async {
@@ -378,6 +453,10 @@ private func playFixturePCM(
         guard played.wait(timeout: deadline) == .success else {
             throw FixturePlaybackError.timedOut
         }
+        // A player stop can invoke pending completion handlers too.
+        if mode == .preview && (!engine.isRunning || !player.isPlaying) {
+            throw FixturePlaybackError.interrupted
+        }
         completedBuffers += 1
         if nextFrame < frames {
             try scheduleNextBuffer()
@@ -402,20 +481,17 @@ private func playFixturePCM(
     )
 }
 
-/// Owns the latest fixture run. A class with @Published avoids SwiftUI macros,
-/// which the command-line toolchain does not ship.
+/// Owns the latest fixture run.
 @MainActor
-final class FrameModel: ObservableObject {
-    @Published var frame: GuestFrame?
-    @Published var running = false
-    @Published var texturedFrame: TexturedFrame?
-    @Published var runningTextured = false
-    @Published var audioVfsFrame: AudioVfsFrame?
-    @Published var runningAudioVfs = false
+@Observable
+final class FrameModel {
+    var frame: GuestFrame?
+    var running = false
+    var texturedFrame: TexturedFrame?
+    var runningTextured = false
     /// Host wall time of the latest run of each fixture, measured here, for the HUD.
-    @Published var frameMs: Double?
-    @Published var texturedMs: Double?
-    @Published var audioVfsMs: Double?
+    var frameMs: Double?
+    var texturedMs: Double?
 
     private static func timed<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> (T, Double) {
         await Task.detached {
@@ -441,29 +517,32 @@ final class FrameModel: ObservableObject {
             runningTextured = false
         }
     }
+}
 
-    func runAudioVfs() {
-        runningAudioVfs = true
-        Task {
-            (audioVfsFrame, audioVfsMs) = await Self.timed { AudioVfsFrame.run() }
-            runningAudioVfs = false
-        }
-    }
+/// One completed read-only inspection. The structured report is additive; the
+/// human report remains unchanged for existing callers.
+struct InspectionResult: Sendable {
+    let status: Int32
+    let report: String
+    let compatJSON: String?
 }
 
 /// Read-only compatibility inspection of a user-chosen file. Nothing in it is executed.
 @MainActor
-final class InspectionModel: ObservableObject {
-    static let shared = InspectionModel()
-    @Published var fileName: String?
+@Observable
+final class InspectionModel {
+    var fileName: String?
     /// The inspected file, which the Run action runs.
-    @Published var url: URL?
-    @Published var report = ""
-    @Published var status: Int32 = Int32(XENORA_OK)
-    @Published var busy = false
-    @Published var importing = false
+    var url: URL?
+    var report = ""
+    var compatJSON = ""
+    var compat: CompatibilityReport?
+    var status: Int32 = Int32(XENORA_OK)
+    var busy = false
+    var importing = false
     /// Why the last file selection could not be used, shown until the next selection.
-    @Published var selectionError: String?
+    var selectionError: String?
+    private(set) var exportError: String?
 
     /// Shows the read-only file importer, from the button or File > Open Executable….
     func requestImport() {
@@ -486,12 +565,19 @@ final class InspectionModel: ObservableObject {
 
     /// Reads and reports one file off the main thread. Replaceable only for the
     /// `--smoke-inspection-order` check.
-    private let reader: @Sendable (URL) -> (Int32, String)
+    private let reader: @Sendable (URL) -> InspectionResult
     /// Number of the latest `inspect` call. Only that call may publish a result.
-    private var latestRequest: UInt64 = 0
+    @ObservationIgnored private var latestRequest: UInt64 = 0
+    /// Runs before a new file replaces the current selection. `AppModel` uses
+    /// it to clear the previous file's program run.
+    private let selectionWillChange: @MainActor () -> Void
 
-    init(reader: @escaping @Sendable (URL) -> (Int32, String) = InspectionModel.run) {
+    init(
+        reader: @escaping @Sendable (URL) -> InspectionResult = InspectionModel.run,
+        selectionWillChange: @escaping @MainActor () -> Void = {}
+    ) {
         self.reader = reader
+        self.selectionWillChange = selectionWillChange
     }
 
     var failed: Bool { !busy && fileName != nil && status != Int32(XENORA_OK) }
@@ -500,60 +586,121 @@ final class InspectionModel: ObservableObject {
         latestRequest &+= 1
         let request = latestRequest
         selectionError = nil
+        exportError = nil
         fileName = url.lastPathComponent
         self.url = url
-        ProgramRunModel.shared.clear()
+        selectionWillChange()
         report = ""
+        compatJSON = ""
+        compat = nil
         status = Int32(XENORA_OK)
         busy = true
         let reader = reader
         Task {
-            let (newStatus, newReport) = await Task.detached { reader(url) }.value
+            let result = await Task.detached { reader(url) }.value
             // A newer selection owns the published state, including `busy`;
             // an older read that finishes late is discarded.
             guard request == latestRequest else { return }
-            status = newStatus
-            report = newReport
+            status = result.status
+            report = result.report
+            compatJSON = result.compatJSON ?? ""
+            compat = result.compatJSON.flatMap(CompatibilityReport.parse)
             busy = false
         }
     }
 
-    nonisolated static func run(_ url: URL) -> (Int32, String) {
+    nonisolated static func run(_ url: URL) -> InspectionResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        // Check the size before reading so an oversized file is never loaded into memory.
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
-            return (Int32(XENORA_INVALID_ARGUMENT), "Could not read the file's size.")
-        }
-        guard UInt64(size) <= UInt64(XENORA_MAX_INSPECT_BYTES) else {
-            return (Int32(XENORA_LIMIT_EXCEEDED), "The file is \(size) bytes; inspection accepts at most \(XENORA_MAX_INSPECT_BYTES).")
-        }
-        guard let data = try? Data(contentsOf: url) else {
-            return (Int32(XENORA_INVALID_ARGUMENT), "Could not read the file.")
+        let limit = Int(XENORA_MAX_INSPECT_BYTES)
+        let data: Data
+        do {
+            data = try InspectionInput.read(url, limit: limit)
+        } catch InspectionInputError.notRegular {
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Expected a regular file.", compatJSON: nil)
+        } catch InspectionInputError.tooLarge {
+            let (ok, report) = ProgramRunner.inspectHeaders(url)
+            return InspectionResult(status: ok ? Int32(XENORA_OK) : Int32(XENORA_PE_ERROR),
+                                     report: report, compatJSON: nil)
+        } catch InspectionInputError.cannotRead(let code) {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Could not read the file: \(error.localizedDescription)",
+                                     compatJSON: nil)
+        } catch {
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Could not read the file.", compatJSON: nil)
         }
         return data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self).baseAddress
             var required: UInt64 = 0
             var probe: CChar = 0
             var status = xenora_inspect_executable(bytes, UInt64(data.count), &probe, 1, &required)
-            guard status == Int32(XENORA_BUFFER_TOO_SMALL) else { return (status, "Inspection failed (status \(status)).") }
+            guard status == Int32(XENORA_BUFFER_TOO_SMALL) else {
+                return InspectionResult(status: status,
+                                         report: "Inspection failed (status \(status)).", compatJSON: nil)
+            }
             var text = [CChar](repeating: 0, count: Int(required))
             status = xenora_inspect_executable(bytes, UInt64(data.count), &text, required, &required)
-            return (status, String(cString: text))
+            let compat = bytes.flatMap { compatJSON($0, count: data.count) }
+            return InspectionResult(status: status, report: String(nulTerminated: text), compatJSON: compat)
+        }
+    }
+
+    nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
+        var required: UInt64 = 0
+        var probe: CChar = 0
+        let probeStatus = xenora_compat_report_executable(bytes, UInt64(count), &probe, 1, &required)
+        guard probeStatus == Int32(XENORA_BUFFER_TOO_SMALL) else { return nil }
+        var text = [CChar](repeating: 0, count: Int(required))
+        let status = xenora_compat_report_executable(bytes, UInt64(count), &text, required, &required)
+        guard status == Int32(XENORA_OK) || status == Int32(XENORA_INTERNAL_ERROR) else { return nil }
+        return String(nulTerminated: text)
+    }
+
+    func copyCompatibilityJSON() {
+        guard !compatJSON.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(compatJSON, forType: .string)
+    }
+
+    func exportCompatibilityJSON() {
+        exportCompatibilityJSON {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "compatibility-report.json"
+            panel.allowedContentTypes = [.json]
+            return panel.runModal() == .OK ? panel.url : nil
+        }
+    }
+
+    func exportCompatibilityJSON(chooseDestination: () -> URL?) {
+        let json = compatJSON
+        guard !json.isEmpty, let destination = chooseDestination() else { return }
+        let scoped = destination.startAccessingSecurityScopedResource()
+        defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+        do {
+            try json.write(to: destination, atomically: true, encoding: .utf8)
+            exportError = nil
+        } catch {
+            exportError = "Could not export the compatibility report: \(error.localizedDescription)"
         }
     }
 }
 
-/// Receives files opened from Finder (double-click or Open With).
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
-        MainActor.assumeIsolated { InspectionModel.shared.inspect(url) }
+extension String {
+    /// Decodes a C string buffer filled by the runtime library, replacing the
+    /// deprecated `String(cString:)` array overload. Decoding stops at the first
+    /// NUL, or at the end of the buffer when there is none. Invalid UTF-8 is
+    /// replaced with U+FFFD.
+    init(nulTerminated buffer: [CChar]) {
+        let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+        self = String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 }
 
 struct InspectorView: View {
-    @ObservedObject var model: InspectionModel
+    let model: InspectionModel
 
     var body: some View {
         Section("Executable inspection (read-only)") {
@@ -562,6 +709,9 @@ struct InspectorView: View {
                 Text("or drop a file on this window").foregroundStyle(.secondary)
             }
             if let error = model.selectionError {
+                Text(error).foregroundStyle(.red)
+            }
+            if let error = model.exportError {
                 Text(error).foregroundStyle(.red)
             }
             if let name = model.fileName {
@@ -577,6 +727,20 @@ struct InspectorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(minHeight: 160, maxHeight: 320)
+                if let compat = model.compat {
+                    LabeledContent("Compatibility schema", value: String(compat.schema_version))
+                    ScrollView {
+                        Text(compat.summary())
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 120, maxHeight: 220)
+                    HStack {
+                        Button("Copy JSON") { model.copyCompatibilityJSON() }
+                        Button("Export JSON…") { model.exportCompatibilityJSON() }
+                    }
+                }
             }
             Text("Inspection is read-only; nothing in the file runs until you choose Run below.")
                 .font(.callout)
@@ -585,177 +749,268 @@ struct InspectorView: View {
     }
 }
 
+/// The main window. Each section is its own view that reads only its own
+/// model, so a frame-loop or fixture update redraws that section and not the
+/// whole form. `ContentView`'s body reads only the inspection state it passes
+/// on; `AppModelTests` checks this.
 struct ContentView: View {
-    let probe = RuntimeProbe.run()
-    @ObservedObject var model: FrameModel
-    @ObservedObject var loop: FrameLoopModel
-    @ObservedObject var inspection = InspectionModel.shared
-    @ObservedObject var programRun = ProgramRunModel.shared
-    @ObservedObject var hud = HudSettings.shared
-    private var frame: GuestFrame? { model.frame }
-
-    private func ms(_ value: Double?) -> String {
-        value.map { String(format: "host run %.1f ms", $0) } ?? "host run -"
-    }
-    private var running: Bool { model.running }
+    let app: AppModel
+    /// Each main window has its own authored PE session panel.
+    @State private var authoredSession = AuthoredPESessionModel()
 
     var body: some View {
-        Form {
-            InspectorView(model: inspection)
-            ProgramRunView(url: inspection.url, model: programRun, hud: hud)
-            Section("Display") {
-                Toggle("Show Metal HUD", isOn: $hud.enabled)
-                Text("Overlays the Metal device, frame size, frame counters and host-measured timings on guest frames. Program runs get startup stage traces instead, because they have no draw path yet.")
-                    .font(.caption)
+        let inspection = app.inspection
+        NavigationSplitView {
+            LibrarySidebarView(model: app.library)
+                .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 380)
+        } detail: {
+            Form {
+                LibraryDetailSection(app: app)
+                InspectorView(model: inspection)
+                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud)
+                AuthoredPESessionView(
+                    inspectionURL: inspection.url,
+                    inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
+                    model: authoredSession
+                )
+                HudSettingsSection(hud: app.hud)
+                TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
+                AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
+                FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
+                RuntimeProbeSection(probe: app.runtime)
+            }
+            .formStyle(.grouped)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, url.isFileURL else { return false }
+                inspection.inspect(url)
+                return true
+            }
+        }
+        .fileImporter(isPresented: Bindable(inspection).importing, allowedContentTypes: [.item]) { result in
+            inspection.importFinished(result)
+        }
+        .fileImporter(
+            isPresented: Bindable(app.library).addingExecutables,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): app.library.addExecutables(urls)
+            case .failure(let error):
+                app.library.noteImportFailure("executable selection", error: error)
+            }
+        }
+        .fileImporter(isPresented: Bindable(app.library).addingFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): _ = app.library.addFolder(url)
+            case .failure(let error): app.library.noteImportFailure("folder selection", error: error)
+            }
+        }
+        .fileImporter(isPresented: Bindable(app.library).choosingArtwork, allowedContentTypes: [.image]) { result in
+            app.library.importArtworkFinished(result)
+        }
+        .frame(minWidth: 760, minHeight: 680)
+        .onDisappear { authoredSession.cancel() }
+    }
+}
+
+private func hostRunMilliseconds(_ value: Double?) -> String {
+    value.map { String(format: "host run %.1f ms", $0) } ?? "host run -"
+}
+
+struct HudSettingsSection: View {
+    @Bindable var hud: HudSettings
+
+    var body: some View {
+        Section("Display") {
+            Toggle("Show Metal HUD", isOn: $hud.enabled)
+            Text("Overlays the Metal device, frame size, frame counters and host-measured timings on guest frames. Program runs get startup stage traces instead, because they have no draw path yet.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct TrustedFixtureSection: View {
+    let model: FrameModel
+    let hud: HudSettings
+    let connected: Bool
+
+    var body: some View {
+        Section("Guest display") {
+            if let frame = model.frame, let image = frame.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
+                    .metalHud(hud.enabled, ["\(frame.width)x\(frame.height) offscreen, 1 draw", hostRunMilliseconds(model.frameMs)])
+                    .accessibilityLabel("Guest frame, \(frame.width) by \(frame.height) pixels")
+                Text("Guest code ran, its draw was rendered by native Metal, and all \(frame.width * frame.height) pixels matched the fixture shader's output.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if let frame = model.frame {
+                Text("Run failed (status \(frame.status)). No frame is shown.")
+                    .foregroundStyle(.red)
+            }
+            if let tImage = model.texturedFrame?.image {
+                Image(decorative: tImage, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
+                    .metalHud(hud.enabled, ["2x2 textured", hostRunMilliseconds(model.texturedMs)])
+                    .accessibilityLabel("Textured guest frame, 2 by 2 pixels")
+                Text("Textured fixture ran: persistent texture created, dynamically updated, rendered on Metal, and retired.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            Section("Guest display") {
-                if let image = frame?.image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
-                        .metalHud(hud.enabled, ["\(frame!.width)x\(frame!.height) offscreen, 1 draw", ms(model.frameMs)])
-                        .accessibilityLabel("Guest frame, \(frame!.width) by \(frame!.height) pixels")
-                    Text("Guest code ran, its draw was rendered by native Metal, and all \(frame!.width * frame!.height) pixels matched the fixture shader's output.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else if let frame {
-                    Text("Run failed (status \(frame.status)). No frame is shown.")
-                        .foregroundStyle(.red)
-                }
-                if let tImage = model.texturedFrame?.image {
-                    Image(decorative: tImage, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
-                        .metalHud(hud.enabled, ["2x2 textured", ms(model.texturedMs)])
-                        .accessibilityLabel("Textured guest frame, 2 by 2 pixels")
-                    Text("Textured fixture ran: persistent texture created, dynamically updated, rendered on Metal, and retired.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                if let aImage = model.audioVfsFrame?.image {
-                    Image(decorative: aImage, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
-                        .metalHud(hud.enabled, ["2x2 audio/VFS", ms(model.audioVfsMs)])
-                        .accessibilityLabel("Audio/VFS guest frame, 2 by 2 pixels")
-                    Text("Audio/VFS fixture ran: asset.bin loaded through sandboxed VFS, \(model.audioVfsFrame!.samples) audio samples queued (\(model.audioVfsFrame!.totalAudioBytes) bytes), texture rendered on Metal.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button(running ? "Running…" : "Run trusted fixture") { model.run() }
-                        .disabled(running || !probe.connected)
-                    Button(model.runningTextured ? "Running…" : "Run textured fixture") { model.runTextured() }
-                        .disabled(model.runningTextured || !probe.connected)
-                    Button(model.runningAudioVfs ? "Running…" : "Run Audio/VFS fixture") { model.runAudioVfs() }
-                        .disabled(model.runningAudioVfs || !probe.connected)
-                }
+            HStack {
+                Button(model.running ? "Running…" : "Run trusted fixture") { model.run() }
+                    .disabled(model.running || !connected)
+                Button(model.runningTextured ? "Running…" : "Run textured fixture") { model.runTextured() }
+                    .disabled(model.runningTextured || !connected)
             }
-            Section("Persistent frame loop") {
-                if let image = loop.image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
-                        .metalHud(hud.enabled, [
-                            "\(XENORA_FIXTURE_FRAME_WIDTH)x\(XENORA_FIXTURE_FRAME_HEIGHT) frame #\(loop.frameId), \(loop.completed) completed",
-                            loop.hostFps.map { String(format: "%.1f frames/s (host)", $0) } ?? "frames/s -",
-                        ])
-                        .accessibilityLabel("Guest frame #\(loop.frameId)")
-                    Text("Frame #\(loop.frameId) (\(loop.completed) completed) • \(loop.stateDescription)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else if loop.state != UInt32(XENORA_LOOP_NONE) {
-                    Text("State: \(loop.stateDescription) • \(loop.completed) completed")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                if let error = loop.errorMessage {
-                    Text(error).foregroundStyle(.red)
-                }
-                HStack {
-                    Button("Start 300 frames") { loop.start(frameCount: 300) }
-                        .disabled(!loop.canStart || !probe.connected)
-                    Button("Interactive (300 frames)") { loop.startInteractive(frameCount: 300) }
-                        .disabled(!loop.canStart || !probe.connected)
-                    Button("Pause") { loop.pause() }
-                        .disabled(!loop.isRunning)
-                    Button("Resume") { loop.resume() }
-                        .disabled(!loop.isPaused)
-                    Button("Stop") { loop.stop() }
-                        .disabled(!loop.isRunning && !loop.isPaused)
-                }
-                if loop.isInteractive && (loop.isRunning || loop.isPaused) {
-                    if let controller = loop.controller {
-                        Text("Controller: \(controller.name)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button("◀ Left") { loop.sendInput(buttons: UInt32(XENORA_INPUT_LEFT)) }
-                        Button("▶ Right") { loop.sendInput(buttons: UInt32(XENORA_INPUT_RIGHT)) }
-                        Button("Release") { loop.sendInput(buttons: UInt32(XENORA_INPUT_NONE)) }
-                    }
-                    Text("Interactive guest: steer the rendered strip across columns 0..3 with Left/Right.")
+        }
+    }
+}
+
+struct FrameLoopSection: View {
+    let loop: FrameLoopModel
+    let hud: HudSettings
+    let connected: Bool
+
+    var body: some View {
+        Section("Persistent frame loop") {
+            if let image = loop.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
+                    .metalHud(hud.enabled, [
+                        "\(XENORA_FIXTURE_FRAME_WIDTH)x\(XENORA_FIXTURE_FRAME_HEIGHT) frame #\(loop.frameId), \(loop.completed) completed",
+                        loop.hostFps.map { String(format: "%.1f frames/s (host)", $0) } ?? "frames/s -",
+                    ])
+                    .accessibilityLabel("Guest frame #\(loop.frameId)")
+                Text("Frame #\(loop.frameId) (\(loop.completed) completed) • \(loop.stateDescription)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if loop.state != UInt32(XENORA_LOOP_NONE) {
+                Text("State: \(loop.stateDescription) • \(loop.completed) completed")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = loop.errorMessage {
+                Text(error).foregroundStyle(.red)
+            }
+            HStack {
+                Button("Start 300 frames") { loop.start(frameCount: 300) }
+                    .disabled(!loop.canStart || !connected)
+                Button("Interactive (300 frames)") { loop.startInteractive(frameCount: 300) }
+                    .disabled(!loop.canStart || !connected)
+                Button("Pause") { loop.pause() }
+                    .disabled(!loop.isRunning)
+                Button("Resume") { loop.resume() }
+                    .disabled(!loop.isPaused)
+                Button("Stop") { loop.stop() }
+                    .disabled(!loop.isRunning && !loop.isPaused)
+            }
+            FrameJournalExportView(model: loop)
+            if loop.isInteractive && (loop.isRunning || loop.isPaused) {
+                if let controller = loop.controller {
+                    Text("Controller: \(controller.name)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let vibrationError = loop.controllerVibrationError {
+                    Text(vibrationError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("◀ Left") { loop.sendInput(buttons: UInt32(XENORA_INPUT_LEFT)) }
+                    Button("▶ Right") { loop.sendInput(buttons: UInt32(XENORA_INPUT_RIGHT)) }
+                    Button("Release") { loop.sendInput(buttons: UInt32(XENORA_INPUT_NONE)) }
+                }
+                Text("Interactive guest: steer the rendered strip across columns 0..3 with Left/Right.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            LabeledContent("Runtime", value: probe.connected ? "Connected" : "Unavailable (status \(probe.status))")
-            LabeledContent("Interface version", value: "\(probe.abiVersion)")
-            LabeledContent("Trusted fixture sections", value: "\(probe.sections)")
-            LabeledContent("Trusted fixture entry RVA", value: String(format: "0x%X", probe.entryRVA))
-            Text("The bundled fixtures run in the app. Other executables run through the bundled xenora runner and show their output; they do not draw yet. Presentation uses read-back Metal frames.")
-                .foregroundStyle(.secondary)
         }
-        .formStyle(.grouped)
-        .fileImporter(isPresented: $inspection.importing, allowedContentTypes: [.item]) { result in
-            inspection.importFinished(result)
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first, url.isFileURL else { return false }
-            inspection.inspect(url)
-            return true
-        }
-        .frame(minWidth: 520, minHeight: 680)
+    }
+}
+
+struct RuntimeProbeSection: View {
+    let probe: RuntimeProbe
+
+    var body: some View {
+        LabeledContent("Runtime", value: probe.connected ? "Connected" : "Unavailable (status \(probe.status))")
+        LabeledContent("Interface version", value: "\(probe.abiVersion)")
+        LabeledContent("Trusted fixture sections", value: "\(probe.sections)")
+        LabeledContent("Trusted fixture entry RVA", value: String(format: "0x%X", probe.entryRVA))
+        Text("Run Program shows executable output. Authored PE Session displays verified frames from guests that implement its session protocol.")
+            .foregroundStyle(.secondary)
     }
 }
 
 struct XenoraApp: App {
+    /// Owns the `AppModel`; see AppModel.swift.
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @ObservedObject var hud = HudSettings.shared
-    let model = FrameModel()
-    let loop = FrameLoopModel()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("Xenora") { ContentView(model: model, loop: loop) }
+        let app = delegate.app
+        WindowGroup("Xenora") { ContentView(app: app) }
             .commands {
                 CommandGroup(after: .newItem) {
-                    Button("Open Executable…") { InspectionModel.shared.requestImport() }
+                    Button("Open Executable…") { app.inspection.requestImport() }
                         .keyboardShortcut("o")
+                    Button("Add Executables to Library…") { app.library.requestAddExecutables() }
+                        .keyboardShortcut("o", modifiers: [.command, .shift])
+                    Button("Add Library Folder…") { app.library.requestAddFolder() }
+                    Button("Scan Library") { app.library.scanNow() }
+                        .keyboardShortcut("r", modifiers: [.command, .shift])
+                    Button("Open Guest Presentation") {
+                        openWindow(id: LiveGuestDisplayView.windowID)
+                    }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    Button("Open MetalFX Temporal Fixture") {
+                        openWindow(id: TemporalFixtureView.windowID)
+                    }
+                    Button("Open Native Media Player") {
+                        openWindow(id: VideoMediaWindow.windowID)
+                    }
                 }
                 CommandGroup(after: .toolbar) {
-                    Toggle("Show Metal HUD", isOn: $hud.enabled)
+                    Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
                         .keyboardShortcut("h", modifiers: [.command, .shift])
                 }
             }
+
+        Window("Guest Presentation", id: LiveGuestDisplayView.windowID) {
+            LiveGuestDisplayView(graphics: app.graphics, capabilities: app.capabilities)
+        }
+        .defaultSize(width: 900, height: 720)
+
+        Window("MetalFX Temporal Fixture", id: TemporalFixtureView.windowID) {
+            TemporalFixtureView(capabilities: app.capabilities)
+        }
+        .defaultSize(width: 960, height: 720)
+
+        Window("Native Media Player", id: VideoMediaWindow.windowID) {
+            VideoMediaWindow()
+        }
+        .defaultSize(width: 900, height: 640)
     }
 }
 
 // `--inspect <path>` prints the read-only report for a file and exits with its status.
 if let flag = CommandLine.arguments.firstIndex(of: "--inspect"), flag + 1 < CommandLine.arguments.count {
-    let (status, report) = InspectionModel.run(URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
-    print(report.hasSuffix("\n") ? report : report + "\n", terminator: "")
-    print("status=\(status)")
-    exit(status == Int32(XENORA_OK) ? 0 : 1)
+    let result = InspectionModel.run(URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+    print(result.report.hasSuffix("\n") ? result.report : result.report + "\n", terminator: "")
+    print("status=\(result.status)")
+    exit(result.status == Int32(XENORA_OK) ? 0 : 1)
 }
 
 // `--smoke-resources` tests persistent texture lifecycle, dynamic subregion updates, and retirement on Metal.
@@ -803,7 +1058,8 @@ if CommandLine.arguments.contains("--list-audio-outputs") {
 }
 
 let nativeAudioStreamSmoke = CommandLine.arguments.contains("--smoke-native-audio-stream")
-if CommandLine.arguments.contains("--smoke-native-audio") || nativeAudioStreamSmoke {
+let nativeAudioPreviewSmoke = CommandLine.arguments.contains("--smoke-native-audio-preview")
+if CommandLine.arguments.contains("--smoke-native-audio") || nativeAudioStreamSmoke || nativeAudioPreviewSmoke {
     var requestedOutput: AudioDeviceID?
     if let index = CommandLine.arguments.firstIndex(of: "--audio-output") {
         let values = CommandLine.arguments
@@ -813,17 +1069,25 @@ if CommandLine.arguments.contains("--smoke-native-audio") || nativeAudioStreamSm
         }
         requestedOutput = device
     }
-    let frame = AudioVfsFrame.run(captureAudio: true)
-    guard frame.status == XENORA_OK, frame.samples == 256, frame.pcm.count == 512 else {
+    let frame = AudioVfsFrame.run()
+    guard let pcm = frame.previewPCM else {
+        print(frame.audioCaptureError ?? "Audio/VFS fixture failed (status \(frame.status)).")
         print("smoke-native-audio: fixture PCM unavailable")
         exit(1)
     }
     do {
-        let played = try playFixturePCM(
-            frame.pcm, requestedOutput: requestedOutput, streamingFixture: nativeAudioStreamSmoke
-        )
+        let mode: FixturePlaybackMode = if nativeAudioPreviewSmoke {
+            .preview
+        } else if nativeAudioStreamSmoke {
+            .stream
+        } else {
+            .sample
+        }
+        // Exercise the native preview schedule without emitting the fixture tone.
+        let source = nativeAudioPreviewSmoke ? [UInt8](repeating: 0, count: pcm.count) : pcm
+        let played = try playFixturePCM(source, requestedOutput: requestedOutput, mode: mode)
         print("smoke-native-audio: playedBackFrames=\(played.frames) playedBackBuffers=\(played.buffers) refills=\(played.refills) queueUnderruns=\(played.underruns) outputDevice=\(played.outputDevice) outputRate=\(played.outputSampleRate) outputChannels=\(played.outputChannels) presentationLatencyMs=\(played.presentationLatency * 1000) completionElapsedMs=\(played.completionElapsed * 1000)")
-        let expected = nativeAudioStreamSmoke ? (8192, 8, 5) : (256, 2, 0)
+        let expected = mode == .sample ? (256, 2, 0) : (8192, 8, 5)
         exit((played.frames, played.buffers, played.refills) == expected
              && played.underruns == 0 && played.outputSampleRate > 0 && played.outputChannels > 0 ? 0 : 1)
     } catch {
@@ -832,11 +1096,33 @@ if CommandLine.arguments.contains("--smoke-native-audio") || nativeAudioStreamSm
     }
 }
 
+if CommandLine.arguments.contains("--smoke-audio-vfs-controls") {
+    Task.detached {
+        do {
+            try await Task.sleep(for: .seconds(5))
+        } catch {
+            return
+        }
+        print("smoke-audio-vfs-controls: timed out")
+        exit(1)
+    }
+    Task { @MainActor in
+        let failures = await checkAudioVfsPlayback()
+        for failure in failures { print("smoke-audio-vfs-controls: FAILED \(failure)") }
+        print("smoke-audio-vfs-controls: \(failures.isEmpty ? "ok" : "failed")")
+        exit(failures.isEmpty ? 0 : 1)
+    }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--smoke-audio-vfs") {
     let frame = AudioVfsFrame.run()
     print("smoke-audio-vfs: \(frame.summary)")
     let expected: [UInt8] = [255, 128, 0, 255, 128, 0, 255, 255, 0, 255, 128, 255, 255, 0, 128, 255]
-    exit(frame.status == XENORA_OK && frame.width == 2 && frame.height == 2 && frame.samples == 256 && frame.rgba == expected && frame.totalAudioBytes == 512 ? 0 : 1)
+    let pcmPrefix: [UInt8] = [0x00, 0x00, 0xaf, 0x03, 0x5b, 0x07, 0x00, 0x0b]
+    exit(frame.status == XENORA_OK && frame.width == 2 && frame.height == 2 && frame.samples == 256
+         && frame.rgba == expected && frame.totalAudioBytes == 512
+         && frame.previewPCM?.starts(with: pcmPrefix) == true ? 0 : 1)
 }
 
 // `--smoke-interactive` runs 60 frames with queued inputs on the Metal device and exits.
@@ -915,16 +1201,45 @@ if CommandLine.arguments.contains("--smoke-frame") {
     exit(frame.status == XENORA_OK ? 0 : 1)
 }
 
+// `--smoke-compat-report <fixture>` checks the additive JSON path, its app
+// decoder and the shared presentation of counts and static findings. No GPU.
+if let smoke = CommandLine.arguments.firstIndex(of: "--smoke-compat-report") {
+    guard smoke + 1 < CommandLine.arguments.count else {
+        print("smoke-compat-report: FAILED missing fixture path")
+        exit(1)
+    }
+    let path = CommandLine.arguments[smoke + 1]
+    let result = InspectionModel.run(URL(fileURLWithPath: path))
+    let report = result.compatJSON.flatMap(CompatibilityReport.parse)
+    var failures: [String] = []
+    if result.status != Int32(XENORA_OK) { failures.append("FFI status \(result.status)") }
+    if let report {
+        let summary = report.summary()
+        if report.schema_version != Int(XENORA_COMPAT_REPORT_SCHEMA_VERSION) { failures.append("schema") }
+        if report.status != "accepted" { failures.append("status \(report.status)") }
+        if report.imports?.ordinary.total != 2 || report.imports?.delayed.total != 3 {
+            failures.append("import totals")
+        }
+        if !summary.contains("static potential blockers") { failures.append("static finding wording") }
+        if summary.contains(path) { failures.append("absolute path disclosure") }
+    } else {
+        failures.append("the app could not decode the versioned JSON")
+    }
+    for failure in failures { print("smoke-compat-report: FAILED \(failure)") }
+    print("smoke-compat-report: \(failures.isEmpty ? "ok" : "\(failures.count) failed")")
+    exit(failures.isEmpty ? 0 : 1)
+}
+
 // `--smoke-inspection-order` checks that only the latest selection publishes an
 // inspection result. Files are never read: an injected reader answers after a delay
 // named by the file. It needs no GPU.
 if CommandLine.arguments.contains("--smoke-inspection-order") {
-    let reader: @Sendable (URL) -> (Int32, String) = { url in
+    let reader: @Sendable (URL) -> InspectionResult = { url in
         // "<delay in ms>-<ok|fail>-<tag>"
         let parts = url.lastPathComponent.split(separator: "-")
         Thread.sleep(forTimeInterval: Double(parts[0])! / 1000)
         let status = parts[1] == "ok" ? Int32(XENORA_OK) : Int32(XENORA_INVALID_ARGUMENT)
-        return (status, "report \(url.lastPathComponent)")
+        return InspectionResult(status: status, report: "report \(url.lastPathComponent)", compatJSON: nil)
     }
     func file(_ name: String) -> URL { URL(fileURLWithPath: "/nonexistent/\(name)") }
     func pause(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }

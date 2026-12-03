@@ -70,6 +70,8 @@ struct Machine {
     top: u64,
     /// x87 control, status and tag words.
     x87: [u16; 3],
+    /// The guest time-stamp counter: the value the next RDTSC reads.
+    tsc: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,6 +153,16 @@ fn bits_of(place: Place) -> u32 {
 
 fn truncate(value: u128, bits: u32) -> u128 {
     value % (1u128 << bits)
+}
+
+/// Reverse the bytes of the low `bits`, following MOVBE's memory ordering.
+fn reverse_bytes(value: u128, bits: u32) -> u128 {
+    let bytes = bits / 8;
+    let mut out = 0u128;
+    for index in 0..bytes {
+        out += ((value >> (8 * index)) & 0xFF) << (8 * (bytes - 1 - index));
+    }
+    out
 }
 
 fn bit(value: u128, index: u32) -> bool {
@@ -321,6 +333,7 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
     let none = Undefined::default();
     let af = Undefined { af: true, ..none };
     const RAX: usize = 0;
+    const RCX: usize = 1;
     const RDX: usize = 2;
     let rax = |bits| Place::Reg {
         index: RAX,
@@ -357,6 +370,12 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
         return Outcome::Done(none);
     }
     match name {
+        "movbe" => {
+            let bits = bits_of(places[0]);
+            let value = reverse_bytes(read(m, places[1], bits), bits);
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
         "add" | "adc" | "sub" | "sbb" | "cmp" => {
             let (a, b) = (read(m, places[0], bits), read(m, places[1], bits));
             let carry = m.flags.cf && matches!(name, "adc" | "sbb");
@@ -628,6 +647,27 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
                 destination: false,
             })
         }
+        "crc32" => {
+            // The definition: reflect both, append 32 zeros, divide modulo 2 by
+            // the polynomial, and reflect the remainder.
+            let reflect = |value: u128, bits: u32| -> u128 {
+                (0..bits)
+                    .filter(|index| bit(value, *index))
+                    .map(|index| 1u128 << (bits - 1 - index))
+                    .sum()
+            };
+            let source_bits = bits_of(places[1]);
+            let source = read(m, places[1], source_bits);
+            let initial = read(m, places[0], bits) % (1 << 32);
+            let mut rest = reflect(source, source_bits) << 32 ^ reflect(initial, 32) << source_bits;
+            for position in (32..32 + 64).rev() {
+                if bit(rest, position) {
+                    rest ^= 0x1_1EDC_6F41u128 << (position - 32);
+                }
+            }
+            write(m, places[0], reflect(rest, 32));
+            Outcome::Done(none)
+        }
         "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" => {
             let value = read(m, places[1], bits);
             let first = (0..bits).find(|index| bit(value, *index));
@@ -669,6 +709,196 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
                 }
             }
             Outcome::Done(undefined)
+        }
+        "andn" => {
+            // Intel SDM Vol. 2A, ANDN: the first source inverted, bitwise
+            // with the second. CF and OF clear; PF and AF are undefined.
+            let a = read(m, places[1], bits);
+            let b = read(m, places[2], bits);
+            let mut value = 0;
+            for index in 0..bits {
+                if !bit(a, index) && bit(b, index) {
+                    value += 1u128 << index;
+                }
+            }
+            write(m, places[0], value);
+            m.flags.cf = false;
+            m.flags.of = false;
+            m.flags.zf = value == 0;
+            m.flags.sf = bit(value, bits - 1);
+            Outcome::Done(Undefined {
+                pf: true,
+                af: true,
+                ..none
+            })
+        }
+        "blsi" | "blsmsk" | "blsr" => {
+            // Intel SDM Vol. 2A: lowest-set-bit forms of the single source.
+            let source = read(m, places[1], bits);
+            let zero = source == 0;
+            let minus_one = truncate(source.wrapping_sub(1), bits);
+            let negative = truncate((!source).wrapping_add(1), bits);
+            let mut value = 0;
+            for index in 0..bits {
+                let set = match name {
+                    "blsi" => bit(negative, index) && bit(source, index),
+                    "blsmsk" => bit(minus_one, index) != bit(source, index),
+                    _ => bit(minus_one, index) && bit(source, index),
+                };
+                if set {
+                    value += 1u128 << index;
+                }
+            }
+            write(m, places[0], value);
+            m.flags.cf = if name == "blsi" { !zero } else { zero };
+            m.flags.of = false;
+            m.flags.zf = name != "blsmsk" && value == 0;
+            m.flags.sf = bit(value, bits - 1);
+            Outcome::Done(Undefined {
+                pf: true,
+                af: true,
+                ..none
+            })
+        }
+        "bextr" | "bzhi" => {
+            // Intel SDM Vol. 2A: BEXTR takes START from control[7:0] and LEN
+            // from control[15:8] and extracts that window of the source, zero
+            // filled past its width; BZHI clears the bits at and above the
+            // index in control[7:0] and reports an out-of-range index in CF.
+            let source = read(m, places[1], bits);
+            let control = read(m, places[2], bits);
+            let low = control % 256;
+            let mut value = 0;
+            if name == "bextr" {
+                let len = (control / 256) % 256;
+                for index in 0..bits {
+                    let position = u128::from(index);
+                    if position >= low && position - low < len && bit(source, index) {
+                        value += 1u128 << (position - low);
+                    }
+                }
+                m.flags.cf = false;
+                m.flags.of = false;
+                m.flags.zf = value == 0;
+                write(m, places[0], value);
+                Outcome::Done(Undefined {
+                    sf: true,
+                    pf: true,
+                    af: true,
+                    ..none
+                })
+            } else {
+                for index in 0..bits {
+                    if u128::from(index) < low && bit(source, index) {
+                        value += 1u128 << index;
+                    }
+                }
+                m.flags.cf = low >= u128::from(bits);
+                m.flags.of = false;
+                m.flags.zf = value == 0;
+                m.flags.sf = bit(value, bits - 1);
+                write(m, places[0], value);
+                Outcome::Done(Undefined {
+                    pf: true,
+                    af: true,
+                    ..none
+                })
+            }
+        }
+        "shlx" | "shrx" | "sarx" => {
+            // Intel SDM Vol. 2B: the count is the second source masked to the
+            // operand width; no flags are written. Bit by bit, one step at a
+            // time, as the operation section describes.
+            let count = (read(m, places[2], bits) % u128::from(bits)) as u32;
+            let mut value = read(m, places[1], bits);
+            for _ in 0..count {
+                value = match name {
+                    "shlx" => truncate(value * 2, bits),
+                    "shrx" => value / 2,
+                    _ => {
+                        // Arithmetic: the sign bit re-enters at the top.
+                        value / 2
+                            + if bit(value, bits - 1) {
+                                1u128 << (bits - 1)
+                            } else {
+                                0
+                            }
+                    }
+                };
+            }
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
+        "rorx" => {
+            // Intel SDM Vol. 2B: rotate right by the immediate, masked to the
+            // operand width; no flags are written.
+            let count = (read(m, places[2], bits) % u128::from(bits)) as u32;
+            let start = read(m, places[1], bits);
+            let mut value = 0;
+            for index in 0..bits {
+                let from = (index + count) % bits;
+                if bit(start, from) {
+                    value += 1u128 << index;
+                }
+            }
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
+        "pdep" | "pext" => {
+            // Intel SDM Vol. 2A/2B: the second operand is the bit source and
+            // the third is the mask. PDEP consumes low source bits in mask
+            // order; PEXT compresses masked source bits downwards. Both leave
+            // every flag alone. Work a bit at a time, as the operation sections
+            // do, independently of the executor's shift implementation.
+            let source = read(m, places[1], bits);
+            let control = read(m, places[2], bits);
+            let mut value = 0;
+            if name == "pdep" {
+                let mut source_index = 0;
+                for destination in 0..bits {
+                    if bit(control, destination) {
+                        if bit(source, source_index) {
+                            value += 1u128 << destination;
+                        }
+                        source_index += 1;
+                    }
+                }
+            } else {
+                let mut destination = 0;
+                for source_index in 0..bits {
+                    if bit(control, source_index) {
+                        if bit(source, source_index) {
+                            value += 1u128 << destination;
+                        }
+                        destination += 1;
+                    }
+                }
+            }
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
+        "mulx" => {
+            // Intel SDM Vol. 2B MULX: the r/m operand is the unsigned
+            // multiplicand and RDX is the implicit unsigned multiplier. The
+            // ModRM register receives the high product; VEX.vvvv, printed as
+            // the second operand, receives the low product. Build the product
+            // by shifted additions so this reference does not share a multiply
+            // instruction with the executor. The low write happens first so
+            // that an identical first and second operand keeps the high half.
+            // No flag is written.
+            let multiplicand = read(m, places[2], bits);
+            let multiplier = read(m, rdx(bits), bits);
+            let limit = 1u128 << bits;
+            let mut product = 0u128;
+            for index in 0..bits {
+                if bit(multiplier, index) {
+                    // The full product fits in u128 at both supported widths.
+                    product += multiplicand << index;
+                }
+            }
+            write(m, places[1], product % limit);
+            write(m, places[0], product / limit);
+            Outcome::Done(none)
         }
         "bt" | "bts" | "btr" | "btc" => {
             let value = read(m, places[0], bits);
@@ -815,8 +1045,11 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             m.flags.sf = bit(value, 7);
             Outcome::Done(none)
         }
-        // The fences order memory accesses and compute nothing.
-        "nop" | "pause" | "lfence" | "mfence" | "sfence" => Outcome::Done(none),
+        // The fences order memory accesses and compute nothing. PREFETCHh is a
+        // cache hint: an implementation may ignore it, and Xenora accesses no
+        // memory for it, so its architectural result is no change at all.
+        "nop" | "endbr32" | "endbr64" | "pause" | "lfence" | "mfence" | "sfence"
+        | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
         "fninit" => {
             // Intel SDM Vol. 2A, "FINIT/FNINIT", Operation: FPUControlWord :=
             // 037FH, FPUStatusWord := 0, FPUTagWord := FFFFH. Nothing else here
@@ -825,22 +1058,41 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             Outcome::Done(none)
         }
         "cpuid" => {
-            // Xenora's guest CPUID contract, restated: the vendor "Xenora guest"
-            // and the five features whose every instruction exists, CMOV and
-            // POPCNT in leaf 1, LAHF/SAHF, LZCNT and long mode in leaf
-            // 0x8000_0001.
+            // Xenora's guest CPUID contract, restated: leaf 0 reports basic
+            // leaf 7 and the vendor "Xenora guest"; leaf 1 reports TSC (EDX
+            // bit 4), CX8 (EDX bit 8), CMOV (EDX bit 15), CMPXCHG16B (ECX bit
+            // 13), MOVBE (ECX bit 22) and POPCNT (ECX bit 23); leaf 7 subleaf
+            // 0 reports the complete BMI1 and BMI2 families (EBX bits 3 and 8), with EAX zero as the highest
+            // subleaf; leaves 2 through 6 are zero; LAHF/SAHF, LZCNT and long
+            // mode and RDTSCP appear in leaf 0x8000_0001.
             let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
             let values = match m.gpr[RAX] as u32 {
-                0 => [1, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-                1 => [0, 0, 1 << 23, 1 << 15],
+                0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
+                1 => [0, 0, 1 << 13 | 1 << 22 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
+                7 if m.gpr[RCX] as u32 == 0 => [0, (1 << 3) | (1 << 8), 0, 0],
                 0x8000_0000 => [0x8000_0001, 0, 0, 0],
-                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 29],
+                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 27 | 1 << 29],
                 _ => [0; 4],
             };
             // EAX, EBX, ECX and EDX, each zero-extended.
             for (index, value) in [0, 3, 1, 2].into_iter().zip(values) {
                 m.gpr[index] = u64::from(value);
             }
+            Outcome::Done(none)
+        }
+        "rdtsc" | "rdtscp" => {
+            // Intel SDM Vol. 2B, "RDTSC" and "RDTSCP": EDX takes the
+            // high-order 32 bits of the counter and EAX the low-order 32, and
+            // the high-order 32 bits of RAX and RDX are cleared. Xenora's
+            // counter then counts this read, modulo 2^64.
+            m.gpr[0] = m.tsc % (1 << 32);
+            m.gpr[2] = m.tsc / (1 << 32);
+            if name == "rdtscp" {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora's documented
+                // contract fixes that synthetic value to zero, so the write clears RCX.
+                m.gpr[1] = 0;
+            }
+            m.tsc = m.tsc.wrapping_add(1);
             Outcome::Done(none)
         }
         "push" => {
@@ -852,6 +1104,36 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             m.gpr[4] += 8;
             let value = u128::from(m.top);
             write(m, places[0], value);
+            Outcome::Done(none)
+        }
+        // SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ and POPF/POPFD/POPFQ: RFLAGS bits
+        // CF 0, PF 2, AF 4, ZF 6, SF 7 and OF 11. Bit 1 is reserved and reads
+        // as one. DF (bit 10) is not compared by this harness and starts clear,
+        // so PUSHFQ stores it as zero; `pushfq_and_popfq_run_on_the_dbt_shared_semantics`
+        // in `src/dbt.rs` covers it. The other bits of a popped word are ignored.
+        "pushfq" => {
+            let f = m.flags;
+            m.pushed = 1 << 1
+                | u64::from(f.cf)
+                | u64::from(f.pf) << 2
+                | u64::from(f.af) << 4
+                | u64::from(f.zf) << 6
+                | u64::from(f.sf) << 7
+                | u64::from(f.of) << 11;
+            m.gpr[4] -= 8;
+            Outcome::Done(none)
+        }
+        "popfq" => {
+            m.gpr[4] += 8;
+            let word = m.top;
+            m.flags = Flags {
+                cf: word & 1 != 0,
+                pf: word & 1 << 2 != 0,
+                af: word & 1 << 4 != 0,
+                zf: word & 1 << 6 != 0,
+                sf: word & 1 << 7 != 0,
+                of: word & 1 << 11 != 0,
+            };
             Outcome::Done(none)
         }
         "leave" => {
@@ -936,6 +1218,7 @@ impl Random {
             top: self.value(),
             // Any bit pattern: nothing interprets these words.
             x87: [self.next() as u16, self.next() as u16, self.next() as u16],
+            tsc: self.value(),
         }
     }
 }
@@ -953,6 +1236,7 @@ fn load(machine: &Machine, code: &[u8]) -> (CpuState, GuestMemory) {
     memory.write_u64(OPERAND, machine.operand).unwrap();
     memory.write_u64(STACK_TOP - 8, machine.pushed).unwrap();
     memory.write_u64(STACK_TOP, machine.top).unwrap();
+    memory.advance_time_stamp_counter_to(machine.tsc);
     let mut cpu = CpuState::new(ENTRY, 0);
     cpu.gpr = machine.gpr;
     let f = machine.flags;
@@ -1010,6 +1294,17 @@ fn every_fixture_instruction_matches_the_reference_in_both_engines() {
                 "{text} from {cpu:x?}"
             );
             assert_eq!(bytes(&dbt_memory), bytes(&memory), "{text}");
+            // Only RDTSC/RDTSCP moves the counter, also when an instruction faults.
+            for (engine, counter) in [
+                ("interpreter", memory.time_stamp_counter()),
+                ("DBT", dbt_memory.time_stamp_counter()),
+            ] {
+                assert_eq!(
+                    counter, expected.tsc,
+                    "{text}: time-stamp counter on the {engine} from {:#x}",
+                    machine.tsc
+                );
+            }
 
             let undefined = match outcome {
                 Outcome::DivideError => {
@@ -1076,7 +1371,21 @@ fn every_declared_form_is_executed_by_a_fixture() {
     let mut seen = BTreeSet::new();
     let vector = include_str!("x86/vector.txt");
     let float = include_str!("x86/float.txt");
-    for line in FIXTURE.lines().chain(vector.lines()).chain(float.lines()) {
+    let avx = include_str!("x86/avx.txt");
+    let forms = include_str!("x86/avx_forms.txt");
+    let fma = include_str!("x86/fma.txt");
+    let avx2 = include_str!("x86/avx2.txt");
+    let f16c = include_str!("x86/f16c.txt");
+    let fxstate = include_str!("x86/fxstate.txt");
+    let lines = FIXTURE.lines().chain(vector.lines()).chain(float.lines());
+    for line in lines
+        .chain(avx.lines())
+        .chain(forms.lines())
+        .chain(fma.lines())
+        .chain(avx2.lines())
+        .chain(f16c.lines())
+        .chain(fxstate.lines())
+    {
         let (hex, _) = line.split_once(" | ").unwrap();
         let code: Vec<u8> = hex
             .split(' ')
@@ -1090,9 +1399,19 @@ fn every_declared_form_is_executed_by_a_fixture() {
     }
     // Control flow and exits are covered by the tests below. String
     // instructions and the direction flag need their own memory layout and
-    // are covered form by form in `tests/cpu_rep.rs`.
+    // are covered form by form in `tests/cpu_rep.rs` and, for LODS, SCAS and
+    // CMPS, `tests/cpu_string_compare.rs`. CMPXCHG8B and CMPXCHG16B take an
+    // 8- or 16-byte operand and two register pairs, and are covered in
+    // `tests/x86_cmpxchg_pair.rs`.
     let separate = [
         Op::Ldmxcsr,
+        // RCP and RSQRT register and memory forms are exercised in both engines
+        // by `tests/x86_reciprocal.rs`, whose IEEE results are checked against
+        // Intel's published relative-error bound rather than a bit pattern.
+        Op::Rcpps,
+        Op::Rcpss,
+        Op::Rsqrtps,
+        Op::Rsqrtss,
         Op::Jcc,
         Op::Loop,
         Op::Loope,
@@ -1105,8 +1424,12 @@ fn every_declared_form_is_executed_by_a_fixture() {
         Op::Syscall,
         Op::Movs,
         Op::Stos,
+        Op::Lods,
+        Op::Scas,
+        Op::Cmps,
         Op::Cld,
         Op::Std,
+        Op::Cmpxchg8b,
     ];
     let mut missing: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (index, form) in FORMS.iter().enumerate() {
@@ -1165,6 +1488,11 @@ fn random_sequences_leave_identical_state_in_both_engines() {
             "{round}: {text:#?}"
         );
         assert_eq!(bytes(&dbt_memory), bytes(&memory), "{round}: {text:#?}");
+        assert_eq!(
+            dbt_memory.time_stamp_counter(),
+            memory.time_stamp_counter(),
+            "{round}: {text:#?}"
+        );
     }
 }
 
@@ -1278,8 +1606,12 @@ fn faulting_read_modify_write_changes_nothing() {
             && !case.text.contains(&format!("{name} word ptr"))
             && !case.text.contains(&format!("{name} dword ptr"))
             && !case.text.contains(&format!("{name} qword ptr"))
+            // PREFETCHh names an address but accesses no memory. Its no-fault
+            // control is `prefetch_hints_are_dual_engine_no_ops` in
+            // `tests/cpu_features.rs`.
             || [
-                "cmp", "test", "bt", "mul", "imul", "div", "idiv", "push", "nop",
+                "cmp", "test", "bt", "mul", "imul", "div", "idiv", "push", "nop", "mulx",
+                "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2",
             ]
             .contains(&name)
         {
@@ -1324,14 +1656,190 @@ fn faulting_read_modify_write_changes_nothing() {
 }
 
 #[test]
+fn pdep_pext_faulting_memory_mask_changes_nothing() {
+    // The mask is the ModRM operand. Point RSI at an unmapped address so the
+    // read faults before either engine writes the destination register.
+    for case in cases() {
+        let name = case.text.split(' ').next().unwrap();
+        if !matches!(name, "pdep" | "pext") || !case.text.contains(" ptr ") {
+            continue;
+        }
+        let machine = Random(13).machine();
+        for native in [false, true] {
+            let (mut cpu, mut memory) = load(&machine, &case.code);
+            cpu.gpr[6] = 0x4000; // RSI
+            cpu.gpr[7] = 0; // RDI
+            let before = cpu.clone();
+            let before_bytes = bytes(&memory);
+            let result = if native {
+                DbtEngine::new(16 * 1024)
+                    .unwrap()
+                    .run(&mut cpu, &mut memory, 1)
+            } else {
+                Interpreter::new(cpu, &mut memory, 1).run()
+            };
+            assert!(
+                matches!(result.exit_reason, ExitReason::MemoryFault(_)),
+                "{}: {:?}",
+                case.text,
+                result.exit_reason
+            );
+            assert_eq!(result.final_state, before, "{} native={native}", case.text);
+            assert_eq!(result.instructions_executed, 0, "{}", case.text);
+            assert_eq!(bytes(&memory), before_bytes, "{}", case.text);
+        }
+    }
+}
+
+#[test]
+fn pdep_pext_edge_masks_match_known_answers_in_both_engines() {
+    fn index(place: Place) -> usize {
+        match place {
+            Place::Reg { index, .. } => index,
+            _ => panic!("this test uses register forms"),
+        }
+    }
+    fn set(machine: &mut Machine, place: Place, value: u64) {
+        match place {
+            Place::Reg {
+                index,
+                bits: 32,
+                high: false,
+            } => machine.gpr[index] = u64::from(value as u32),
+            Place::Reg {
+                index,
+                bits: 64,
+                high: false,
+            } => machine.gpr[index] = value,
+            _ => panic!("this test uses 32- and 64-bit register forms"),
+        }
+    }
+
+    // (fixture text, bit source, mask, destination): zero mask, all-ones
+    // mask, sparse and adjacent masks, a high-bit-only result, aliased source
+    // and mask, and VEX.vvvv naming the highest register. The expected values
+    // are written here by hand from the operation sections, not produced by
+    // the executor or by the text reference.
+    let known: &[(&str, u64, u64, u64)] = &[
+        ("pdep ebx, r9d, ecx", 0x0000_000B, 0x0000_0005, 0x0000_0005),
+        ("pext ebx, r9d, ecx", 0x0000_000B, 0x0000_0005, 0x0000_0001),
+        ("pdep ebx, r9d, ecx", 0x0000_0001, 0x8000_0000, 0x8000_0000),
+        ("pext ebx, r9d, ecx", 0x8000_0000, 0x8000_0000, 0x0000_0001),
+        ("pdep ebx, r9d, ecx", 0xFFFF_FFFF, 0xAAAA_AAAA, 0xAAAA_AAAA),
+        ("pext ebx, r9d, ecx", 0xFFFF_FFFF, 0xAAAA_AAAA, 0x0000_FFFF),
+        ("pdep ebx, r9d, ecx", 0xFFFF_FFFF, 0, 0),
+        ("pext ebx, r9d, ecx", 0xFFFF_FFFF, 0, 0),
+        ("pdep ebx, r9d, ecx", 0x8000_0001, 0xFFFF_FFFF, 0x8000_0001),
+        ("pext ebx, r9d, ecx", 0x8000_0001, 0xFFFF_FFFF, 0x8000_0001),
+        ("pdep edx, edx, edx", 0x0000_00F0, 0x0000_00F0, 0x0000_0000),
+        ("pext edx, edx, edx", 0x0000_00F0, 0x0000_00F0, 0x0000_000F),
+        ("pdep ebx, r9d, r15d", 0x0000_0003, 0x0000_0005, 0x0000_0005),
+        ("pext ebx, r9d, r15d", 0x0000_000B, 0x0000_0005, 0x0000_0001),
+        (
+            "pdep rbx, r9, rcx",
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0,
+        ),
+        (
+            "pext rbx, r9, rcx",
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            1,
+        ),
+        (
+            "pdep rbx, r9, rcx",
+            0x0000_0000_0000_0001,
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+        ),
+        (
+            "pext rbx, r9, rcx",
+            0x0000_0000_0000_0001,
+            0x8000_0000_0000_0000,
+            0,
+        ),
+        (
+            "pdep rbx, r9, rcx",
+            u64::MAX,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0xAAAA_AAAA_AAAA_AAAA,
+        ),
+        (
+            "pext rbx, r9, rcx",
+            u64::MAX,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0000_0000_FFFF_FFFF,
+        ),
+        (
+            "pext rbx, r9, r15",
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            1,
+        ),
+        (
+            "pdep rdx, rdx, rdx",
+            0x0000_0000_0000_00F0,
+            0x0000_0000_0000_00F0,
+            0,
+        ),
+        (
+            "pext rdx, rdx, rdx",
+            0x0000_0000_0000_00F0,
+            0x0000_0000_0000_00F0,
+            0x0000_0000_0000_000F,
+        ),
+    ];
+    let all = cases();
+    for &(text, source, control, wanted) in known {
+        let case = all.iter().find(|case| case.text == text).unwrap();
+        let operands: Vec<_> = text.split_once(' ').unwrap().1.split(", ").collect();
+        let places: Vec<_> = operands.iter().map(|text| parse_place(text)).collect();
+        let mut machine = Random(1).machine();
+        machine.gpr = [0; 16];
+        set(&mut machine, places[1], source);
+        set(&mut machine, places[2], control);
+
+        let mut expected_machine = machine.clone();
+        assert!(
+            matches!(reference(&mut expected_machine, text), Outcome::Done(_)),
+            "{text}"
+        );
+        assert_eq!(expected_machine.gpr[index(places[0])], wanted, "{text}");
+        assert_eq!(expected_machine.flags, machine.flags, "{text}");
+
+        let (mut expected_cpu, expected_memory) = load(&expected_machine, &case.code);
+        expected_cpu.rip += case.code.len() as u64;
+        let (cpu, mut memory) = load(&machine, &case.code);
+        let interpreted = Interpreter::new(cpu, &mut memory, 1).run();
+        let (mut dbt_cpu, mut dbt_memory) = load(&machine, &case.code);
+        let translated = DbtEngine::new(16 * 1024)
+            .unwrap()
+            .run(&mut dbt_cpu, &mut dbt_memory, 1);
+        for (engine, result, actual_memory) in [
+            ("interpreter", interpreted, &memory),
+            ("DBT", translated, &dbt_memory),
+        ] {
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::StepLimitExceeded,
+                "{text} on the {engine}"
+            );
+            assert_eq!(result.final_state, expected_cpu, "{text} on the {engine}");
+            assert_eq!(bytes(actual_memory), bytes(&expected_memory), "{text}");
+        }
+    }
+}
+
+#[test]
 fn undeclared_and_ambiguous_encodings_are_rejected() {
     let rejected: &[&[u8]] = &[
         &[0xF0, 0x39, 0x0E],       // lock cmp [rsi], ecx: CMP writes nothing
         &[0xF2, 0x90],             // repne nop
         &[0xF3, 0xC3],             // rep ret
         &[0xF2, 0xA4],             // repne movsb
-        &[0xF3, 0xA6],             // repe cmpsb
-        &[0x67, 0x8B, 0x06],       // address-size override
+        &[0xF2, 0xAC],             // repne lodsb
+        &[0x67, 0xA4],             // movsb under the address-size override
         &[0x67, 0xA1, 0, 0, 0, 0], // mov eax, [moffs32]
         &[0x64, 0x2E, 0x8B, 0x06], // CS after FS
         &[0x66, 0x50],             // push ax
@@ -1440,6 +1948,132 @@ fn fninit_is_the_only_x87_encoding_accepted() {
 /// manual statement. The prefixes that are refused are in
 /// `undeclared_and_ambiguous_encodings_are_rejected`.
 #[test]
+fn mulx_destinations_hold_independent_halves_of_the_product() {
+    const MEM32: &str = "mulx r10d, r12d, dword ptr [rsi + 4*rdi + 16]";
+    const MEM64: &str = "mulx r10, r12, qword ptr [rsi + 4*rdi + 16]";
+    let all = cases();
+    // Text, source registers, exact destination answers. RDX is implicit and
+    // is set explicitly in each input set. The asymmetric pairs have different
+    // high and low halves, so exchanging the destinations fails; the last two
+    // make the first two operands identical, where the SDM says the single
+    // register keeps the high half.
+    type RegInputs = [(usize, u64)];
+    let checks: &[(&str, &RegInputs, &RegInputs)] = &[
+        (
+            "mulx ebx, r9d, ecx",
+            &[(1, 3), (2, 0x8000_0001)],
+            &[(3, 1), (9, 0x8000_0003)],
+        ),
+        (
+            "mulx rbx, r9, rcx",
+            &[(1, 0x8000_0000_0000_0001), (2, 3)],
+            &[(3, 1), (9, 0x8000_0000_0000_0003)],
+        ),
+        (
+            "mulx edx, r9d, edx",
+            &[(2, 0xFFFF_FFFF)],
+            &[(2, 0xFFFF_FFFE), (9, 1)],
+        ),
+        (MEM32, &[(2, 0x8000_0001)], &[(10, 1), (12, 0x8000_0003)]),
+        (
+            MEM64,
+            &[(2, u64::MAX)],
+            &[(10, 0xFFFF_FFFF_FFFF_FFFE), (12, 1)],
+        ),
+        (
+            "mulx ebx, r9d, ecx",
+            &[(1, 0x1_0002), (2, 0x3_0004)],
+            &[(3, 3), (9, 0xA_0008)],
+        ),
+        (
+            "mulx rbx, r9, rcx",
+            &[(1, 0x1_0000_0003), (2, 0x1_0000_0005)],
+            &[(3, 1), (9, 0x8_0000_000F)],
+        ),
+        ("mulx ebx, ebx, ecx", &[(1, 3), (2, 0x8000_0001)], &[(3, 1)]),
+        (
+            "mulx rbx, rbx, rcx",
+            &[(1, 0x8000_0000_0000_0001), (2, 3)],
+            &[(3, 1)],
+        ),
+    ];
+    for &(text, inputs, outputs) in checks {
+        let case = all
+            .iter()
+            .find(|case| case.text == text)
+            .unwrap_or_else(|| panic!("missing fixture {text}"));
+        let mut machine = Random(19).machine();
+        machine.gpr[6] = DATA;
+        machine.gpr[7] = 4;
+        match text {
+            MEM32 => machine.operand = 3,
+            MEM64 => machine.operand = u64::MAX,
+            _ => {}
+        }
+        for &(index, value) in inputs {
+            machine.gpr[index] = value;
+        }
+        let (cpu, _) = load(&machine, &case.code);
+        let mut expected = cpu;
+        expected.rip += case.code.len() as u64;
+        for &(index, value) in outputs {
+            expected.gpr[index] = value;
+        }
+        let (state, exit, _) = run_both(&machine, &case.code, 1);
+        assert_eq!(exit, ExitReason::StepLimitExceeded, "{text}");
+        assert_eq!(state, expected, "{text}");
+    }
+}
+
+#[test]
+fn mulx_faulting_memory_source_changes_nothing() {
+    for case in cases() {
+        let name = case.text.split(' ').next().unwrap();
+        if name != "mulx" || !case.text.contains(" ptr ") {
+            continue;
+        }
+        let machine = Random(23).machine();
+        for native in [false, true] {
+            let (mut cpu, _) = load(&machine, &case.code);
+            cpu.gpr[6] = 0x5000; // RSI: unmapped source address
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(
+                    ENTRY,
+                    case.code.len(),
+                    MemoryPermissions::READ_EXECUTE,
+                    &case.code,
+                )
+                .unwrap();
+            memory
+                .map_region_with_data(DATA, 0x100, MemoryPermissions::READ_WRITE, &[0xA5; 0x100])
+                .unwrap();
+            memory
+                .map_region(STACK, 0x100, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            let before = cpu.clone();
+            let before_bytes = bytes(&memory);
+            let result = if native {
+                DbtEngine::new(16 * 1024)
+                    .unwrap()
+                    .run(&mut cpu, &mut memory, 1)
+            } else {
+                Interpreter::new(cpu, &mut memory, 1).run()
+            };
+            assert!(
+                matches!(result.exit_reason, ExitReason::MemoryFault(_)),
+                "{}: {:?}",
+                case.text,
+                result.exit_reason
+            );
+            assert_eq!(result.final_state, before, "{} native={native}", case.text);
+            assert_eq!(result.instructions_executed, 0, "{}", case.text);
+            assert_eq!(bytes(&memory), before_bytes, "{}", case.text);
+        }
+    }
+}
+
+#[test]
 fn prefixes_accepted_before_fninit_have_no_effect() {
     let machine = Random(11).machine();
     for prefix in [0x2E_u8, 0x64, 0x65, 0x40, 0x41, 0x48, 0x4F] {
@@ -1487,6 +2121,11 @@ fn run_both(machine: &Machine, code: &[u8], budget: usize) -> (CpuState, ExitRea
         "{code:02X?}"
     );
     assert_eq!(bytes(&dbt_memory), bytes(&memory), "{code:02X?}");
+    assert_eq!(
+        dbt_memory.time_stamp_counter(),
+        memory.time_stamp_counter(),
+        "{code:02X?}"
+    );
     (interpreted.final_state, interpreted.exit_reason, memory)
 }
 
@@ -1585,6 +2224,7 @@ fn bit_scans_and_bit_tests_follow_the_architecture() {
             pushed: 0,
             top: STACK_TOP,
             x87: [0x037F, 0, 0xFFFF],
+            tsc: 0,
         }
     }
 
@@ -1693,6 +2333,102 @@ fn flags_survive_when_the_next_flag_writer_is_never_reached() {
         // 1 - 2 borrows and is negative; it neither overflows nor is zero.
         assert!(state.flags.cf && state.flags.sf, "{middle:02X?}");
         assert!(!state.flags.zf && !state.flags.of, "{middle:02X?}");
+    }
+}
+
+#[test]
+fn crc32_reads_exactly_its_source_and_changes_only_its_destination() {
+    let end = DATA + 0x100;
+    let forms: [(&[u8], u64); 7] = [
+        (&[0xF2, 0x0F, 0x38, 0xF0, 0x03], 1), // crc32 eax, byte ptr [rbx]
+        (&[0x66, 0xF2, 0x0F, 0x38, 0xF0, 0x03], 1), // 66 has no effect on a byte source
+        (&[0xF2, 0x48, 0x0F, 0x38, 0xF0, 0x03], 1), // crc32 rax, byte ptr [rbx]
+        (&[0x66, 0xF2, 0x0F, 0x38, 0xF1, 0x03], 2), // crc32 eax, word ptr [rbx]
+        (&[0xF2, 0x0F, 0x38, 0xF1, 0x03], 4), // crc32 eax, dword ptr [rbx]
+        (&[0xF2, 0x48, 0x0F, 0x38, 0xF1, 0x03], 8), // crc32 rax, qword ptr [rbx]
+        (&[0xF2, 0x66, 0x48, 0x0F, 0x38, 0xF1, 0x03], 8), // REX.W over 66
+    ];
+    for (code, width) in forms {
+        let mut machine = Random(0xC3C).machine();
+        machine.gpr[0] = 0xAAAA_AAAA_0000_0000;
+        machine.flags = Flags {
+            cf: true,
+            of: true,
+            af: true,
+            ..Flags::default()
+        };
+        // The bytes 00 to 07 at the end of the region.
+        let image = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        for native in [false, true] {
+            let run = |rbx: u64, gs: u64, code: &[u8]| {
+                let (mut cpu, mut memory) = load(&machine, code);
+                memory.write_bytes(end - 8, &image).unwrap();
+                cpu.gpr[3] = rbx;
+                cpu.gs_base = gs;
+                let before = cpu.clone();
+                let result = if native {
+                    DbtEngine::new(16 * 1024)
+                        .unwrap()
+                        .run(&mut cpu, &mut memory, 1)
+                } else {
+                    Interpreter::new(cpu, &mut memory, 1).run()
+                };
+                (before, result)
+            };
+            // An independent bitwise CRC of the bytes that should be read.
+            let mut crc = 0u32;
+            for byte in &image[8 - width as usize..] {
+                for index in 0..8 {
+                    let top = (crc ^ u32::from(byte >> index)) & 1;
+                    crc = (crc / 2) ^ (top * 0x82F6_3B78);
+                }
+            }
+            let (mut wanted, result) = run(end - width, 0, code);
+            wanted.gpr[0] = u64::from(crc);
+            wanted.rip += code.len() as u64;
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(result.final_state, wanted, "{code:02X?}");
+
+            let prefixed = [&[0x65][..], code].concat();
+            let (_, result) = run(end - width - 0x777, 0x777, &prefixed);
+            assert_eq!(result.final_state.gpr[0], u64::from(crc), "{code:02X?}");
+
+            let (before, result) = run(end - width + 1, 0, code);
+            let fault = MemoryError::UnmappedAddress(end);
+            assert_eq!(result.exit_reason, ExitReason::MemoryFault(fault));
+            assert_eq!(result.final_state, before, "{code:02X?}");
+
+            const LIMIT: u64 = 0x0000_8000_0000_0000;
+            for address in [LIMIT, LIMIT - width + 1, 1 << 63] {
+                let (before, result) = run(address, 0, code);
+                if address < LIMIT && width == 1 {
+                    continue;
+                }
+                assert_eq!(result.exit_reason, ExitReason::GeneralProtection);
+                assert_eq!(result.final_state, before, "{code:02X?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn crc32_neighbours_are_rejected() {
+    let rejected: &[&[u8]] = &[
+        &[0xF3, 0x0F, 0x38, 0xF1, 0xC1],       // F3 selects no such form
+        &[0xF2, 0xF3, 0x0F, 0x38, 0xF1, 0xC1], // both repeat prefixes
+        &[0xF0, 0xF2, 0x0F, 0x38, 0xF1, 0x03], // LOCK
+        &[0xF2, 0x0F, 0x38, 0xF2, 0xC1],       // unassigned
+        &[0xF2, 0x0F, 0x3A, 0xF1, 0xC1, 0x00], // the other escape
+    ];
+    for code in rejected {
+        let machine = Random(0xC4C).machine();
+        let padded = [code, &[0x90; 8][..]].concat();
+        let (state, exit, _) = run_both(&machine, &padded, 1);
+        assert!(
+            matches!(exit, ExitReason::IllegalInstruction(_)),
+            "{code:02X?}: {exit:?}"
+        );
+        assert_eq!(state.rip, ENTRY, "{code:02X?}");
     }
 }
 

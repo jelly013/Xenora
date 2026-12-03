@@ -40,15 +40,10 @@ if [ -z "$gxx" ] || [ ! -x "$gxx" ]; then
     exit 1
 fi
 flavor=
-linker=${LLD_LINK:-}
-if [ -z "$linker" ]; then
-    linker=/opt/homebrew/opt/lld/bin/lld-link
-    if [ ! -x "$linker" ]; then
-        host=$(rustc -vV | sed -n 's/^host: //p')
-        linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-        flavor="-flavor link"
-    fi
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
+case "${linker##*/}" in
+    rust-lld) flavor="-flavor link" ;;
+esac
 if [ -z "$linker" ] || [ ! -x "$linker" ]; then
     echo "missing tool: lld-link (set LLD_LINK, or install lld)" >&2
     exit 1
@@ -108,11 +103,10 @@ cd "$out"
 printf '%s' "$native" > toolchain-native.txt
 
 # The program is built without exceptions and without RTTI, because the guest
-# runtime provides neither. It is also built without the thread-safe
-# initialisation of function-local statics, because the guest runtime's C++
-# surface is the allocation operators and not the guard ABI. The function-local
-# static is still built once, on first use, in the main thread.
-cxxflags="-fno-exceptions -fno-rtti -fno-threadsafe-statics"
+# runtime provides neither. Function-local statics use the Itanium C++ ABI
+# guard services now, so the compiler's default thread-safe initialisation is
+# left enabled and exercises those services in the hosted C++ path too.
+cxxflags="-fno-exceptions -fno-rtti"
 
 # The control's missing service. The program references the symbol without
 # calling it, so the four running variants need a local definition of it and

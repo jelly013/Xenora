@@ -15,7 +15,7 @@ use std::sync::Arc;
 use xenora_loader::cpu::{ExitReason, Register};
 use xenora_loader::graphics::{
     CommandListType, GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle,
-    ResourceDesc, ResourceDimension, ResourceStates,
+    ResourceDesc, ResourceDimension, ResourceStates, SharedBackendRenderer,
 };
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::memory::GuestMemory;
@@ -81,7 +81,7 @@ fn test_d3d12_device_and_resource_lifecycle() {
     ctx.cmd_set_viewport(cmd_list, 64, 64).expect("viewport");
     ctx.cmd_set_render_targets(cmd_list, Some(rt), [0, 0, 0, 255])
         .expect("render target");
-    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 48)
+    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 16)
         .expect("vertex buffer");
     ctx.cmd_draw_instanced(cmd_list, 3, 1, 0, 0).expect("draw");
 
@@ -348,7 +348,7 @@ fn test_d3d12_native_metal_missing_backend_fails() {
     ctx.cmd_set_viewport(list, 4, 3).unwrap();
     ctx.cmd_set_render_targets(list, None, [0, 0, 0, 255])
         .unwrap();
-    ctx.cmd_set_vertex_buffer(list, vb, 0, 48).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
     ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
     ctx.close_command_list(list).unwrap();
 
@@ -625,6 +625,7 @@ fn indexed_vertices() -> Vec<u8> {
 }
 
 struct IndexedRig {
+    device: GraphicsHandle,
     ctx: GraphicsContext,
     memory: GuestMemory,
     queue: GraphicsHandle,
@@ -686,6 +687,7 @@ fn indexed_rig() -> IndexedRig {
             .unwrap();
     }
     IndexedRig {
+        device,
         ctx,
         memory,
         queue,
@@ -824,17 +826,13 @@ fn test_d3d12_indexed_draw_errors() {
             (3, 1, 0, 0),
             GraphicsError::InvalidResourceHandle,
         ),
+        // Since #2125 a longer count is a triangle list; this one reads
+        // past the eight indices of the buffer.
         (
-            "count not one triangle",
+            "list past the index buffer",
             (ib16, 0, R16_UINT),
-            (6, 1, 0, 0),
-            GraphicsError::InvalidDescriptor,
-        ),
-        (
-            "bad count with zero instances",
-            (ib16, 0, R16_UINT),
-            (6, 0, 0, 0),
-            GraphicsError::InvalidDescriptor,
+            (9, 1, 0, 0),
+            GraphicsError::IndexOutOfRange,
         ),
         (
             "two instances",
@@ -916,7 +914,7 @@ fn test_d3d12_indexed_draw_errors() {
     );
     // An index buffer whose guest backing would wrap the address space is
     // rejected, not read at a wrapped address.
-    let device = ctx.create_device().unwrap();
+    let device = rig.device;
     // The read's start wraps (start 8 at 2 bytes each), then only its end does.
     for (guest_addr, start) in [(u64::MAX - 8, 8), (u64::MAX - 2, 0)] {
         let wrapping = rig
@@ -953,33 +951,11 @@ fn test_d3d12_indexed_draw_errors() {
     ignore = "needs native Metal device; run scripts/test-gpu.sh"
 )]
 fn test_d3d12_indexed_draw_native_metal() {
-    use xenora_metal::NativeCompute;
-    use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
-
-    let vs_bytes = include_bytes!("../../../fixtures/rdna2/x9-constant-vs.bin");
-    let ps_bytes = include_bytes!("../../../fixtures/rdna2/x9-constant-ps.bin");
-    let msl = compile_graphics(Architecture::Gfx1030, vs_bytes, ps_bytes)
-        .expect("compile graphics RDNA2 shaders")
-        .msl;
-    let gpu = Arc::new(NativeCompute::new().expect("native Metal GPU device"));
-    let render = {
-        let gpu = gpu.clone();
-        let msl = msl.clone();
-        move |vtx: &[[f32; 4]; 3], vp: (usize, usize), cc: [u8; 4]| {
-            gpu.render_rgba8(
-                &msl,
-                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
-                vtx,
-                &[[0.0; 4]; 3],
-                [vp.0, vp.1],
-                cc,
-            )
-            .map_err(|e| GraphicsError::BackendError(format!("Metal GPU error: {e:?}")))
-        }
-    };
+    let render = native_metal_renderer();
     let direct = render(&INDEXED_TRIANGLE, (16, 16), [0, 0, 0, 255]).expect("direct render");
     let mut rig = indexed_rig();
-    rig.ctx.set_metal_backend(render);
+    rig.ctx
+        .set_metal_backend(move |vertices, viewport, clear| render(vertices, viewport, clear));
     let ib16 = rig.ib16;
     let outcome = run_indexed(&mut rig, (ib16, 0, R16_UINT), (3, 1, 2, -1)).expect("indexed");
     assert_eq!(outcome.backend, GraphicsBackendId::MetalNative);
@@ -1000,4 +976,386 @@ fn test_d3d12_indexed_draw_native_metal() {
         .count();
     assert!((1..256).contains(&red), "{red} red pixels");
     println!("indexed native Metal draw: {red} of 256 pixels covered");
+}
+
+fn native_metal_renderer() -> SharedBackendRenderer {
+    use xenora_metal::NativeCompute;
+    use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+
+    let vs_bytes = include_bytes!("../../../fixtures/rdna2/x9-constant-vs.bin");
+    let ps_bytes = include_bytes!("../../../fixtures/rdna2/x9-constant-ps.bin");
+    let msl = compile_graphics(Architecture::Gfx1030, vs_bytes, ps_bytes)
+        .expect("compile graphics RDNA2 shaders")
+        .msl;
+    let gpu = Arc::new(NativeCompute::new().expect("native Metal GPU device"));
+    Arc::new(move |vtx, vp, cc| {
+        gpu.render_rgba8(
+            &msl,
+            [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+            vtx,
+            &[[0.0; 4]; 3],
+            [vp.0, vp.1],
+            cc,
+        )
+        .map_err(|e| GraphicsError::BackendError(format!("Metal GPU error: {e:?}")))
+    })
+}
+
+/// Two disjoint triangles in a 16x16 target. The first occupies the upper
+/// left, the second the lower right, so a draw that clears the whole target
+/// loses the first triangle.
+fn accumulation_vertices() -> [[f32; 4]; 6] {
+    use xenora_loader::graphics::GraphicsContext;
+    let clip = |x: f32, y: f32| [x / 8.0 - 1.0, 1.0 - y / 8.0, 0.5, 1.0];
+    let vertices = [
+        clip(1.0, 1.0),
+        clip(4.0, 1.0),
+        clip(1.0, 4.0),
+        clip(10.0, 10.0),
+        clip(15.0, 10.0),
+        clip(10.0, 15.0),
+    ];
+    assert_eq!(
+        GraphicsContext::execute_software_reference_draw(
+            vertices[..3].try_into().unwrap(),
+            (16, 16),
+            [0, 0, 0, 255],
+        )
+        .unwrap()
+        .chunks(4)
+        .filter(|p| *p == [255, 0, 0, 255])
+        .count(),
+        6
+    );
+    vertices
+}
+
+#[test]
+fn test_presentation_uses_the_last_draw_viewport() {
+    use xenora_loader::memory::MemoryPermissions;
+
+    const VB_ADDR: u64 = 0xa_0000;
+    let mut ctx = GraphicsContext::new();
+    let device = ctx.create_device().unwrap();
+    let queue = ctx
+        .create_command_queue(device, CommandListType::Direct)
+        .unwrap();
+    let allocator = ctx
+        .create_command_allocator(device, CommandListType::Direct)
+        .unwrap();
+    let list = ctx
+        .create_command_list(device, allocator, CommandListType::Direct)
+        .unwrap();
+    let buffer = ctx
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(VB_ADDR),
+        )
+        .unwrap();
+    let vertices: [[f32; 4]; 3] = [
+        [-1.0, -1.0, 0.5, 1.0],
+        [3.0, -1.0, 0.5, 1.0],
+        [-1.0, 3.0, 0.5, 1.0],
+    ];
+    let vertex_bytes: Vec<_> = vertices
+        .into_iter()
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(VB_ADDR, 0x1000, MemoryPermissions::READ_ONLY, &vertex_bytes)
+        .unwrap();
+
+    // Every pixel center of the 4×3 viewport lies inside the full-screen triangle.
+    let drawn_pixels = [255, 0, 0, 255].repeat(12);
+    let clear = [19, 43, 93, 251];
+    for (sequence, trailing_viewport) in [(2, 3), (3, 4)].into_iter().enumerate() {
+        ctx.cmd_set_viewport(list, 4, 3).unwrap();
+        ctx.cmd_set_render_targets(list, None, clear).unwrap();
+        ctx.cmd_set_vertex_buffer(list, buffer, 0, 16).unwrap();
+        ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        ctx.cmd_set_viewport(list, trailing_viewport.0, trailing_viewport.1)
+            .unwrap();
+        ctx.close_command_list(list).unwrap();
+
+        let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+        assert_eq!(
+            (outcome.width, outcome.height),
+            (4, 3),
+            "{trailing_viewport:?}"
+        );
+        assert_eq!(outcome.draw_count, 1);
+        assert_eq!(outcome.pixels, drawn_pixels);
+        {
+            let presentation = ctx.last_presentation.lock().unwrap();
+            assert_eq!((presentation.width, presentation.height), (4, 3));
+            assert_eq!(presentation.draw_count, 1);
+            assert_eq!(presentation.frame_index, sequence as u64 + 1);
+            assert_eq!(presentation.pixels, drawn_pixels);
+        }
+        ctx.reset_command_list(list, allocator).unwrap();
+    }
+
+    // With no draw, the latest viewport still sizes the clear-only output.
+    ctx.cmd_set_viewport(list, 4, 3).unwrap();
+    ctx.cmd_set_render_targets(list, None, clear).unwrap();
+    ctx.cmd_set_viewport(list, 2, 3).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+    let clear_pixels = clear.repeat(6);
+    assert_eq!((outcome.width, outcome.height), (2, 3));
+    assert_eq!(outcome.draw_count, 0);
+    assert_eq!(outcome.pixels, clear_pixels);
+    let presentation = ctx.last_presentation.lock().unwrap();
+    assert_eq!((presentation.width, presentation.height), (2, 3));
+    assert_eq!(presentation.draw_count, 0);
+    assert_eq!(presentation.frame_index, 3);
+    assert_eq!(presentation.pixels, clear_pixels);
+}
+
+#[test]
+fn test_draws_accumulate_across_viewports_in_target_rows() {
+    check_draws_across_viewports(GraphicsContext::new(), GraphicsBackendId::SoftwareReference);
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "needs native Metal device; run scripts/test-gpu.sh"
+)]
+fn test_draws_accumulate_across_viewports_in_target_rows_on_native_metal() {
+    let mut ctx = GraphicsContext::new();
+    let render = native_metal_renderer();
+    ctx.set_metal_backend(move |vertices, viewport, clear| render(vertices, viewport, clear));
+    check_draws_across_viewports(ctx, GraphicsBackendId::MetalNative);
+}
+
+fn check_draws_across_viewports(mut ctx: GraphicsContext, backend: GraphicsBackendId) {
+    use xenora_loader::memory::MemoryPermissions;
+
+    const VB_ADDR: u64 = 0xa_0000;
+    const CLEAR: [u8; 4] = [19, 43, 93, 251];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let device = ctx.create_device().unwrap();
+    let queue = ctx
+        .create_command_queue(device, CommandListType::Direct)
+        .unwrap();
+    let allocator = ctx
+        .create_command_allocator(device, CommandListType::Direct)
+        .unwrap();
+    let list = ctx
+        .create_command_list(device, allocator, CommandListType::Direct)
+        .unwrap();
+    let vertices: [[f32; 4]; 6] = [
+        [-1.0, -1.0, 0.5, 1.0],
+        [3.0, -1.0, 0.5, 1.0],
+        [-1.0, 3.0, 0.5, 1.0],
+        [5.0, 5.0, 0.5, 1.0],
+        [6.0, 5.0, 0.5, 1.0],
+        [5.0, 6.0, 0.5, 1.0],
+    ];
+    let bytes: Vec<_> = vertices
+        .into_iter()
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(VB_ADDR, 0x1000, MemoryPermissions::READ_ONLY, &bytes)
+        .unwrap();
+    let buffer = ctx
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: bytes.len() as u64,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(VB_ADDR),
+        )
+        .unwrap();
+    let target = ctx
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 4,
+                height: 4,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            ResourceStates::RENDER_TARGET,
+            None,
+        )
+        .unwrap();
+
+    for width in [3, 2] {
+        ctx.cmd_set_render_targets(list, Some(target), CLEAR)
+            .unwrap();
+        // Seed every target row with the clear color; the first triangle is offscreen.
+        ctx.cmd_set_viewport(list, 4, 4).unwrap();
+        ctx.cmd_set_vertex_buffer(list, buffer, 48, 16).unwrap();
+        ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        // Paint the top three rows, then observe them through a narrower viewport.
+        ctx.cmd_set_viewport(list, 4, 3).unwrap();
+        ctx.cmd_set_vertex_buffer(list, buffer, 0, 16).unwrap();
+        ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        ctx.cmd_set_viewport(list, width, 4).unwrap();
+        ctx.cmd_set_vertex_buffer(list, buffer, 48, 16).unwrap();
+        ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        ctx.close_command_list(list).unwrap();
+
+        let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+        let expected_viewport = [RED.repeat(width * 3), CLEAR.repeat(width)].concat();
+        assert_eq!(outcome.backend, backend);
+        assert_eq!(
+            (outcome.width, outcome.height, outcome.draw_count),
+            (width, 4, 3)
+        );
+        assert_eq!(outcome.pixels, expected_viewport);
+        {
+            let presentation = ctx.last_presentation.lock().unwrap();
+            assert_eq!((presentation.width, presentation.height), (width, 4));
+            assert_eq!(presentation.pixels, expected_viewport);
+        }
+        let expected_resource = [RED.repeat(12), CLEAR.repeat(4)].concat();
+        assert_eq!(
+            ctx.resource_bytes(target).unwrap(),
+            expected_resource.as_slice()
+        );
+        ctx.reset_command_list(list, allocator).unwrap();
+    }
+
+    // A new bind clears the whole target even if its first draw is smaller.
+    let rebound_clear = [7, 8, 9, 255];
+    ctx.cmd_set_render_targets(list, Some(target), rebound_clear)
+        .unwrap();
+    ctx.cmd_set_viewport(list, 2, 2).unwrap();
+    ctx.cmd_set_vertex_buffer(list, buffer, 48, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.close_command_list(list).unwrap();
+
+    let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+    assert_eq!(
+        (outcome.width, outcome.height, outcome.draw_count),
+        (2, 2, 1)
+    );
+    assert_eq!(outcome.pixels, rebound_clear.repeat(4));
+    assert_eq!(
+        ctx.resource_bytes(target).unwrap(),
+        rebound_clear.repeat(16)
+    );
+}
+
+#[test]
+fn test_draws_accumulate_until_an_explicit_clear() {
+    use xenora_loader::memory::MemoryPermissions;
+
+    const VB_ADDR: u64 = 0x9_0000;
+    let mut ctx = GraphicsContext::new();
+    let device = ctx.create_device().unwrap();
+    let queue = ctx
+        .create_command_queue(device, CommandListType::Direct)
+        .unwrap();
+    let alloc = ctx
+        .create_command_allocator(device, CommandListType::Direct)
+        .unwrap();
+    let list = ctx
+        .create_command_list(device, alloc, CommandListType::Direct)
+        .unwrap();
+
+    let vertices = accumulation_vertices();
+    let mut vertex_bytes = Vec::new();
+    for position in vertices {
+        for value in position {
+            vertex_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let vb = {
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Buffer,
+            width: vertex_bytes.len() as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: false,
+        };
+        ctx.create_committed_resource(
+            device,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(VB_ADDR),
+        )
+        .unwrap()
+    };
+    let rt = {
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        ctx.create_committed_resource(device, desc, ResourceStates::RENDER_TARGET, None)
+            .unwrap()
+    };
+    let memory = {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(VB_ADDR, 0x1000, MemoryPermissions::READ_ONLY, &vertex_bytes)
+            .unwrap();
+        memory
+    };
+
+    ctx.cmd_set_viewport(list, 16, 16).unwrap();
+    ctx.cmd_set_render_targets(list, Some(rt), [0, 0, 0, 255])
+        .unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 48, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let first = ctx.execute_command_list(queue, list, &memory).unwrap();
+    assert_eq!(first.draw_count, 2);
+    assert_eq!(first.pixels, ctx.resource_bytes(rt).unwrap());
+
+    let pixel = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let at = (y * 16 + x) * 4;
+        pixels[at..at + 4].try_into().unwrap()
+    };
+    assert_eq!(pixel(&first.pixels, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 11, 11), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 8, 8), [0, 0, 0, 255]);
+    // (2.5, 2.5) lies on the hypotenuse x + y = 5, a right edge, which the
+    // top-left fill rule leaves uncovered (#1777).
+    assert_eq!(pixel(&first.pixels, 2, 2), [0, 0, 0, 255]);
+
+    ctx.reset_command_list(list, alloc).unwrap();
+    ctx.cmd_set_viewport(list, 16, 16).unwrap();
+    ctx.cmd_set_render_targets(list, Some(rt), [7, 8, 9, 255])
+        .unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 48, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let second = ctx.execute_command_list(queue, list, &memory).unwrap();
+    assert_eq!(second.draw_count, 1);
+    assert_eq!(second.pixels, ctx.resource_bytes(rt).unwrap());
+    assert_eq!(pixel(&second.pixels, 1, 1), [7, 8, 9, 255]);
+    assert_eq!(pixel(&second.pixels, 11, 11), [255, 0, 0, 255]);
 }

@@ -12,18 +12,27 @@
 #
 # enc = "string" is a string instruction: its source is [RSI], which FS or GS
 # may override, its destination is [RDI], and it accepts the REP prefix (F3).
+# CMPS and SCAS also accept REPNE (F2); on them F3 is REPE.
 #
 # lock = true accepts the LOCK prefix (F0) when the ModRM operand is memory. A
 # group names the operations it accepts LOCK on, and the generator accepts it on
 # every ALU operation but CMP. Every other use of LOCK is rejected, as the
 # architecture's #UD.
 #
-# rm = N requires the ModRM r/m field to be N. It needs register_only, so the
-# form matches exactly one ModRM byte. At most one form per opcode and digit.
+# rm = N or [N, ...] restricts the ModRM r/m field to those values. It needs
+# register_only, so the form matches exactly those ModRM bytes. At most one
+# form per opcode and digit.
 #
-# prefix is a mandatory prefix: "66", "f3" or "f2", and "66" in maps 0f38 and 0f3a. SSE forms use size x (XMM)
+# prefix is a mandatory prefix: "66", "f3" or "f2", "66" or "f2" in map 0f38 and "66" in map 0f3a. SSE forms use size x (XMM)
 # and give the ModRM operand width in src: x = 16 bytes, q = 8, d = 4, w = 2.
 # A 16-byte memory operand must be aligned unless unaligned = true.
+#
+# A [[vex]] entry is a VEX-encoded form. length is "128", "256" or "any" (VEX.L) and w
+# is "0", "1" or "any" (VEX.W, the default). nds = true takes a
+# further register from VEX.vvvv, which must otherwise be all ones: a source, or the
+# destination of rm_imm_xmm. src is the memory
+# width: v = the vector length. Operands may have any alignment unless aligned = true.
+# Blends by a fourth register name it in bits 7:4 of their immediate.
 #
 # size: b = 8-bit, v = 16/32/64-bit by 0x66 and REX.W, q = 64-bit always,
 #       y = 32/64-bit only, n = no operand. imm: ib = signed 8-bit,
@@ -58,6 +67,7 @@ dec = { writes = "zf sf of pf af", ref = "sdm DEC" }
 neg = { writes = "cf zf sf of pf af", ref = "sdm NEG" }
 not = { ref = "sdm NOT" }
 mov = { ref = "sdm MOV" }
+movbe = { ref = "sdm MOVBE" }
 movzx = { ref = "sdm MOVZX" }
 movsx = { ref = "sdm MOVSX/MOVSXD" }
 movsxd = { ref = "sdm MOVSX/MOVSXD" }
@@ -65,6 +75,9 @@ lea = { ref = "sdm LEA" }
 xchg = { ref = "sdm XCHG" }
 xadd = { writes = "cf zf sf of pf af", ref = "sdm XADD" }
 cmpxchg = { writes = "cf zf sf of pf af", ref = "sdm CMPXCHG" }
+# CMPXCHG8B, and CMPXCHG16B with REX.W: the memory operand is twice the
+# operand size. Only ZF is written.
+cmpxchg8b = { writes = "zf", ref = "sdm CMPXCHG8B/CMPXCHG16B" }
 bswap = { ref = "sdm BSWAP" }
 cwde = { ref = "sdm CBW/CWDE/CDQE" }
 cdq = { ref = "sdm CWD/CDQ/CQO" }
@@ -93,6 +106,25 @@ bsr = { writes = "zf", undefined = "cf sf of pf af", ref = "sdm BSR" }
 popcnt = { writes = "cf zf sf of pf af", ref = "sdm POPCNT" }
 tzcnt = { writes = "cf zf", undefined = "sf of pf af", ref = "sdm TZCNT" }
 lzcnt = { writes = "cf zf", undefined = "sf of pf af", ref = "sdm LZCNT" }
+# BMI1/BMI2: VEX-only scalar bit manipulation. CF and OF are cleared, PF and
+# AF architecturally undefined. BLSI sets CF when the source is nonzero, BLSR
+# and BLSMSK when it is zero; the variable shifts and RORX write no flags.
+andn = { writes = "cf zf sf of", undefined = "pf af", ref = "sdm ANDN" }
+blsi = { writes = "cf zf sf of", undefined = "pf af", ref = "sdm BLSI" }
+blsmsk = { writes = "cf zf sf of", undefined = "pf af", ref = "sdm BLSMSK" }
+blsr = { writes = "cf zf sf of", undefined = "pf af", ref = "sdm BLSR" }
+bextr = { writes = "cf zf of", undefined = "sf pf af", ref = "sdm BEXTR" }
+bzhi = { writes = "cf zf sf of", undefined = "pf af", ref = "sdm BZHI" }
+shlx = { ref = "sdm SHLX/SHRX/SARX" }
+shrx = { ref = "sdm SHLX/SHRX/SARX" }
+sarx = { ref = "sdm SHLX/SHRX/SARX" }
+rorx = { ref = "sdm RORX" }
+# PDEP deposits low-order source bits into the positions selected by the mask;
+# PEXT compresses the masked source bits into low-order positions. Neither
+# instruction writes a flag.
+pdep = { ref = "sdm PDEP" }
+pext = { ref = "sdm PEXT" }
+mulx = { ref = "sdm MULX" }
 push = { ref = "sdm PUSH" }
 pop = { ref = "sdm POP" }
 leave = { ref = "sdm LEAVE" }
@@ -106,22 +138,45 @@ loop = { terminator = true, ref = "sdm LOOP/LOOPcc" }
 jrcxz = { terminator = true, ref = "sdm Jcc" }
 ret = { terminator = true, ref = "sdm RET" }
 nop = { ref = "sdm NOP" }
+# PREFETCHh is a cache hint: it accesses no guest memory and can be ignored.
+prefetchnta = { ref = "sdm PREFETCHh" }
+prefetcht0 = { ref = "sdm PREFETCHh" }
+prefetcht1 = { ref = "sdm PREFETCHh" }
+prefetcht2 = { ref = "sdm PREFETCHh" }
 hlt = { terminator = true, ref = "sdm HLT" }
 syscall = { terminator = true, ref = "sdm SYSCALL" }
 clc = { writes = "cf", ref = "sdm CLC" }
 stc = { writes = "cf", ref = "sdm STC" }
 cmc = { reads = "cf", writes = "cf", ref = "sdm CMC" }
+# In long mode PUSHFQ and POPFQ transfer the full 64-bit RFLAGS word. Only the
+# six status flags and DF are modelled; loads ignore all other bits and the
+# reserved bit 1 is always read as one (Intel SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ
+# and POPF/POPFD/POPFQ). Intel defines the 66 prefix as the 16-bit operand-size
+# form. This bounded implementation declares only the 64-bit forms and refuses
+# that prefix explicitly rather than executing it as an unimplemented 16-bit
+# form.
+pushfq = { reads = "cf zf sf of pf af", ref = "sdm PUSHF/PUSHFD/PUSHFQ" }
+popfq = { writes = "cf zf sf of pf af", ref = "sdm POPF/POPFD/POPFQ" }
 # AH holds SF, ZF, AF, PF and CF; valid in 64-bit mode when CPUID
 # 8000_0001h ECX bit 0 is set.
 lahf = { reads = "cf zf sf pf af", ref = "sdm LAHF" }
 sahf = { writes = "cf zf sf pf af", ref = "sdm SAHF" }
 cpuid = { ref = "sdm CPUID" }
+# EDX:EAX take the guest time-stamp counter, which lives in GuestMemory and
+# never reads a host timer (docs/cpu/instruction-registry.md).
+rdtsc = { ref = "sdm RDTSC" }
+rdtscp = { ref = "sdm RDTSCP" }
 cld = { ref = "sdm CLD" }
 std = { ref = "sdm STD" }
 fninit = { ref = "sdm FINIT/FNINIT" }
 # A REP form repeats by leaving RIP on itself, so these end a translated block.
 movs = { terminator = true, ref = "sdm MOVS/MOVSB/MOVSW/MOVSD/MOVSQ" }
 stos = { terminator = true, ref = "sdm STOS/STOSB/STOSW/STOSD/STOSQ" }
+lods = { terminator = true, ref = "sdm LODS/LODSB/LODSW/LODSD/LODSQ" }
+# SCAS and CMPS set the flags as CMP would. A repeat with a zero count sets
+# none, and REPE or REPNE stops on the ZF the element itself produced.
+scas = { writes = "cf zf sf of pf af", conditional = true, terminator = true, ref = "sdm SCAS/SCASB/SCASW/SCASD" }
+cmps = { writes = "cf zf sf of pf af", conditional = true, terminator = true, ref = "sdm CMPS/CMPSB/CMPSW/CMPSD/CMPSQ" }
 
 # SSE and SSE2 moves and packed integer operations. None reads or writes RFLAGS.
 movaps = { ref = "sdm MOVAPS" }
@@ -206,6 +261,8 @@ shufps = { ref = "sdm SHUFPS" }
 shufpd = { ref = "sdm SHUFPD" }
 pinsrw = { ref = "sdm PINSRW" }
 pextrw = { ref = "sdm PEXTRW" }
+fxsave = { faults = true, ref = "sdm FXSAVE" }
+fxrstor = { faults = true, ref = "sdm FXRSTOR" }
 ldmxcsr = { ref = "sdm LDMXCSR" }
 lfence = { ref = "sdm LFENCE" }
 mfence = { ref = "sdm MFENCE" }
@@ -228,9 +285,26 @@ pabsb = { ref = "sdm PABSB/PABSW/PABSD/PABSQ" }
 pabsw = { ref = "sdm PABSB/PABSW/PABSD/PABSQ" }
 pabsd = { ref = "sdm PABSB/PABSW/PABSD/PABSQ" }
 palignr = { ref = "sdm PALIGNR" }
+# AES-NI: six legacy SSE forms. None reads or writes RFLAGS. The VEX and EVEX
+# AES forms are not declared and remain refused.
+aesenc = { ref = "sdm AESENC" }
+aesenclast = { ref = "sdm AESENCLAST" }
+aesdec = { ref = "sdm AESDEC" }
+aesdeclast = { ref = "sdm AESDECLAST" }
+aesimc = { ref = "sdm AESIMC" }
+aeskeygenassist = { ref = "sdm AESKEYGENASSIST" }
+pclmulqdq = { ref = "sdm PCLMULQDQ" }
 # SSE4.1, integer. PTEST writes ZF and CF and clears the other four.
 pblendvb = { ref = "sdm PBLENDVB" }
 ptest = { writes = "cf zf sf of pf af", ref = "sdm PTEST" }
+pmaskmov = { ref = "sdm VPMASKMOVD VPMASKMOVQ" }
+
+testps = { writes = "cf zf sf of pf af", ref = "sdm VTESTPS" }
+testpd = { writes = "cf zf sf of pf af", ref = "sdm VTESTPD" }
+
+maskmovps = { ref = "sdm VMASKMOVPS" }
+maskmovpd = { ref = "sdm VMASKMOVPD" }
+maskmovdqu = { faults = true, ref = "sdm MASKMOVDQU" }
 pmuldq = { ref = "sdm PMULDQ" }
 pcmpeqq = { ref = "sdm PCMPEQQ" }
 packusdw = { ref = "sdm PACKUSDW" }
@@ -275,9 +349,35 @@ roundss = { faults = true, ref = "sdm ROUNDSS" }
 roundsd = { faults = true, ref = "sdm ROUNDSD" }
 dpps = { faults = true, ref = "sdm DPPS" }
 dppd = { faults = true, ref = "sdm DPPD" }
+pcmpgtq = { ref = "sdm PCMPGTQ" }
+pcmpestrm = { writes = "cf zf sf of pf af", ref = "sdm PCMPESTRM" }
+pcmpestri = { writes = "cf zf sf of pf af", ref = "sdm PCMPESTRI" }
+pcmpistrm = { writes = "cf zf sf of pf af", ref = "sdm PCMPISTRM" }
+pcmpistri = { writes = "cf zf sf of pf af", ref = "sdm PCMPISTRI" }
+crc32 = { ref = "sdm CRC32" }
+lddqu = { ref = "sdm LDDQU" }
+movddup = { ref = "sdm MOVDDUP" }
+movsldup = { ref = "sdm MOVSLDUP" }
+movshdup = { ref = "sdm MOVSHDUP" }
+vzeroupper = { ref = "sdm VZEROUPPER" }
+vzeroall = { ref = "sdm VZEROALL" }
+vbroadcastss = { ref = "sdm VBROADCAST" }
+vbroadcastsd = { ref = "sdm VBROADCAST" }
+vbroadcastf128 = { ref = "sdm VBROADCAST" }
+vinsertf128 = { ref = "sdm VINSERTF128/VINSERTF32x4/VINSERTF64x2/VINSERTF32x8/VINSERTF64x4" }
+vextractf128 = { ref = "sdm VEXTRACTF128/VEXTRACTF32x4/VEXTRACTF64x2/VEXTRACTF32x8/VEXTRACTF64x4" }
+vpermilps = { ref = "sdm VPERMILPS" }
+vpermilpd = { ref = "sdm VPERMILPD" }
+vperm2f128 = { ref = "sdm VPERM2F128" }
 
-# Floating point. Every form can raise a SIMD floating-point exception.
+# Floating point. Every form can raise a SIMD floating-point exception except
+# the legacy RCP and RSQRT approximations, whose Intel pseudocode declares no
+# SIMD exception and ignores MXCSR rounding.
 sqrtps = { faults = true, ref = "sdm SQRTPS" }
+rcpps = { faults = false, ref = "sdm RCPPS" }
+rcpss = { faults = false, ref = "sdm RCPSS" }
+rsqrtps = { faults = false, ref = "sdm RSQRTPS" }
+rsqrtss = { faults = false, ref = "sdm RSQRTSS" }
 sqrtpd = { faults = true, ref = "sdm SQRTPD" }
 sqrtss = { faults = true, ref = "sdm SQRTSS" }
 sqrtsd = { faults = true, ref = "sdm SQRTSD" }
@@ -290,6 +390,20 @@ mulpd = { faults = true, ref = "sdm MULPD" }
 mulss = { faults = true, ref = "sdm MULSS" }
 mulsd = { faults = true, ref = "sdm MULSD" }
 subps = { faults = true, ref = "sdm SUBPS" }
+addsubps = { faults = true, ref = "sdm ADDSUBPS" }
+addsubpd = { faults = true, ref = "sdm ADDSUBPD" }
+haddps = { faults = true, ref = "sdm HADDPS" }
+haddpd = { faults = true, ref = "sdm HADDPD" }
+hsubps = { faults = true, ref = "sdm HSUBPS" }
+hsubpd = { faults = true, ref = "sdm HSUBPD" }
+gatherdd = { faults = true, ref = "sdm VPGATHERDD" }
+gatherdq = { faults = true, ref = "sdm VPGATHERDQ" }
+gatherqd = { faults = true, ref = "sdm VPGATHERQD" }
+gatherqq = { faults = true, ref = "sdm VPGATHERQQ" }
+gatherdps = { faults = true, ref = "sdm VGATHERDPS" }
+gatherqps = { faults = true, ref = "sdm VGATHERQPS" }
+gatherdpd = { faults = true, ref = "sdm VGATHERDPD" }
+gatherqpd = { faults = true, ref = "sdm VGATHERQPD" }
 subpd = { faults = true, ref = "sdm SUBPD" }
 subss = { faults = true, ref = "sdm SUBSS" }
 subsd = { faults = true, ref = "sdm SUBSD" }
@@ -329,6 +443,59 @@ cvtss2si = { faults = true, ref = "sdm CVTSS2SI" }
 cvtsi2sd = { faults = true, ref = "sdm CVTSI2SD" }
 cvttsd2si = { faults = true, ref = "sdm CVTTSD2SI" }
 cvtsd2si = { faults = true, ref = "sdm CVTSD2SI" }
+
+vcvtph2ps = { faults = true, ref = "sdm VCVTPH2PS" }
+vcvtps2ph = { faults = true, ref = "sdm VCVTPS2PH" }
+vpermd = { ref = "sdm VPERMD/VPERMPS/VPERMQ/VPERMPD" }
+vpermps = { ref = "sdm VPERMD/VPERMPS/VPERMQ/VPERMPD" }
+vpermq = { ref = "sdm VPERMD/VPERMPS/VPERMQ/VPERMPD" }
+vpermpd = { ref = "sdm VPERMD/VPERMPS/VPERMQ/VPERMPD" }
+vperm2i128 = { ref = "sdm VPERM2I128" }
+vinserti128 = { ref = "sdm VINSERTI128" }
+vextracti128 = { ref = "sdm VEXTRACTI128" }
+vpbroadcastb = { ref = "sdm VPBROADCAST" }
+vpbroadcastw = { ref = "sdm VPBROADCAST" }
+vpbroadcastd = { ref = "sdm VPBROADCAST" }
+vpbroadcastq = { ref = "sdm VPBROADCAST" }
+vbroadcasti128 = { ref = "sdm VPBROADCAST" }
+vpblendd = { ref = "sdm VPBLENDD" }
+vpsllv = { ref = "sdm VPSLLVD/VPSLLVQ/VPSRLVD/VPSRLVQ/VPSRAVD" }
+vpsrlv = { ref = "sdm VPSLLVD/VPSLLVQ/VPSRLVD/VPSRLVQ/VPSRAVD" }
+vpsravd = { ref = "sdm VPSLLVD/VPSLLVQ/VPSRLVD/VPSRLVQ/VPSRAVD" }
+
+# FMA3, VEX.66.0F38. VEX.W selects single or double precision from one opcode,
+# so the operation names the packed (`p`) or scalar (`s`) form rather than the
+# format, and VEX.L selects 128 or 256 bits for the packed forms.
+fmaddsub132p = { faults = true, ref = "sdm FMA" }
+fmsubadd132p = { faults = true, ref = "sdm FMA" }
+fmadd132p = { faults = true, ref = "sdm FMA" }
+fmsub132p = { faults = true, ref = "sdm FMA" }
+fnmadd132p = { faults = true, ref = "sdm FMA" }
+fnmsub132p = { faults = true, ref = "sdm FMA" }
+fmaddsub213p = { faults = true, ref = "sdm FMA" }
+fmsubadd213p = { faults = true, ref = "sdm FMA" }
+fmadd213p = { faults = true, ref = "sdm FMA" }
+fmsub213p = { faults = true, ref = "sdm FMA" }
+fnmadd213p = { faults = true, ref = "sdm FMA" }
+fnmsub213p = { faults = true, ref = "sdm FMA" }
+fmaddsub231p = { faults = true, ref = "sdm FMA" }
+fmsubadd231p = { faults = true, ref = "sdm FMA" }
+fmadd231p = { faults = true, ref = "sdm FMA" }
+fmsub231p = { faults = true, ref = "sdm FMA" }
+fnmadd231p = { faults = true, ref = "sdm FMA" }
+fnmsub231p = { faults = true, ref = "sdm FMA" }
+fmadd132s = { faults = true, ref = "sdm FMA" }
+fmsub132s = { faults = true, ref = "sdm FMA" }
+fnmadd132s = { faults = true, ref = "sdm FMA" }
+fnmsub132s = { faults = true, ref = "sdm FMA" }
+fmadd213s = { faults = true, ref = "sdm FMA" }
+fmsub213s = { faults = true, ref = "sdm FMA" }
+fnmadd213s = { faults = true, ref = "sdm FMA" }
+fnmsub213s = { faults = true, ref = "sdm FMA" }
+fmadd231s = { faults = true, ref = "sdm FMA" }
+fmsub231s = { faults = true, ref = "sdm FMA" }
+fnmadd231s = { faults = true, ref = "sdm FMA" }
+fnmsub231s = { faults = true, ref = "sdm FMA" }
 
 # The eight classic ALU operations share six opcodes at index*8 and one digit
 # of the immediate groups 80, 81 and 83.
@@ -605,6 +772,20 @@ enc = "none"
 size = "n"
 no_rex_b = true
 
+# ENDBR64 (F3 0F 1E FA) and ENDBR32 (F3 0F 1E FB) occupy the
+# NOP hint space. Xenora models no CET tracker, so they are exact no-ops;
+# the ModRM byte is digit 7 with r/m 2 or 3 and other ModRM bytes are refused.
+[[form]]
+op = "nop"
+map = "0f"
+prefix = "f3"
+opcode = 0x1E
+digit = 7
+enc = "rm_unread"
+size = "n"
+register_only = true
+rm = [2, 3]
+
 [[form]]
 op = "nop"
 map = "0f"
@@ -624,6 +805,18 @@ op = "cdq"
 opcode = 0x99
 enc = "none"
 size = "v"
+
+[[form]]
+op = "pushfq"
+opcode = 0x9C
+enc = "none"
+size = "q"
+
+[[form]]
+op = "popfq"
+opcode = 0x9D
+enc = "none"
+size = "q"
 
 [[form]]
 op = "sahf"
@@ -790,6 +983,23 @@ enc = "none"
 size = "n"
 
 [[form]]
+op = "rdtsc"
+map = "0f"
+opcode = 0x31
+enc = "none"
+size = "n"
+
+[[form]]
+op = "rdtscp"
+map = "0f"
+opcode = 0x01
+digit = 7
+enc = "rm_unread"
+size = "n"
+register_only = true
+rm = 1
+
+[[form]]
 op = "movs"
 opcode = 0xA4
 enc = "string"
@@ -810,6 +1020,42 @@ size = "b"
 [[form]]
 op = "stos"
 opcode = 0xAB
+enc = "string"
+size = "v"
+
+[[form]]
+op = "lods"
+opcode = 0xAC
+enc = "string"
+size = "b"
+
+[[form]]
+op = "lods"
+opcode = 0xAD
+enc = "string"
+size = "v"
+
+[[form]]
+op = "scas"
+opcode = 0xAE
+enc = "string"
+size = "b"
+
+[[form]]
+op = "scas"
+opcode = 0xAF
+enc = "string"
+size = "v"
+
+[[form]]
+op = "cmps"
+opcode = 0xA6
+enc = "string"
+size = "b"
+
+[[form]]
+op = "cmps"
+opcode = 0xA7
 enc = "string"
 size = "v"
 
@@ -836,6 +1082,22 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 rm = 3
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF0
+enc = "reg_rm"
+size = "v"
+memory_only = true
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF1
+enc = "rm_reg"
+size = "v"
+memory_only = true
 
 [[form]]
 op = "movzx"
@@ -963,6 +1225,18 @@ map = "0f"
 opcode = 0xB1
 enc = "rm_reg"
 size = "v"
+lock = true
+
+# 0F C7 /1. A register operand is #UD, and CMPXCHG16B needs a 16-byte aligned
+# operand, which the semantics check.
+[[form]]
+op = "cmpxchg8b"
+map = "0f"
+opcode = 0xC7
+digit = 1
+enc = "rm"
+size = "y"
+memory_only = true
 lock = true
 
 [[form]]
@@ -1126,6 +1400,149 @@ enc = "xmm_rm_imm"
 size = "x"
 src = "x"
 imm = "ub"
+
+# AES-NI legacy forms. The SDM lists ShiftRows/InvShiftRows,
+# SubBytes/InvSubBytes, optional MixColumns/InvMixColumns and the final
+# round-key XOR in that order. AESIMC is only the inverse column mix, and
+# AESKEYGENASSIST uses X1 and X3 with a zero-extended immediate as RCON.
+[[form]]
+op = "aesimc"
+map = "0f38"
+prefix = "66"
+opcode = 0xDB
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "aesenc"
+map = "0f38"
+prefix = "66"
+opcode = 0xDC
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "aesenclast"
+map = "0f38"
+prefix = "66"
+opcode = 0xDD
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "aesdec"
+map = "0f38"
+prefix = "66"
+opcode = 0xDE
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "aesdeclast"
+map = "0f38"
+prefix = "66"
+opcode = 0xDF
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "aeskeygenassist"
+map = "0f3a"
+prefix = "66"
+opcode = 0xDF
+enc = "xmm_rm_imm"
+size = "x"
+src = "x"
+imm = "ub"
+
+# The VEX AES-NI forms are the non-destructive encodings of the same round
+# operations: the state comes from VEX.vvvv, the round key or source from the
+# ModRM operand. All are 128-bit only.
+[[vex]]
+op = "aesimc"
+map = "0f38"
+prefix = "66"
+opcode = 0xDB
+enc = "xmm_rm"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "aesenc"
+map = "0f38"
+prefix = "66"
+opcode = 0xDC
+enc = "xmm_rm"
+length = "128"
+src = "v"
+nds = true
+
+[[vex]]
+op = "aesenclast"
+map = "0f38"
+prefix = "66"
+opcode = 0xDD
+enc = "xmm_rm"
+length = "128"
+src = "v"
+nds = true
+
+[[vex]]
+op = "aesdec"
+map = "0f38"
+prefix = "66"
+opcode = 0xDE
+enc = "xmm_rm"
+length = "128"
+src = "v"
+nds = true
+
+[[vex]]
+op = "aesdeclast"
+map = "0f38"
+prefix = "66"
+opcode = 0xDF
+enc = "xmm_rm"
+length = "128"
+src = "v"
+nds = true
+
+[[vex]]
+op = "aeskeygenassist"
+map = "0f3a"
+prefix = "66"
+opcode = 0xDF
+enc = "xmm_rm_imm"
+length = "128"
+src = "x"
+
+# SDM Table 4-13 names imm8[0] and imm8[4] as the qword selectors for the
+# first and second sources; all other immediate bits are ignored. The VEX
+# form is the non-destructive encoding at 128 bits.
+[[form]]
+op = "pclmulqdq"
+map = "0f3a"
+prefix = "66"
+opcode = 0x44
+enc = "xmm_rm_imm"
+size = "x"
+src = "x"
+imm = "ub"
+
+[[vex]]
+op = "pclmulqdq"
+map = "0f3a"
+prefix = "66"
+opcode = 0x44
+enc = "xmm_rm_imm"
+length = "128"
+src = "v"
+nds = true
 
 # SSE4.1, integer. The source of PBLENDVB is selected by XMM0.
 [[form]]
@@ -1569,6 +1986,76 @@ size = "x"
 src = "x"
 imm = "ub"
 
+[[form]]
+op = "pcmpgtq"
+map = "0f38"
+prefix = "66"
+opcode = 0x37
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "pcmpestrm"
+map = "0f3a"
+prefix = "66"
+opcode = 0x60
+enc = "xmm_rm_length"
+size = "y"
+src = "x"
+imm = "ub"
+unaligned = true
+
+[[form]]
+op = "pcmpestri"
+map = "0f3a"
+prefix = "66"
+opcode = 0x61
+enc = "xmm_rm_length"
+size = "y"
+src = "x"
+imm = "ub"
+unaligned = true
+
+[[form]]
+op = "pcmpistrm"
+map = "0f3a"
+prefix = "66"
+opcode = 0x62
+enc = "xmm_rm_imm"
+size = "x"
+src = "x"
+imm = "ub"
+unaligned = true
+
+[[form]]
+op = "pcmpistri"
+map = "0f3a"
+prefix = "66"
+opcode = 0x63
+enc = "xmm_rm_imm"
+size = "x"
+src = "x"
+imm = "ub"
+unaligned = true
+
+[[form]]
+op = "crc32"
+map = "0f38"
+prefix = "f2"
+opcode = 0xF0
+enc = "reg_rm"
+size = "v"
+src = "b"
+
+[[form]]
+op = "crc32"
+map = "0f38"
+prefix = "f2"
+opcode = 0xF1
+enc = "reg_rm"
+size = "v"
+
 # Groups whose digits select an operation: [opcode, size, immediate, encoding].
 [[group]]
 map = "0f"
@@ -1941,6 +2428,16 @@ prefix = "66"
 opcode = 0xD7
 enc = "reg_xmm"
 size = "y"
+src = "x"
+register_only = true
+
+[[form]]
+op = "maskmovdqu"
+map = "0f"
+prefix = "66"
+opcode = 0xF7
+enc = "xmm_rm"
+size = "x"
 src = "x"
 register_only = true
 
@@ -2749,6 +3246,26 @@ imm = "ub"
 src = "x"
 register_only = true
 
+# FXSAVE and FXRSTOR have a fixed memory image size. Effective REX.W is
+# decoded separately to select the instruction/data pointer layout in long mode.
+[[form]]
+op = "fxsave"
+map = "0f"
+opcode = 0xAE
+digit = 0
+enc = "rm"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "fxrstor"
+map = "0f"
+opcode = 0xAE
+digit = 1
+enc = "rm"
+size = "n"
+memory_only = true
+
 [[form]]
 op = "ldmxcsr"
 map = "0f"
@@ -2769,8 +3286,46 @@ size = "n"
 src = "d"
 memory_only = true
 
+# PREFETCHh: four memory-only forms under 0F 18 /0../3. The address is decoded
+# but never read, faulted or written, which is all the hint permits here.
+[[form]]
+op = "prefetchnta"
+map = "0f"
+opcode = 0x18
+digit = 0
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht0"
+map = "0f"
+opcode = 0x18
+digit = 1
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht1"
+map = "0f"
+opcode = 0x18
+digit = 2
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht2"
+map = "0f"
+opcode = 0x18
+digit = 3
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
 # The fences are the register forms of digits 5 to 7; the r/m field is ignored.
-# The memory forms of those digits (the XSAVE family and CLFLUSH) are not
+# The memory forms of those digits (XRSTOR, XSAVEOPT and CLFLUSH) are not
 # declared.
 [[form]]
 op = "lfence"
@@ -2799,8 +3354,43 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 
-# SSE and SSE2 floating-point forms. RCP and RSQRT approximations are not
-# architecturally exact and are left out.
+# SSE and SSE2 floating-point forms. The RCP and RSQRT forms are modelled as
+# round-to-nearest approximations inside the Intel-defined relative-error bound;
+# they are not bit-identical to any particular x86 implementation.
+
+[[form]]
+op = "rsqrtps"
+map = "0f"
+opcode = 0x52
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "rsqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x52
+enc = "xmm_rm"
+size = "x"
+src = "d"
+
+[[form]]
+op = "rcpps"
+map = "0f"
+opcode = 0x53
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "rcpss"
+map = "0f"
+prefix = "f3"
+opcode = 0x53
+enc = "xmm_rm"
+size = "x"
+src = "d"
 
 [[form]]
 op = "sqrtps"
@@ -2836,6 +3426,60 @@ opcode = 0x51
 enc = "xmm_rm"
 size = "x"
 src = "q"
+
+[[form]]
+op = "haddps"
+map = "0f"
+prefix = "f2"
+opcode = 0x7c
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "hsubps"
+map = "0f"
+prefix = "f2"
+opcode = 0x7d
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "addsubps"
+map = "0f"
+prefix = "f2"
+opcode = 0xd0
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "haddpd"
+map = "0f"
+prefix = "66"
+opcode = 0x7c
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "hsubpd"
+map = "0f"
+prefix = "66"
+opcode = 0x7d
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "addsubpd"
+map = "0f"
+prefix = "66"
+opcode = 0xd0
+enc = "xmm_rm"
+size = "x"
+src = "x"
 
 [[form]]
 op = "addps"
@@ -3259,3 +3903,4288 @@ opcode = 0x2D
 enc = "reg_xmm"
 size = "y"
 src = "q"
+
+# VEX-encoded forms. An operation shared with a legacy form has the same lanes;
+# the destination is cleared above the vector length.
+
+[[vex]]
+op = "movaps"
+map = "0f"
+opcode = 0x28
+enc = "xmm_rm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movaps"
+map = "0f"
+opcode = 0x29
+enc = "rm_xmm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movaps"
+map = "0f"
+prefix = "66"
+opcode = 0x28
+enc = "xmm_rm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movaps"
+map = "0f"
+prefix = "66"
+opcode = 0x29
+enc = "rm_xmm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movups"
+map = "0f"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movups"
+map = "0f"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movups"
+map = "0f"
+prefix = "66"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movups"
+map = "0f"
+prefix = "66"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movdqa"
+map = "0f"
+prefix = "66"
+opcode = 0x6F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movdqa"
+map = "0f"
+prefix = "66"
+opcode = 0x7F
+enc = "rm_xmm"
+length = "any"
+src = "v"
+aligned = true
+
+[[vex]]
+op = "movdqu"
+map = "0f"
+prefix = "f3"
+opcode = 0x6F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movdqu"
+map = "0f"
+prefix = "f3"
+opcode = 0x7F
+enc = "rm_xmm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movntps"
+map = "0f"
+opcode = 0x2B
+enc = "rm_xmm"
+length = "any"
+src = "v"
+memory_only = true
+aligned = true
+
+[[vex]]
+op = "movntps"
+map = "0f"
+prefix = "66"
+opcode = 0x2B
+enc = "rm_xmm"
+length = "any"
+src = "v"
+memory_only = true
+aligned = true
+
+[[vex]]
+op = "movntdq"
+map = "0f"
+prefix = "66"
+opcode = 0xE7
+enc = "rm_xmm"
+length = "any"
+src = "v"
+memory_only = true
+aligned = true
+
+[[vex]]
+op = "movntdqa"
+map = "0f38"
+prefix = "66"
+opcode = 0x2A
+enc = "xmm_rm"
+length = "any"
+src = "v"
+memory_only = true
+aligned = true
+
+[[vex]]
+op = "lddqu"
+map = "0f"
+prefix = "f2"
+opcode = 0xF0
+enc = "xmm_rm"
+length = "any"
+src = "v"
+memory_only = true
+
+[[vex]]
+op = "movss"
+map = "0f"
+prefix = "f3"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "d"
+memory_only = true
+
+[[vex]]
+op = "movss"
+map = "0f"
+prefix = "f3"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "d"
+register_only = true
+nds = true
+
+[[vex]]
+op = "movss"
+map = "0f"
+prefix = "f3"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "d"
+memory_only = true
+
+[[vex]]
+op = "movss"
+map = "0f"
+prefix = "f3"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "d"
+register_only = true
+nds = true
+
+[[vex]]
+op = "movsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x10
+enc = "xmm_rm"
+length = "any"
+src = "q"
+register_only = true
+nds = true
+
+[[vex]]
+op = "movsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x11
+enc = "rm_xmm"
+length = "any"
+src = "q"
+register_only = true
+nds = true
+
+[[vex]]
+op = "movd"
+map = "0f"
+prefix = "66"
+opcode = 0x6E
+enc = "xmm_gpr"
+length = "128"
+
+[[vex]]
+op = "movd"
+map = "0f"
+prefix = "66"
+opcode = 0x7E
+enc = "gpr_xmm"
+length = "128"
+
+[[vex]]
+op = "movq"
+map = "0f"
+prefix = "f3"
+opcode = 0x7E
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "movq"
+map = "0f"
+prefix = "66"
+opcode = 0xD6
+enc = "rm_xmm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "movlps"
+map = "0f"
+opcode = 0x12
+enc = "xmm_rm"
+length = "128"
+src = "q"
+nds = true
+
+[[vex]]
+op = "movlps"
+map = "0f"
+prefix = "66"
+opcode = 0x12
+enc = "xmm_rm"
+length = "128"
+src = "q"
+memory_only = true
+nds = true
+
+[[vex]]
+op = "movhps"
+map = "0f"
+opcode = 0x16
+enc = "xmm_rm"
+length = "128"
+src = "q"
+nds = true
+
+[[vex]]
+op = "movhps"
+map = "0f"
+prefix = "66"
+opcode = 0x16
+enc = "xmm_rm"
+length = "128"
+src = "q"
+memory_only = true
+nds = true
+
+[[vex]]
+op = "movlps"
+map = "0f"
+opcode = 0x13
+enc = "rm_xmm"
+length = "128"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movlps"
+map = "0f"
+prefix = "66"
+opcode = 0x13
+enc = "rm_xmm"
+length = "128"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movhps"
+map = "0f"
+opcode = 0x17
+enc = "rm_xmm"
+length = "128"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movhps"
+map = "0f"
+prefix = "66"
+opcode = 0x17
+enc = "rm_xmm"
+length = "128"
+src = "q"
+memory_only = true
+
+[[vex]]
+op = "movmskps"
+map = "0f"
+opcode = 0x50
+enc = "reg_xmm"
+length = "any"
+src = "v"
+register_only = true
+
+[[vex]]
+op = "movmskpd"
+map = "0f"
+prefix = "66"
+opcode = 0x50
+enc = "reg_xmm"
+length = "any"
+src = "v"
+register_only = true
+
+[[vex]]
+op = "movddup"
+map = "0f"
+prefix = "f2"
+opcode = 0x12
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "movddup"
+map = "0f"
+prefix = "f2"
+opcode = 0x12
+enc = "xmm_rm"
+length = "256"
+src = "v"
+
+[[vex]]
+op = "movsldup"
+map = "0f"
+prefix = "f3"
+opcode = 0x12
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "movshdup"
+map = "0f"
+prefix = "f3"
+opcode = 0x16
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "ldmxcsr"
+map = "0f"
+opcode = 0xAE
+digit = 2
+enc = "rm"
+length = "128"
+src = "d"
+memory_only = true
+
+[[vex]]
+op = "stmxcsr"
+map = "0f"
+opcode = 0xAE
+digit = 3
+enc = "rm"
+length = "128"
+src = "d"
+memory_only = true
+
+[[vex]]
+op = "vzeroupper"
+map = "0f"
+opcode = 0x77
+enc = "none"
+length = "128"
+
+[[vex]]
+op = "vzeroall"
+map = "0f"
+opcode = 0x77
+enc = "none"
+length = "256"
+
+[[vex]]
+op = "pand"
+map = "0f"
+opcode = 0x54
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pand"
+map = "0f"
+prefix = "66"
+opcode = 0x54
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pandn"
+map = "0f"
+opcode = 0x55
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pandn"
+map = "0f"
+prefix = "66"
+opcode = 0x55
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "por"
+map = "0f"
+opcode = 0x56
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "por"
+map = "0f"
+prefix = "66"
+opcode = 0x56
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pxor"
+map = "0f"
+opcode = 0x57
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pxor"
+map = "0f"
+prefix = "66"
+opcode = 0x57
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pand"
+map = "0f"
+prefix = "66"
+opcode = 0xDB
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pandn"
+map = "0f"
+prefix = "66"
+opcode = 0xDF
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "por"
+map = "0f"
+prefix = "66"
+opcode = 0xEB
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pxor"
+map = "0f"
+prefix = "66"
+opcode = 0xEF
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vbroadcastss"
+map = "0f38"
+prefix = "66"
+opcode = 0x18
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+
+[[vex]]
+op = "vbroadcastsd"
+map = "0f38"
+prefix = "66"
+opcode = 0x19
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "q"
+
+[[vex]]
+op = "vbroadcastf128"
+map = "0f38"
+prefix = "66"
+opcode = 0x1A
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "x"
+memory_only = true
+
+[[vex]]
+op = "vinsertf128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x18
+enc = "xmm_rm_imm"
+length = "256"
+w = "0"
+src = "x"
+nds = true
+
+[[vex]]
+op = "vextractf128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x19
+enc = "rm_xmm_imm"
+length = "256"
+w = "0"
+src = "x"
+
+[[vex]]
+op = "vpermilps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x04
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+
+[[vex]]
+op = "vpermilpd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x05
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+
+[[vex]]
+op = "vpermilps"
+map = "0f38"
+prefix = "66"
+opcode = 0x0C
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpermilpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x0D
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vperm2f128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x06
+enc = "xmm_rm_imm"
+length = "256"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pshufb"
+map = "0f38"
+prefix = "66"
+opcode = 0x00
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phaddw"
+map = "0f38"
+prefix = "66"
+opcode = 0x01
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phaddd"
+map = "0f38"
+prefix = "66"
+opcode = 0x02
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phaddsw"
+map = "0f38"
+prefix = "66"
+opcode = 0x03
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaddubsw"
+map = "0f38"
+prefix = "66"
+opcode = 0x04
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phsubw"
+map = "0f38"
+prefix = "66"
+opcode = 0x05
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phsubd"
+map = "0f38"
+prefix = "66"
+opcode = 0x06
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phsubsw"
+map = "0f38"
+prefix = "66"
+opcode = 0x07
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psignb"
+map = "0f38"
+prefix = "66"
+opcode = 0x08
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psignw"
+map = "0f38"
+prefix = "66"
+opcode = 0x09
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psignd"
+map = "0f38"
+prefix = "66"
+opcode = 0x0A
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmulhrsw"
+map = "0f38"
+prefix = "66"
+opcode = 0x0B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pabsb"
+map = "0f38"
+prefix = "66"
+opcode = 0x1C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "pabsw"
+map = "0f38"
+prefix = "66"
+opcode = 0x1D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "pabsd"
+map = "0f38"
+prefix = "66"
+opcode = 0x1E
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "palignr"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0F
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pblendvb"
+map = "0f3a"
+prefix = "66"
+opcode = 0x4C
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "ptest"
+map = "0f38"
+prefix = "66"
+opcode = 0x17
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "pmaskmov"
+map = "0f38"
+prefix = "66"
+opcode = 0x8C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+
+[[vex]]
+op = "pmaskmov"
+map = "0f38"
+prefix = "66"
+opcode = 0x8E
+enc = "rm_xmm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+
+[[vex]]
+
+op = "testps"
+map = "0f38"
+prefix = "66"
+opcode = 0x0E
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "testpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x0F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+
+op = "maskmovps"
+map = "0f38"
+prefix = "66"
+opcode = 0x2C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovps"
+map = "0f38"
+prefix = "66"
+opcode = 0x2E
+enc = "rm_xmm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x2D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x2F
+enc = "rm_xmm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "pmuldq"
+map = "0f38"
+prefix = "66"
+opcode = 0x28
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpeqq"
+map = "0f38"
+prefix = "66"
+opcode = 0x29
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "packusdw"
+map = "0f38"
+prefix = "66"
+opcode = 0x2B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminsb"
+map = "0f38"
+prefix = "66"
+opcode = 0x38
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminsd"
+map = "0f38"
+prefix = "66"
+opcode = 0x39
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminuw"
+map = "0f38"
+prefix = "66"
+opcode = 0x3A
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminud"
+map = "0f38"
+prefix = "66"
+opcode = 0x3B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxsb"
+map = "0f38"
+prefix = "66"
+opcode = 0x3C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxsd"
+map = "0f38"
+prefix = "66"
+opcode = 0x3D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxuw"
+map = "0f38"
+prefix = "66"
+opcode = 0x3E
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxud"
+map = "0f38"
+prefix = "66"
+opcode = 0x3F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmulld"
+map = "0f38"
+prefix = "66"
+opcode = 0x40
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "phminposuw"
+map = "0f38"
+prefix = "66"
+opcode = 0x41
+enc = "xmm_rm"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "pmovsxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x20
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovsxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x20
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pmovzxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x30
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovzxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x30
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pmovsxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x21
+enc = "xmm_rm"
+length = "128"
+src = "d"
+
+[[vex]]
+op = "pmovsxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x21
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
+op = "pmovzxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x31
+enc = "xmm_rm"
+length = "128"
+src = "d"
+
+[[vex]]
+op = "pmovzxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x31
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
+op = "pmovsxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x22
+enc = "xmm_rm"
+length = "128"
+src = "w"
+
+[[vex]]
+op = "pmovsxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x22
+enc = "xmm_rm"
+length = "256"
+src = "d"
+
+[[vex]]
+op = "pmovzxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x32
+enc = "xmm_rm"
+length = "128"
+src = "w"
+
+[[vex]]
+op = "pmovzxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x32
+enc = "xmm_rm"
+length = "256"
+src = "d"
+
+[[vex]]
+op = "pmovsxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x23
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovsxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x23
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pmovzxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x33
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovzxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x33
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pmovsxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x24
+enc = "xmm_rm"
+length = "128"
+src = "d"
+
+[[vex]]
+op = "pmovsxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x24
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
+op = "pmovzxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x34
+enc = "xmm_rm"
+length = "128"
+src = "d"
+
+[[vex]]
+op = "pmovzxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x34
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
+op = "pmovsxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x25
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovsxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x25
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pmovzxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x35
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "pmovzxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x35
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "pblendw"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0E
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "mpsadbw"
+map = "0f3a"
+prefix = "66"
+opcode = 0x42
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pextrb"
+map = "0f3a"
+prefix = "66"
+opcode = 0x14
+enc = "gpr_xmm_imm"
+length = "128"
+src = "b"
+
+[[vex]]
+op = "pextrw"
+map = "0f3a"
+prefix = "66"
+opcode = 0x15
+enc = "gpr_xmm_imm"
+length = "128"
+src = "w"
+
+[[vex]]
+op = "pextrd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x16
+enc = "gpr_xmm_imm"
+length = "128"
+
+[[vex]]
+op = "pinsrb"
+map = "0f3a"
+prefix = "66"
+opcode = 0x20
+enc = "xmm_gpr_imm"
+length = "128"
+src = "b"
+nds = true
+
+[[vex]]
+op = "pinsrd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x22
+enc = "xmm_gpr_imm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "roundps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x08
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "roundpd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x09
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "roundss"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0A
+enc = "xmm_rm_imm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "roundsd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0B
+enc = "xmm_rm_imm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "blendps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0C
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "blendpd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x0D
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "blendvps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x4A
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "blendvpd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x4B
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "extractps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x17
+enc = "gpr_xmm_imm"
+length = "128"
+src = "d"
+
+[[vex]]
+op = "insertps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x21
+enc = "xmm_rm_imm"
+length = "128"
+src = "d"
+nds = true
+
+[[vex]]
+op = "dpps"
+map = "0f3a"
+prefix = "66"
+opcode = 0x40
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "dppd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x41
+enc = "xmm_rm_imm"
+length = "128"
+src = "x"
+nds = true
+
+[[vex]]
+op = "pcmpgtq"
+map = "0f38"
+prefix = "66"
+opcode = 0x37
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpestrm"
+map = "0f3a"
+prefix = "66"
+opcode = 0x60
+enc = "xmm_rm_length"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "pcmpestri"
+map = "0f3a"
+prefix = "66"
+opcode = 0x61
+enc = "xmm_rm_length"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "pcmpistrm"
+map = "0f3a"
+prefix = "66"
+opcode = 0x62
+enc = "xmm_rm_imm"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "pcmpistri"
+map = "0f3a"
+prefix = "66"
+opcode = 0x63
+enc = "xmm_rm_imm"
+length = "128"
+src = "x"
+
+[[vex]]
+op = "pmovmskb"
+map = "0f"
+prefix = "66"
+opcode = 0xD7
+enc = "reg_xmm"
+length = "any"
+src = "v"
+register_only = true
+
+[[vex]]
+op = "maskmovdqu"
+map = "0f"
+prefix = "66"
+opcode = 0xF7
+enc = "xmm_rm"
+length = "128"
+src = "x"
+register_only = true
+
+[[vex]]
+op = "punpcklbw"
+map = "0f"
+prefix = "66"
+opcode = 0x60
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpcklwd"
+map = "0f"
+prefix = "66"
+opcode = 0x61
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckldq"
+map = "0f"
+prefix = "66"
+opcode = 0x62
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "packsswb"
+map = "0f"
+prefix = "66"
+opcode = 0x63
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpgtb"
+map = "0f"
+prefix = "66"
+opcode = 0x64
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpgtw"
+map = "0f"
+prefix = "66"
+opcode = 0x65
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpgtd"
+map = "0f"
+prefix = "66"
+opcode = 0x66
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "packuswb"
+map = "0f"
+prefix = "66"
+opcode = 0x67
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhbw"
+map = "0f"
+prefix = "66"
+opcode = 0x68
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhwd"
+map = "0f"
+prefix = "66"
+opcode = 0x69
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhdq"
+map = "0f"
+prefix = "66"
+opcode = 0x6A
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "packssdw"
+map = "0f"
+prefix = "66"
+opcode = 0x6B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpcklqdq"
+map = "0f"
+prefix = "66"
+opcode = 0x6C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhqdq"
+map = "0f"
+prefix = "66"
+opcode = 0x6D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpeqb"
+map = "0f"
+prefix = "66"
+opcode = 0x74
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpeqw"
+map = "0f"
+prefix = "66"
+opcode = 0x75
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pcmpeqd"
+map = "0f"
+prefix = "66"
+opcode = 0x76
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddq"
+map = "0f"
+prefix = "66"
+opcode = 0xD4
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmullw"
+map = "0f"
+prefix = "66"
+opcode = 0xD5
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubusb"
+map = "0f"
+prefix = "66"
+opcode = 0xD8
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubusw"
+map = "0f"
+prefix = "66"
+opcode = 0xD9
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminub"
+map = "0f"
+prefix = "66"
+opcode = 0xDA
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddusb"
+map = "0f"
+prefix = "66"
+opcode = 0xDC
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddusw"
+map = "0f"
+prefix = "66"
+opcode = 0xDD
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxub"
+map = "0f"
+prefix = "66"
+opcode = 0xDE
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pavgb"
+map = "0f"
+prefix = "66"
+opcode = 0xE0
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pavgw"
+map = "0f"
+prefix = "66"
+opcode = 0xE3
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmulhuw"
+map = "0f"
+prefix = "66"
+opcode = 0xE4
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmulhw"
+map = "0f"
+prefix = "66"
+opcode = 0xE5
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubsb"
+map = "0f"
+prefix = "66"
+opcode = 0xE8
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubsw"
+map = "0f"
+prefix = "66"
+opcode = 0xE9
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pminsw"
+map = "0f"
+prefix = "66"
+opcode = 0xEA
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddsb"
+map = "0f"
+prefix = "66"
+opcode = 0xEC
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddsw"
+map = "0f"
+prefix = "66"
+opcode = 0xED
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaxsw"
+map = "0f"
+prefix = "66"
+opcode = 0xEE
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmuludq"
+map = "0f"
+prefix = "66"
+opcode = 0xF4
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pmaddwd"
+map = "0f"
+prefix = "66"
+opcode = 0xF5
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psadbw"
+map = "0f"
+prefix = "66"
+opcode = 0xF6
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubb"
+map = "0f"
+prefix = "66"
+opcode = 0xF8
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubw"
+map = "0f"
+prefix = "66"
+opcode = 0xF9
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubd"
+map = "0f"
+prefix = "66"
+opcode = 0xFA
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psubq"
+map = "0f"
+prefix = "66"
+opcode = 0xFB
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddb"
+map = "0f"
+prefix = "66"
+opcode = 0xFC
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddw"
+map = "0f"
+prefix = "66"
+opcode = 0xFD
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "paddd"
+map = "0f"
+prefix = "66"
+opcode = 0xFE
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "psrlw"
+map = "0f"
+prefix = "66"
+opcode = 0xD1
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psrlw"
+map = "0f"
+prefix = "66"
+opcode = 0x71
+digit = 2
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psraw"
+map = "0f"
+prefix = "66"
+opcode = 0xE1
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psraw"
+map = "0f"
+prefix = "66"
+opcode = 0x71
+digit = 4
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psllw"
+map = "0f"
+prefix = "66"
+opcode = 0xF1
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psllw"
+map = "0f"
+prefix = "66"
+opcode = 0x71
+digit = 6
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psrld"
+map = "0f"
+prefix = "66"
+opcode = 0xD2
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psrld"
+map = "0f"
+prefix = "66"
+opcode = 0x72
+digit = 2
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psrad"
+map = "0f"
+prefix = "66"
+opcode = 0xE2
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psrad"
+map = "0f"
+prefix = "66"
+opcode = 0x72
+digit = 4
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "pslld"
+map = "0f"
+prefix = "66"
+opcode = 0xF2
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "pslld"
+map = "0f"
+prefix = "66"
+opcode = 0x72
+digit = 6
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psrlq"
+map = "0f"
+prefix = "66"
+opcode = 0xD3
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psrlq"
+map = "0f"
+prefix = "66"
+opcode = 0x73
+digit = 2
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psllq"
+map = "0f"
+prefix = "66"
+opcode = 0xF3
+enc = "xmm_rm"
+length = "any"
+src = "x"
+nds = true
+
+[[vex]]
+op = "psllq"
+map = "0f"
+prefix = "66"
+opcode = 0x73
+digit = 6
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "psrldq"
+map = "0f"
+prefix = "66"
+opcode = 0x73
+digit = 3
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "pslldq"
+map = "0f"
+prefix = "66"
+opcode = 0x73
+digit = 7
+enc = "rm_imm_xmm"
+length = "any"
+src = "v"
+nds = true
+register_only = true
+
+[[vex]]
+op = "pshufd"
+map = "0f"
+prefix = "66"
+opcode = 0x70
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "pshufhw"
+map = "0f"
+prefix = "f3"
+opcode = 0x70
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "pshuflw"
+map = "0f"
+prefix = "f2"
+opcode = 0x70
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "shufps"
+map = "0f"
+opcode = 0xC6
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "shufpd"
+map = "0f"
+prefix = "66"
+opcode = 0xC6
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckldq"
+map = "0f"
+opcode = 0x14
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpcklqdq"
+map = "0f"
+prefix = "66"
+opcode = 0x14
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhdq"
+map = "0f"
+opcode = 0x15
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "punpckhqdq"
+map = "0f"
+prefix = "66"
+opcode = 0x15
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "pinsrw"
+map = "0f"
+prefix = "66"
+opcode = 0xC4
+enc = "xmm_gpr_imm"
+length = "128"
+src = "w"
+nds = true
+
+[[vex]]
+op = "pextrw"
+map = "0f"
+prefix = "66"
+opcode = 0xC5
+enc = "reg_xmm_imm"
+length = "128"
+src = "x"
+register_only = true
+
+[[vex]]
+op = "rsqrtps"
+map = "0f"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rsqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "rcpps"
+map = "0f"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rcpss"
+map = "0f"
+prefix = "f3"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+# Wave 56: AVX2 widening (Intel SDM PMOVSX / PMOVZX).
+
+[[vex]]
+op = "sqrtps"
+map = "0f"
+opcode = 0x51
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "sqrtpd"
+map = "0f"
+prefix = "66"
+opcode = 0x51
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "sqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x51
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "sqrtsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x51
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "haddps"
+map = "0f"
+prefix = "f2"
+opcode = 0x7c
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "hsubps"
+map = "0f"
+prefix = "f2"
+opcode = 0x7d
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "addsubps"
+map = "0f"
+prefix = "f2"
+opcode = 0xd0
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "haddpd"
+map = "0f"
+prefix = "66"
+opcode = 0x7c
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "hsubpd"
+map = "0f"
+prefix = "66"
+opcode = 0x7d
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "addsubpd"
+map = "0f"
+prefix = "66"
+opcode = 0xd0
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "gatherdd"
+map = "0f38"
+prefix = "66"
+opcode = 0x90
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x90
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherqd"
+map = "0f38"
+prefix = "66"
+opcode = 0x91
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherqq"
+map = "0f38"
+prefix = "66"
+opcode = 0x91
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherdps"
+map = "0f38"
+prefix = "66"
+opcode = 0x92
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherdpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x92
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherqps"
+map = "0f38"
+prefix = "66"
+opcode = 0x93
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "gatherqpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x93
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+memory_only = true
+vsib = true
+
+[[vex]]
+op = "addps"
+map = "0f"
+opcode = 0x58
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "addpd"
+map = "0f"
+prefix = "66"
+opcode = 0x58
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "addss"
+map = "0f"
+prefix = "f3"
+opcode = 0x58
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "addsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x58
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "mulps"
+map = "0f"
+opcode = 0x59
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "mulpd"
+map = "0f"
+prefix = "66"
+opcode = 0x59
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "mulss"
+map = "0f"
+prefix = "f3"
+opcode = 0x59
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "mulsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x59
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "subps"
+map = "0f"
+opcode = 0x5C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "subpd"
+map = "0f"
+prefix = "66"
+opcode = 0x5C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "subss"
+map = "0f"
+prefix = "f3"
+opcode = 0x5C
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "subsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x5C
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "minps"
+map = "0f"
+opcode = 0x5D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "minpd"
+map = "0f"
+prefix = "66"
+opcode = 0x5D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "minss"
+map = "0f"
+prefix = "f3"
+opcode = 0x5D
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "minsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x5D
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "divps"
+map = "0f"
+opcode = 0x5E
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "divpd"
+map = "0f"
+prefix = "66"
+opcode = 0x5E
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "divss"
+map = "0f"
+prefix = "f3"
+opcode = 0x5E
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "divsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x5E
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "maxps"
+map = "0f"
+opcode = 0x5F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "maxpd"
+map = "0f"
+prefix = "66"
+opcode = 0x5F
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "maxss"
+map = "0f"
+prefix = "f3"
+opcode = 0x5F
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "maxsd"
+map = "0f"
+prefix = "f2"
+opcode = 0x5F
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "cmpps"
+map = "0f"
+opcode = 0xC2
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "cmppd"
+map = "0f"
+prefix = "66"
+opcode = 0xC2
+enc = "xmm_rm_imm"
+length = "any"
+src = "v"
+nds = true
+
+[[vex]]
+op = "cmpss"
+map = "0f"
+prefix = "f3"
+opcode = 0xC2
+enc = "xmm_rm_imm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "cmpsd"
+map = "0f"
+prefix = "f2"
+opcode = 0xC2
+enc = "xmm_rm_imm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "ucomiss"
+map = "0f"
+opcode = 0x2E
+enc = "xmm_rm"
+length = "any"
+src = "d"
+
+[[vex]]
+op = "comiss"
+map = "0f"
+opcode = 0x2F
+enc = "xmm_rm"
+length = "any"
+src = "d"
+
+[[vex]]
+op = "ucomisd"
+map = "0f"
+prefix = "66"
+opcode = 0x2E
+enc = "xmm_rm"
+length = "any"
+src = "q"
+
+[[vex]]
+op = "comisd"
+map = "0f"
+prefix = "66"
+opcode = 0x2F
+enc = "xmm_rm"
+length = "any"
+src = "q"
+
+[[vex]]
+op = "cvtps2pd"
+map = "0f"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "cvtps2pd"
+map = "0f"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "cvtpd2ps"
+map = "0f"
+prefix = "66"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvtss2sd"
+map = "0f"
+prefix = "f3"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "cvtsd2ss"
+map = "0f"
+prefix = "f2"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "any"
+src = "q"
+nds = true
+
+[[vex]]
+op = "cvtdq2ps"
+map = "0f"
+opcode = 0x5B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvtps2dq"
+map = "0f"
+prefix = "66"
+opcode = 0x5B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvttps2dq"
+map = "0f"
+prefix = "f3"
+opcode = 0x5B
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvttpd2dq"
+map = "0f"
+prefix = "66"
+opcode = 0xE6
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvtdq2pd"
+map = "0f"
+prefix = "f3"
+opcode = 0xE6
+enc = "xmm_rm"
+length = "128"
+src = "q"
+
+[[vex]]
+op = "cvtdq2pd"
+map = "0f"
+prefix = "f3"
+opcode = 0xE6
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
+op = "cvtpd2dq"
+map = "0f"
+prefix = "f2"
+opcode = 0xE6
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "cvtsi2ss"
+map = "0f"
+prefix = "f3"
+opcode = 0x2A
+enc = "xmm_gpr"
+length = "any"
+nds = true
+
+[[vex]]
+op = "cvttss2si"
+map = "0f"
+prefix = "f3"
+opcode = 0x2C
+enc = "reg_xmm"
+length = "any"
+src = "d"
+
+[[vex]]
+op = "cvtss2si"
+map = "0f"
+prefix = "f3"
+opcode = 0x2D
+enc = "reg_xmm"
+length = "any"
+src = "d"
+
+[[vex]]
+op = "cvtsi2sd"
+map = "0f"
+prefix = "f2"
+opcode = 0x2A
+enc = "xmm_gpr"
+length = "any"
+nds = true
+
+[[vex]]
+op = "cvttsd2si"
+map = "0f"
+prefix = "f2"
+opcode = 0x2C
+enc = "reg_xmm"
+length = "any"
+src = "q"
+
+[[vex]]
+op = "cvtsd2si"
+map = "0f"
+prefix = "f2"
+opcode = 0x2D
+enc = "reg_xmm"
+length = "any"
+src = "q"
+
+# The scalar BMI1 and BMI2 bit-manipulation forms (#1098). VEX-only, always
+# 32 or 64 general operands by VEX.W; L is clear in every encoding.
+[[vex]]
+op = "andn"
+map = "0f38"
+opcode = 0xF2
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "bextr"
+map = "0f38"
+opcode = 0xF7
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "bzhi"
+map = "0f38"
+opcode = 0xF5
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "blsi"
+map = "0f38"
+opcode = 0xF3
+digit = 3
+enc = "vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "blsmsk"
+map = "0f38"
+opcode = 0xF3
+digit = 2
+enc = "vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "blsr"
+map = "0f38"
+opcode = 0xF3
+digit = 1
+enc = "vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "shlx"
+map = "0f38"
+prefix = "66"
+opcode = 0xF7
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "shrx"
+map = "0f38"
+prefix = "f2"
+opcode = 0xF7
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "sarx"
+map = "0f38"
+prefix = "f3"
+opcode = 0xF7
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "rorx"
+map = "0f3a"
+prefix = "f2"
+opcode = 0xF0
+enc = "reg_rm_ub"
+length = "128"
+
+# PDEP and PEXT take the bit source from VEX.vvvv and the mask from ModRM.
+# They share opcode F5 with VEX.pp selecting the two forms; VEX.W selects a
+# 32- or 64-bit operand and VEX.L is clear in both. MULX takes its multiplicand
+# from the ModRM r/m operand and the implicit multiplier from RDX, writing the
+# high product to the ModRM register and the low product to VEX.vvvv.
+[[vex]]
+op = "pdep"
+map = "0f38"
+prefix = "f2"
+opcode = 0xF5
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "pext"
+map = "0f38"
+prefix = "f3"
+opcode = 0xF5
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+# MULX writes the low product to the ModRM register and the high product to
+# VEX.vvvv. LLVM's encoding for `mulx r10d, r12d, [rsi + 4*rdi + 16]` uses
+# VEX.F2.0F38.F6 with VEX.vvvv naming the high destination.
+[[vex]]
+op = "mulx"
+map = "0f38"
+prefix = "f2"
+opcode = 0xF6
+enc = "reg_vvvv_rm"
+length = "128"
+nds = true
+
+[[vex]]
+op = "fmaddsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x96
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmaddsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x96
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x97
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x97
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x98
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x98
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9A
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9A
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9C
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9C
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9E
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub132p"
+map = "0f38"
+prefix = "66"
+opcode = 0x9E
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmaddsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA6
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmaddsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA6
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA7
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA7
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA8
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xA8
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAA
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAA
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAC
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAC
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAE
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub213p"
+map = "0f38"
+prefix = "66"
+opcode = 0xAE
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmaddsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB6
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmaddsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB6
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB7
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsubadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB7
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB8
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xB8
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBA
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBA
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBC
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmadd231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBC
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBE
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fnmsub231p"
+map = "0f38"
+prefix = "66"
+opcode = 0xBE
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "fmadd132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x99
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmadd132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x99
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fmsub132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9B
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmsub132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9B
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmadd132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9D
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmadd132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9D
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmsub132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9F
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmsub132s"
+map = "0f38"
+prefix = "66"
+opcode = 0x9F
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fmadd213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xA9
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmadd213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xA9
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fmsub213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAB
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmsub213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAB
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmadd213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAD
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmadd213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAD
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmsub213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAF
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmsub213s"
+map = "0f38"
+prefix = "66"
+opcode = 0xAF
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fmadd231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xB9
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmadd231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xB9
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fmsub231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBB
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fmsub231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBB
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmadd231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBD
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmadd231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBD
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "fnmsub231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBF
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+nds = true
+
+[[vex]]
+op = "fnmsub231s"
+map = "0f38"
+prefix = "66"
+opcode = 0xBF
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "q"
+nds = true
+
+[[vex]]
+op = "vpermps"
+map = "0f38"
+prefix = "66"
+opcode = 0x16
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpermd"
+map = "0f38"
+prefix = "66"
+opcode = 0x36
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpermq"
+map = "0f3a"
+prefix = "66"
+opcode = 0x00
+enc = "xmm_rm_imm"
+length = "256"
+w = "1"
+src = "v"
+
+[[vex]]
+op = "vpermpd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x01
+enc = "xmm_rm_imm"
+length = "256"
+w = "1"
+src = "v"
+
+[[vex]]
+op = "vperm2i128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x46
+enc = "xmm_rm_imm"
+length = "256"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vinserti128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x38
+enc = "xmm_rm_imm"
+length = "256"
+w = "0"
+src = "x"
+nds = true
+
+[[vex]]
+op = "vextracti128"
+map = "0f3a"
+prefix = "66"
+opcode = 0x39
+enc = "rm_xmm_imm"
+length = "256"
+w = "0"
+src = "x"
+
+[[vex]]
+op = "vpbroadcastb"
+map = "0f38"
+prefix = "66"
+opcode = 0x78
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "b"
+
+[[vex]]
+op = "vpbroadcastw"
+map = "0f38"
+prefix = "66"
+opcode = 0x79
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "w"
+
+[[vex]]
+op = "vpbroadcastd"
+map = "0f38"
+prefix = "66"
+opcode = 0x58
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "d"
+
+[[vex]]
+op = "vpbroadcastq"
+map = "0f38"
+prefix = "66"
+opcode = 0x59
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "q"
+
+[[vex]]
+op = "vbroadcasti128"
+map = "0f38"
+prefix = "66"
+opcode = 0x5A
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "x"
+memory_only = true
+
+[[vex]]
+op = "vpblendd"
+map = "0f3a"
+prefix = "66"
+opcode = 0x02
+enc = "xmm_rm_imm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpsllv"
+map = "0f38"
+prefix = "66"
+opcode = 0x47
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpsllv"
+map = "0f38"
+prefix = "66"
+opcode = 0x47
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpsrlv"
+map = "0f38"
+prefix = "66"
+opcode = 0x45
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpsrlv"
+map = "0f38"
+prefix = "66"
+opcode = 0x45
+enc = "xmm_rm"
+length = "any"
+w = "1"
+src = "v"
+nds = true
+
+[[vex]]
+op = "vpsravd"
+map = "0f38"
+prefix = "66"
+opcode = 0x46
+enc = "xmm_rm"
+length = "any"
+w = "0"
+src = "v"
+nds = true
+
+# F16C. The source of VCVTPH2PS is 64 bits at VEX.128 and 128 bits at VEX.256;
+# VCVTPS2PH writes the same widths. VEX.W must be zero and VEX.vvvv must be
+# 1111b, as the operation sections require.
+[[vex]]
+op = "vcvtph2ps"
+map = "0f38"
+prefix = "66"
+opcode = 0x13
+enc = "xmm_rm"
+length = "128"
+w = "0"
+src = "q"
+
+[[vex]]
+op = "vcvtph2ps"
+map = "0f38"
+prefix = "66"
+opcode = 0x13
+enc = "xmm_rm"
+length = "256"
+w = "0"
+src = "x"
+
+[[vex]]
+op = "vcvtps2ph"
+map = "0f3a"
+prefix = "66"
+opcode = 0x1D
+enc = "rm_xmm_imm"
+length = "128"
+w = "0"
+src = "q"
+
+[[vex]]
+op = "vcvtps2ph"
+map = "0f3a"
+prefix = "66"
+opcode = 0x1D
+enc = "rm_xmm_imm"
+length = "256"
+w = "0"
+src = "x"
+
+# Lane-wise packed integer execution rules. These rows are execution
+# metadata, not extra decode forms: one row names the operation, lane width,
+# reviewed primitive kind and, when exact, the ARM64 NEON base word. The x86
+# interpreter and the DBT eligibility lookup consume the generated table, so
+# new lane-wise operations are registered once here. Packing, unpacking,
+# shifts, shuffles, AES, string compares and floating point remain complex
+# handwritten semantics until their own closed rules are modeled.
+
+[[lane_binary]]
+op = "pand"
+bits = 128
+kind = "bit_and"
+neon = 0x4e201c00
+
+[[lane_binary]]
+op = "por"
+bits = 128
+kind = "bit_or"
+neon = 0x4ea01c00
+
+[[lane_binary]]
+op = "pxor"
+bits = 128
+kind = "bit_xor"
+neon = 0x6e201c00
+
+[[lane_binary]]
+op = "pandn"
+bits = 128
+kind = "bit_andnot"
+neon = 0x4e601c00
+swap = true
+
+[[lane_binary]]
+op = "paddb"
+bits = 8
+kind = "add_wrap"
+neon = 0x4e208400
+
+[[lane_binary]]
+op = "paddw"
+bits = 16
+kind = "add_wrap"
+neon = 0x4e608400
+
+[[lane_binary]]
+op = "paddd"
+bits = 32
+kind = "add_wrap"
+neon = 0x4ea08400
+
+[[lane_binary]]
+op = "paddq"
+bits = 64
+kind = "add_wrap"
+neon = 0x4ee08400
+
+[[lane_binary]]
+op = "psubb"
+bits = 8
+kind = "sub_wrap"
+neon = 0x6e208400
+
+[[lane_binary]]
+op = "psubw"
+bits = 16
+kind = "sub_wrap"
+neon = 0x6e608400
+
+[[lane_binary]]
+op = "psubd"
+bits = 32
+kind = "sub_wrap"
+neon = 0x6ea08400
+
+[[lane_binary]]
+op = "psubq"
+bits = 64
+kind = "sub_wrap"
+neon = 0x6ee08400
+
+[[lane_binary]]
+op = "paddsb"
+bits = 8
+kind = "add_saturate_signed"
+neon = 0x4e200c00
+
+[[lane_binary]]
+op = "paddsw"
+bits = 16
+kind = "add_saturate_signed"
+neon = 0x4e600c00
+
+[[lane_binary]]
+op = "psubsb"
+bits = 8
+kind = "sub_saturate_signed"
+neon = 0x4e202c00
+
+[[lane_binary]]
+op = "psubsw"
+bits = 16
+kind = "sub_saturate_signed"
+neon = 0x4e602c00
+
+[[lane_binary]]
+op = "paddusb"
+bits = 8
+kind = "add_saturate_unsigned"
+neon = 0x6e200c00
+
+[[lane_binary]]
+op = "paddusw"
+bits = 16
+kind = "add_saturate_unsigned"
+neon = 0x6e600c00
+
+[[lane_binary]]
+op = "psubusb"
+bits = 8
+kind = "sub_saturate_unsigned"
+neon = 0x6e202c00
+
+[[lane_binary]]
+op = "psubusw"
+bits = 16
+kind = "sub_saturate_unsigned"
+neon = 0x6e602c00
+
+[[lane_binary]]
+op = "pcmpeqb"
+bits = 8
+kind = "equal"
+neon = 0x6e208c00
+
+[[lane_binary]]
+op = "pcmpeqw"
+bits = 16
+kind = "equal"
+neon = 0x6e608c00
+
+[[lane_binary]]
+op = "pcmpeqd"
+bits = 32
+kind = "equal"
+neon = 0x6ea08c00
+
+[[lane_binary]]
+op = "pcmpeqq"
+bits = 64
+kind = "equal"
+neon = 0x6ee08c00
+
+[[lane_binary]]
+op = "pcmpgtb"
+bits = 8
+kind = "greater_signed"
+neon = 0x4e203400
+
+[[lane_binary]]
+op = "pcmpgtw"
+bits = 16
+kind = "greater_signed"
+neon = 0x4e603400
+
+[[lane_binary]]
+op = "pcmpgtd"
+bits = 32
+kind = "greater_signed"
+neon = 0x4ea03400
+
+[[lane_binary]]
+op = "pcmpgtq"
+bits = 64
+kind = "greater_signed"
+neon = 0x4ee03400
+
+[[lane_binary]]
+op = "pminub"
+bits = 8
+kind = "min_unsigned"
+neon = 0x6e206c00
+
+[[lane_binary]]
+op = "pmaxub"
+bits = 8
+kind = "max_unsigned"
+neon = 0x6e206400
+
+[[lane_binary]]
+op = "pminsw"
+bits = 16
+kind = "min_signed"
+neon = 0x4e606c00
+
+[[lane_binary]]
+op = "pmaxsw"
+bits = 16
+kind = "max_signed"
+neon = 0x4e606400
+
+[[lane_binary]]
+op = "pavgb"
+bits = 8
+kind = "average_unsigned"
+neon = 0x6e201400
+
+[[lane_binary]]
+op = "pavgw"
+bits = 16
+kind = "average_unsigned"
+neon = 0x6e601400
+
+[[lane_binary]]
+op = "pmullw"
+bits = 16
+kind = "multiply_low"
+neon = 0x4e609c00
+
+[[lane_binary]]
+op = "pminsb"
+bits = 8
+kind = "min_signed"
+neon = 0x4e206c00
+
+[[lane_binary]]
+op = "pminsd"
+bits = 32
+kind = "min_signed"
+neon = 0x4ea06c00
+
+[[lane_binary]]
+op = "pmaxsb"
+bits = 8
+kind = "max_signed"
+neon = 0x4e206400
+
+[[lane_binary]]
+op = "pmaxsd"
+bits = 32
+kind = "max_signed"
+neon = 0x4ea06400
+
+[[lane_binary]]
+op = "pminuw"
+bits = 16
+kind = "min_unsigned"
+neon = 0x6e606c00
+
+[[lane_binary]]
+op = "pminud"
+bits = 32
+kind = "min_unsigned"
+neon = 0x6ea06c00
+
+[[lane_binary]]
+op = "pmaxuw"
+bits = 16
+kind = "max_unsigned"
+neon = 0x6e606400
+
+[[lane_binary]]
+op = "pmaxud"
+bits = 32
+kind = "max_unsigned"
+neon = 0x6ea06400
+
+[[lane_binary]]
+op = "pmulld"
+bits = 32
+kind = "multiply_low"
+neon = 0x4ea09c00

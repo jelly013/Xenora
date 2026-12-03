@@ -43,9 +43,35 @@ pub fn import_slot(imports: &[(&str, &str)], index: usize) -> u64 {
     BASE + u64::from(build_image(imports, &[]).1[index])
 }
 
+#[derive(Clone, Copy)]
+enum ImageSymbol<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
 /// The code for import `n`, at RVA 0x1000 + 16n, is `call [its slot]; hlt`.
 /// Each import has its own descriptor.
-fn build_image(imports: &[(&str, &str)], routines: &[Vec<u8>]) -> (Vec<u8>, Vec<u32>) {
+pub fn build_image(imports: &[(&str, &str)], routines: &[Vec<u8>]) -> (Vec<u8>, Vec<u32>) {
+    let symbols: Vec<_> = imports
+        .iter()
+        .map(|(module, symbol)| (*module, ImageSymbol::Name(symbol)))
+        .collect();
+    build_image_symbols(&symbols, routines)
+}
+
+/// Build the same kind of original PE32+ image with ordinal import entries.
+pub fn build_ordinal_image(imports: &[(&str, u16)]) -> (Vec<u8>, Vec<u32>) {
+    let symbols: Vec<_> = imports
+        .iter()
+        .map(|(module, ordinal)| (*module, ImageSymbol::Ordinal(*ordinal)))
+        .collect();
+    build_image_symbols(&symbols, &[])
+}
+
+fn build_image_symbols(
+    imports: &[(&str, ImageSymbol<'_>)],
+    routines: &[Vec<u8>],
+) -> (Vec<u8>, Vec<u32>) {
     let mut pe = vec![0u8; IDATA_RAW + IDATA_LEN];
     fn put(pe: &mut [u8], at: usize, bytes: &[u8]) {
         pe[at..at + bytes.len()].copy_from_slice(bytes);
@@ -66,7 +92,6 @@ fn build_image(imports: &[(&str, &str)], routines: &[Vec<u8>]) -> (Vec<u8>, Vec<
     put(&mut pe, optional + 60, &0x200u32.to_le_bytes());
     put(&mut pe, optional + 108, &16u32.to_le_bytes());
     put(&mut pe, optional + 120, &IDATA_RVA.to_le_bytes());
-    put(&mut pe, optional + 124, &0x100u32.to_le_bytes());
     for (index, (name, rva, raw, len, flags)) in [
         (b".text", CODE_RVA, 0x200, 0x2000, 0x6000_0020u32),
         (b".idat", IDATA_RVA, IDATA_RAW, IDATA_LEN, 0xC000_0040),
@@ -85,7 +110,9 @@ fn build_image(imports: &[(&str, &str)], routines: &[Vec<u8>]) -> (Vec<u8>, Vec<
 
     assert!(16 * imports.len() <= (ROUTINES_RVA - CODE_RVA) as usize);
     let file = |rva: u32| IDATA_RAW + (rva - IDATA_RVA) as usize;
-    let mut next = IDATA_RVA + 20 * (imports.len() as u32 + 1);
+    let descriptor_size = 20 * (imports.len() as u32 + 1);
+    put(&mut pe, optional + 124, &descriptor_size.to_le_bytes());
+    let mut next = IDATA_RVA + descriptor_size;
     let mut take = |len: usize| {
         let rva = next;
         next = (next + len as u32 + 7) & !7;
@@ -95,11 +122,17 @@ fn build_image(imports: &[(&str, &str)], routines: &[Vec<u8>]) -> (Vec<u8>, Vec<
     for (index, (module, symbol)) in imports.iter().enumerate() {
         let module_rva = take(module.len() + 1);
         put(&mut pe, file(module_rva), module.as_bytes());
-        let hint = take(symbol.len() + 3);
-        put(&mut pe, file(hint) + 2, symbol.as_bytes());
+        let lookup_value = match *symbol {
+            ImageSymbol::Name(symbol) => {
+                let hint = take(symbol.len() + 3);
+                put(&mut pe, file(hint) + 2, symbol.as_bytes());
+                u64::from(hint)
+            }
+            ImageSymbol::Ordinal(ordinal) => (1u64 << 63) | u64::from(ordinal),
+        };
         let (lookup, slot) = (take(16), take(16));
-        put(&mut pe, file(lookup), &u64::from(hint).to_le_bytes());
-        put(&mut pe, file(slot), &u64::from(hint).to_le_bytes());
+        put(&mut pe, file(lookup), &lookup_value.to_le_bytes());
+        put(&mut pe, file(slot), &lookup_value.to_le_bytes());
         let descriptor = file(IDATA_RVA) + 20 * index;
         put(&mut pe, descriptor, &lookup.to_le_bytes());
         put(&mut pe, descriptor + 12, &module_rva.to_le_bytes());
@@ -175,13 +208,6 @@ impl Guest {
     /// Call an import with Win64 arguments. Arguments after the fourth go on
     /// the stack after the return address and the home area.
     pub fn run(&mut self, symbol: &str, args: &[u64]) -> (u64, ExitReason) {
-        let (cpu, exit) = self.run_state(symbol, args);
-        (cpu.get(Register::Rax), exit)
-    }
-
-    /// Like `run`, but returns the whole register state, for services that
-    /// return in XMM0.
-    pub fn run_state(&mut self, symbol: &str, args: &[u64]) -> (CpuState, ExitReason) {
         let index = self
             .imports
             .iter()
@@ -212,7 +238,7 @@ impl Guest {
                 assert_eq!(cpu.get(register), 0x5EED_0000 + index as u64, "{symbol}");
             }
         }
-        (cpu, result.exit_reason)
+        (cpu.get(Register::Rax), result.exit_reason)
     }
 
     /// Call an import as the main thread of a scheduled run: the engine runs

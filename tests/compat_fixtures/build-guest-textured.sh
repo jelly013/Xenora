@@ -26,15 +26,10 @@ if [ -z "$clang" ]; then
     [ -x "$clang" ] || clang=$(command -v clang)
 fi
 flavor=
-linker=${LLD_LINK:-}
-if [ -z "$linker" ]; then
-    linker=/opt/homebrew/opt/lld/bin/lld-link
-    if [ ! -x "$linker" ]; then
-        host=$(rustc -vV | sed -n 's/^host: //p')
-        linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-        flavor="-flavor link"
-    fi
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
+case "${linker##*/}" in
+    rust-lld) flavor="-flavor link" ;;
+esac
 for tool in "$clang" "$linker"; do
     [ -x "$tool" ] || { echo "missing tool: $tool" >&2; exit 1; }
 done
@@ -104,6 +99,7 @@ EXPORTS
     XenoraCreateRenderTarget
     XenoraCreateRootSignature
     XenoraCreateSampler
+    XenoraCreateSamplerFromDesc
     XenoraCreateShaderResourceView
     XenoraCreateTexture2D
     XenoraCloseCommandList
@@ -113,6 +109,7 @@ EXPORTS
     XenoraDestroyDevice
     XenoraDestroyResource
     XenoraDraw
+    XenoraDrawIndexed
     XenoraExecuteCommandLists
     XenoraGetLastFrameInfo
     XenoraNoSuchService
@@ -121,13 +118,17 @@ EXPORTS
     XenoraSetGraphicsRootDescriptorTable
     XenoraSetGraphicsRootSignature
     XenoraSetRenderTarget
+    XenoraSetIndexBuffer
     XenoraSetVertexBuffer
     XenoraSetViewport
 DEF
 cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
+    CloseHandle
+    CreateFileA
     ExitProcess
+    WriteFile
 DEF
 link /lib /machine:x64 /def:xenora_graphics.def /out:xenora_graphics.lib
 link /lib /machine:x64 /def:kernel32.def /out:kernel32.lib
@@ -142,6 +143,12 @@ build() {
 for level in O0 O1 O2 Os; do
     build "guest-textured-$level" "$level" ""
 done
+build guest-textured-bc1-O1 O1 GATE_BC1
+build guest-textured-bc1-export-O1 O1 GATE_BC1_EXPORT
+build guest-textured-mirror-O1 O1 GATE_MIRROR_EXPORT
+build guest-textured-desc-O1 O1 GATE_DESC_EXPORT
+build guest-textured-index16-O1 O1 GATE_INDEX16
+build guest-textured-index32-O2 O2 GATE_INDEX32
 # Control: an import nobody provides. The loader must refuse the image before
 # the entry point runs.
 build guest-textured-missing O1 GATE_MISSING

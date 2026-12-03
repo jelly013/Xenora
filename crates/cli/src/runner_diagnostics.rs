@@ -2,13 +2,18 @@
 
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write as _};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 
+use xenora::worker_endpoint::{adopt_endpoint, inherit_endpoint};
 use xenora_loader::startup::StartupEvent;
+use xenora_loader::{
+    SessionCompatibilityInput, SessionOutcome as LoaderSessionOutcome, SessionOutcomeKind,
+    SessionStage, session_compat_report_json,
+};
 
 const SCHEMA_VERSION: u8 = 1;
 const MAX_MESSAGE: usize = 1024;
@@ -60,6 +65,18 @@ impl Stage {
     fn completed(self) -> bool {
         self != Self::EntryStarted
     }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Parsed => "image_admission",
+            Self::Mapped => "image_mapping",
+            Self::Relocated => "relocation",
+            Self::ImportsBound => "import_binding",
+            Self::TlsCompleted => "runtime_initialization",
+            Self::EntryStarted | Self::EntryReturned => "cpu_execution",
+            Self::FramebufferVerified => "graphics_submission",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -101,11 +118,16 @@ struct Writer {
 }
 
 impl Reporter {
-    pub(super) fn from_stdin() -> io::Result<Self> {
-        // The supervisor uses worker fd 0 as a private socket. Guest stdout
-        // and stderr never pass through this protocol.
-        let fd = io::stdin().as_fd().try_clone_to_owned()?;
-        let channel = UnixStream::from(fd);
+    /// Adopt the socket inherited across the worker's exec.
+    ///
+    /// # Safety
+    /// An open non-stdio descriptor must still belong to the worker's
+    /// unclaimed inherited descriptors, with no other code using or closing it.
+    pub(super) unsafe fn from_inherited(fd: RawFd) -> io::Result<Self> {
+        // SAFETY: the caller owns the unclaimed inherited descriptor.
+        let channel = UnixStream::from(unsafe {
+            adopt_endpoint(fd, "startup diagnostic descriptor must be outside stdio")?
+        });
         channel.peer_addr()?;
         Ok(Self(Some(Arc::new(Mutex::new(Writer {
             channel,
@@ -190,12 +212,18 @@ impl fmt::Write for BoundedMessage {
 pub(super) struct Collector(UnixStream);
 
 impl Collector {
-    pub(super) fn attach(command: &mut Command) -> io::Result<Self> {
+    /// Add the diagnostic endpoint to this command and return its child descriptor.
+    /// Drop the command after spawning to release the parent-side copies.
+    pub(super) fn attach(command: &mut Command) -> io::Result<(Self, RawFd)> {
         let (supervisor, worker) = UnixStream::pair()?;
         supervisor.set_nonblocking(true)?;
         worker.set_nonblocking(true)?;
-        command.stdin(Stdio::from(OwnedFd::from(worker)));
-        Ok(Self(supervisor))
+        let fd = inherit_endpoint(
+            command,
+            worker.into(),
+            "startup diagnostic socket requires non-stdio descriptors",
+        )?;
+        Ok((Self(supervisor), fd))
     }
 
     pub(super) fn report(self, termination: Termination<'_>, program: bool) -> Report {
@@ -297,7 +325,11 @@ impl Report {
                 Outcome::Verified
             }
             (GUEST_EXIT, [a, b, c, d])
-                if program && matches!(last, Some(Stage::TlsCompleted | Stage::EntryReturned)) =>
+                if program
+                    && matches!(
+                        last,
+                        Some(Stage::ImportsBound | Stage::TlsCompleted | Stage::EntryReturned)
+                    ) =>
             {
                 Outcome::GuestExit(u32::from_le_bytes([*a, *b, *c, *d]))
             }
@@ -415,6 +447,90 @@ impl Report {
         json.push_str("}}");
         json
     }
+
+    /// The additive session report shares its schema with XTRE. It translates
+    /// only the stages and values this supervisor already received over the
+    /// diagnostic socket; it does not inspect the guest file again.
+    pub(super) fn session_json(&self) -> String {
+        let mut stages = Vec::new();
+        for stage in [
+            Stage::Parsed,
+            Stage::Mapped,
+            Stage::Relocated,
+            Stage::ImportsBound,
+            Stage::TlsCompleted,
+        ] {
+            if self.stages.contains(&stage) {
+                stages.push(SessionStage::completed(stage.category(), stage.name()));
+            }
+        }
+        if self.stages.contains(&Stage::EntryReturned) {
+            stages.push(SessionStage::completed("cpu_execution", "entry_returned"));
+        } else if self.stages.contains(&Stage::EntryStarted) {
+            stages.push(SessionStage::incomplete("cpu_execution", "entry_started"));
+        }
+        if self.stages.contains(&Stage::FramebufferVerified) {
+            stages.push(SessionStage::completed(
+                "graphics_submission",
+                "framebuffer_verified",
+            ));
+        } else {
+            stages.push(SessionStage::unsupported(
+                "graphics_submission",
+                "no guest draw path in this worker",
+            ));
+        }
+        stages.push(SessionStage::unsupported(
+            "frame_presentation",
+            "no guest presentation path in this worker",
+        ));
+        let has_graphics = self.stages.contains(&Stage::FramebufferVerified);
+        let unsupported_capabilities: &[&str] = if has_graphics {
+            &["frame_presentation"]
+        } else {
+            &["graphics_submission", "frame_presentation"]
+        };
+
+        let kind = match self.outcome {
+            Outcome::Verified => SessionOutcomeKind::Verified,
+            Outcome::GuestExit(_) => SessionOutcomeKind::GuestExit,
+            Outcome::Failure { .. } => SessionOutcomeKind::KnownFailure,
+            Outcome::Deadline => SessionOutcomeKind::WallTimeout,
+            Outcome::Unknown => SessionOutcomeKind::UnknownWorkerTermination,
+            Outcome::SupervisorError { .. } => SessionOutcomeKind::SupervisorError,
+        };
+        let mut outcome = LoaderSessionOutcome::new(kind);
+        match &self.outcome {
+            Outcome::GuestExit(status) => outcome.guest_status = Some(*status),
+            Outcome::Failure {
+                phase,
+                message,
+                truncated,
+            } => {
+                outcome.phase = Some(phase.name());
+                outcome.message = Some(message);
+                outcome.message_truncated = *truncated;
+            }
+            Outcome::SupervisorError { message, truncated } => {
+                outcome.message = Some(message);
+                outcome.message_truncated = *truncated;
+            }
+            _ => {}
+        }
+        outcome.worker_code = self.exit_code;
+        outcome.worker_signal = self.signal;
+
+        session_compat_report_json(&SessionCompatibilityInput {
+            source: "cli",
+            protocol: self.protocol,
+            stages: &stages,
+            unsupported_capabilities,
+            outcome,
+            application: None,
+            graphics_backend: None,
+            open_handles: None,
+        })
+    }
 }
 
 fn append_message(json: &mut String, message: &str, truncated: bool) {
@@ -441,14 +557,16 @@ fn json_string(output: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     fn fake_worker(script: &str, limit: Duration) -> Report {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]);
-        let collector = Collector::attach(&mut command).unwrap();
-        let status =
-            super::super::wait_for_worker(command.spawn().unwrap(), Instant::now(), limit).unwrap();
+        let (collector, fd) = Collector::attach(&mut command).unwrap();
+        command.args(["-c", script, "diagnostic-worker", &fd.to_string()]);
+        let child = command.spawn().unwrap();
+        drop(command);
+        let status = super::super::wait_for_worker(child, Instant::now(), limit).unwrap();
         collector.report(
             status.map_or(Termination::Deadline, Termination::Exited),
             true,
@@ -456,11 +574,60 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_endpoint_is_closed_for_later_execs() {
+        const SELF_TEST_FD: &str = "XENORA_TEST_INHERITED_REPORT_FD";
+        if let Ok(fd) = std::env::var(SELF_TEST_FD) {
+            // SAFETY: the test's parent set up an inherited worker descriptor
+            // that has not been adopted by this test process.
+            let reporter = unsafe { Reporter::from_inherited(fd.parse().unwrap()) }.unwrap();
+            reporter.stage(Stage::Parsed);
+            let mut descendant = Command::new("/bin/cat")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            drop(reporter);
+            assert!(descendant.wait().unwrap().success());
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "runner::diagnostics::tests::diagnostic_endpoint_is_closed_for_later_execs",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let (mut collector, fd) = Collector::attach(&mut command).unwrap();
+        command.env(SELF_TEST_FD, fd.to_string());
+        let mut worker = command.spawn().unwrap();
+        drop(command);
+
+        collector.0.set_nonblocking(false).unwrap();
+        collector
+            .0
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let read = collector.0.read_to_end(&mut bytes);
+        let running = worker.try_wait().unwrap().is_none();
+        // Close the pipe now so the descendant (and thus the worker) can exit.
+        drop(worker.stdin.take());
+        assert!(worker.wait().unwrap().success());
+        read.expect("diagnostic socket did not close while the descendant was running");
+        assert!(
+            running,
+            "the worker had no living descendant blocked on stdin"
+        );
+        assert_eq!(bytes, [STAGE, 1, 0, Stage::Parsed as u8]);
+    }
+
+    #[test]
     fn signal_preserves_complete_records_and_identifies_early_worker_exit() {
         // The first record is Parsed. The second record starts a Mapped
         // event, but the process dies before sending its payload.
         let report = fake_worker(
-            r#"printf '\001\001\000\000\001\001\000' >&0; kill -TERM "$$""#,
+            r#"printf '\001\001\000\000\001\001\000' >&"$1"; kill -TERM "$$""#,
             Duration::from_secs(2),
         );
         let json = report.json();
@@ -476,7 +643,7 @@ mod tests {
     #[test]
     fn supervisor_deadline_keeps_the_last_completed_stage() {
         let report = fake_worker(
-            r#"printf '\001\001\000\000\001\001\000\001' >&0; while :; do :; done"#,
+            r#"printf '\001\001\000\000\001\001\000\001' >&"$1"; while :; do :; done"#,
             Duration::from_millis(250),
         );
         assert_eq!(report.stages, [Stage::Parsed, Stage::Mapped]);
@@ -512,7 +679,9 @@ mod tests {
         }
 
         let guest = [GUEST_EXIT, 4, 0, 73, 0, 0, 0];
-        let mut premature = wire[..wire.len() - 4].to_vec();
+        // Relocated is still too early: no guest code can have run before
+        // imports are bound, so an exit there is contradictory.
+        let mut premature = wire[..wire.len() - 8].to_vec();
         premature.extend(guest);
         assert_eq!(Report::decode(&premature, true).protocol, "malformed");
 
@@ -521,6 +690,20 @@ mod tests {
         assert_eq!(report.stages.last(), Some(&Stage::TlsCompleted));
         assert_eq!(report.protocol, "complete");
         assert!(matches!(report.outcome, Outcome::GuestExit(73)));
+    }
+
+    #[test]
+    fn guest_exit_after_imports_bound_covers_exit_during_initialization() {
+        let mut wire = vec![];
+        for stage in &STAGES[..=Stage::ImportsBound as usize] {
+            wire.extend([STAGE, 1, 0, *stage as u8]);
+        }
+        wire.extend([GUEST_EXIT, 4, 0, 33, 0, 0, 0]);
+
+        let report = Report::decode(&wire, true);
+        assert_eq!(report.stages.last(), Some(&Stage::ImportsBound));
+        assert_eq!(report.protocol, "complete");
+        assert!(matches!(report.outcome, Outcome::GuestExit(33)));
     }
 
     #[test]
@@ -533,7 +716,7 @@ mod tests {
     #[test]
     fn diagnostic_transport_caps_storage() {
         let report = fake_worker(
-            r#"printf '\001\001\000\000' >&0; /bin/dd if=/dev/zero bs=4096 count=1 >&0 2>/dev/null; exit 125"#,
+            r#"printf '\001\001\000\000' >&"$1"; /bin/dd if=/dev/zero bs=4096 count=1 >&"$1" 2>/dev/null; exit 125"#,
             Duration::from_secs(2),
         );
         assert_eq!(report.protocol, "malformed");

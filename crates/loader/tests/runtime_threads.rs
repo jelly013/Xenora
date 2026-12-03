@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use xenora_loader::cpu::{CpuState, ExitReason, Register};
 use xenora_loader::dbt::{DbtEngine, DbtMetrics};
-use xenora_loader::imports::ImportRegistry;
+use xenora_loader::imports::{ENTRY_RETURN, ImportRegistry};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 use xenora_loader::pe::ParsedPe;
 use xenora_loader::scheduler::{DEFAULT_QUANTUM, Outcome, ScheduleReport, Scheduler};
@@ -51,13 +51,20 @@ struct Program {
     imports: Vec<(&'static str, usize)>,
 }
 
-fn program() -> Program {
+fn program(main: &str) -> Program {
     let mut program = Program {
         code: Vec::new(),
         entries: BTreeMap::new(),
         imports: Vec::new(),
     };
-    for line in include_str!("threads/program.txt").lines() {
+    let listing = if main.starts_with("main_fls_") {
+        include_str!("threads/fls.txt")
+    } else if main.starts_with("main_tq_") {
+        include_str!("threads/taskqueue.txt")
+    } else {
+        include_str!("threads/program.txt")
+    };
+    for line in listing.lines() {
         let parts: Vec<&str> = line.split(' ').collect();
         match parts[0] {
             "entry" => {
@@ -76,7 +83,7 @@ fn program() -> Program {
 
 /// Build a PE image whose entry point is `call main; hlt`.
 fn image(main: &str) -> Vec<u8> {
-    let program = program();
+    let program = program(main);
     let mut pe = vec![0u8; IDATA_RAW + IDATA_LEN];
     fn put(pe: &mut [u8], at: usize, bytes: &[u8]) {
         pe[at..at + bytes.len()].copy_from_slice(bytes);
@@ -103,7 +110,6 @@ fn image(main: &str) -> Vec<u8> {
     put(&mut pe, optional + 60, &0x200u32.to_le_bytes());
     put(&mut pe, optional + 108, &16u32.to_le_bytes());
     put(&mut pe, optional + 120, &IDATA_RVA.to_le_bytes());
-    put(&mut pe, optional + 124, &0x100u32.to_le_bytes());
     for (index, (name, rva, raw, len, flags)) in [
         (b".text", TEXT_RVA, TEXT_RAW, TEXT_LEN, 0x6000_0020u32),
         (b".idat", IDATA_RVA, IDATA_RAW, IDATA_LEN, 0xC000_0040),
@@ -129,16 +135,29 @@ fn image(main: &str) -> Vec<u8> {
     let mut names: Vec<&str> = program.imports.iter().map(|import| import.0).collect();
     names.sort_unstable();
     names.dedup();
-    let mut next = IDATA_RVA + 20 * (names.len() as u32 + 1);
+    let implicit_fls_exit = main == "main_fls_return";
+    if implicit_fls_exit {
+        names.retain(|name| *name != "ExitThread");
+    }
+    let descriptor_size = 20 * (names.len() as u32 + 1);
+    put(&mut pe, optional + 124, &descriptor_size.to_le_bytes());
+    let mut next = IDATA_RVA + descriptor_size;
     let mut take = |len: usize| {
         let rva = next;
         next = (next + len as u32 + 7) & !7;
         rva
     };
     let mut slots = BTreeMap::new();
+    if implicit_fls_exit {
+        // Relocations in the unused explicit path still point to an IAT
+        // slot, but this image never imports or binds ExitThread.
+        slots.insert("ExitThread", take(8));
+    }
     for (index, name) in names.iter().enumerate() {
         let module: &[u8] = if *name == "_errno" {
             b"api-ms-win-crt-runtime-l1-1-0.dll"
+        } else if name.starts_with("XTaskQueue") {
+            b"xgameruntime.dll"
         } else {
             b"KERNEL32.dll"
         };
@@ -193,7 +212,15 @@ struct Guest {
     clock: Arc<MockClock>,
 }
 
-fn guest(main: &str) -> Guest {
+fn prepare_guest(
+    main: &str,
+) -> (
+    GuestMemory,
+    ImportRegistry,
+    CpuState,
+    Arc<ServicesState>,
+    Arc<MockClock>,
+) {
     let bytes = image(main);
     let pe = ParsedPe::parse(&bytes).unwrap();
     let mut loaded = pe.load_into_memory(&bytes).unwrap();
@@ -208,6 +235,13 @@ fn guest(main: &str) -> Guest {
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
     registry.bind_imports(&pe, &bytes, BASE, memory).unwrap();
+    let mut cpu = CpuState::new(loaded.entry_point, STACK + STACK_LEN as u64 - 0x100);
+    cpu.gs_base = TEB;
+    (loaded.memory, registry, cpu, state, clock)
+}
+
+fn guest(main: &str) -> Guest {
+    let (memory, registry, cpu, state, clock) = prepare_guest(main);
     let mut engine = DbtEngine::new(1024 * 1024).unwrap();
     engine.set_import_registry(registry);
     let time = clock.clone();
@@ -215,10 +249,8 @@ fn guest(main: &str) -> Guest {
         time.advance(cpu.get(Register::Rcx) * 10_000);
         return_to_guest(cpu, memory)
     });
-    let mut cpu = CpuState::new(loaded.entry_point, STACK + STACK_LEN as u64 - 0x100);
-    cpu.gs_base = TEB;
     Guest {
-        memory: loaded.memory,
+        memory,
         engine,
         cpu,
         state,
@@ -277,6 +309,142 @@ fn threads_run_independent_functions_and_report_exit_codes() {
         );
         assert_eq!(run.report.peak_threads, 3);
     }
+}
+
+#[test]
+fn interpreter_scheduler_runs_workers_and_retries_import_waits() {
+    for quantum in [1, 64, 1024] {
+        let (mut memory, registry, cpu, state, _) = prepare_guest("main_producer");
+        let report = Scheduler::new(state, quantum)
+            .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+            .unwrap();
+        assert_eq!(report.outcome, Outcome::Halted);
+        assert_eq!(report.peak_threads, 2);
+        let expected =
+            (1..=50u64).fold(0u64, |sum, value| sum.wrapping_mul(31).wrapping_add(value));
+        assert_eq!(memory.read_u64(SHARED).unwrap(), expected);
+        assert_eq!(memory.read_u64(SHARED + 8).unwrap(), 1);
+    }
+}
+
+#[test]
+fn interpreter_scheduler_yields_while_holding_a_mutex() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_mutex");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Halted);
+    assert_eq!(report.peak_threads, 5);
+    assert_eq!(memory.read_u64(SHARED).unwrap(), 0);
+    assert_eq!(memory.read_u64(SHARED + 8).unwrap(), 800);
+}
+
+#[test]
+fn interpreter_scheduler_runs_worker_return_cleanup() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_fls_return");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Halted);
+    let worker = u64::from(MAIN_ID + 4);
+    let output: Vec<u64> = (0..14)
+        .map(|index| memory.read_u64(SHARED + 8 * index).unwrap())
+        .collect();
+    assert_eq!(
+        output,
+        [
+            worker, 0, 0xCAFE, 0x12345, worker, 0x67890, worker, 2, 0, 0, 1, 1, 1, 2
+        ]
+    );
+}
+
+#[test]
+fn interpreter_scheduler_preserves_faulting_worker_identity() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_worker_halts");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::Fault {
+        thread, reason: ExitReason::Halt, ..
+    } if thread == MAIN_ID + 4));
+}
+
+#[test]
+fn interpreter_scheduler_honors_budget_and_process_exit() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_producer");
+    let scheduler = Scheduler::new(Arc::clone(&state), 64);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 1)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::BudgetExhausted);
+    assert_eq!(report.instructions, 1);
+    assert_ne!(report.main.rip, cpu.rip);
+
+    let mut returning = report.main;
+    returning.rip = ENTRY_RETURN;
+    returning.set(Register::Rax, 0x1234);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &returning, 64)
+        .unwrap();
+    assert_eq!(state.exit_status(), Some(0x1234));
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            thread: MAIN_ID,
+            reason: ExitReason::ProcessExit(0x1234),
+            ..
+        }
+    ));
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 64)
+        .unwrap();
+    assert_eq!(report.instructions, 0);
+    assert_eq!(report.main, cpu);
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            thread: MAIN_ID,
+            reason: ExitReason::ProcessExit(0x1234),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn interpreter_scheduler_latches_exit_without_a_service_state_exit() {
+    let (mut memory, _, cpu, state, _) = prepare_guest("main_producer");
+    let registry = ImportRegistry::new();
+    let scheduler = Scheduler::new(state.clone(), 64);
+    let mut returning = cpu.clone();
+    returning.rip = ENTRY_RETURN;
+    returning.set(Register::Rax, 0x4321);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &returning, 64)
+        .unwrap();
+    assert_eq!(
+        state.exit_status(),
+        None,
+        "the registry has no ExitProcess service"
+    );
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            reason: ExitReason::ProcessExit(0x4321),
+            ..
+        }
+    ));
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 64)
+        .unwrap();
+    assert_eq!(report.instructions, 0);
+    assert_eq!(report.main, cpu);
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            reason: ExitReason::ProcessExit(0x4321),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -855,6 +1023,87 @@ fn threads_can_be_ended_in_every_state() {
 }
 
 #[test]
+fn normal_thread_exit_runs_fls_callbacks_before_join() {
+    let worker = u64::from(MAIN_ID + 4);
+    for quantum in QUANTA {
+        for (main, code) in [("main_fls_return", 0xCAFE), ("main_fls_explicit", 0xBEEF)] {
+            let run = run_with(main, quantum, BUDGET).halted();
+            assert_eq!(
+                run.outs(14),
+                [
+                    worker, 0, code, 0x12345, worker, 0x67890, worker, 2, 0, 0, 1, 1, 1, 2
+                ],
+                "{main}, quantum {quantum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminating_a_thread_discards_fls_values_without_callbacks() {
+    let run = run("main_fls_terminate").halted();
+    assert_eq!(
+        run.outs(14),
+        [
+            u64::from(MAIN_ID + 4),
+            0,
+            0xDEAD,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+            0
+        ]
+    );
+}
+
+#[test]
+fn an_exit_from_fls_cleanup_ends_the_worker_without_restarting_cleanup() {
+    let worker = u64::from(MAIN_ID + 4);
+    let run = run("main_fls_reenter").halted();
+    assert_eq!(
+        run.outs(16),
+        [
+            worker, 0, 0xF15, 0x12345, worker, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 0
+        ]
+    );
+}
+
+#[test]
+fn termination_and_teardown_cancel_in_progress_fls_cleanup() {
+    let worker = u64::from(MAIN_ID + 4);
+    for quantum in [1, DEFAULT_QUANTUM] {
+        let run = run_with("main_fls_cancel", quantum, BUDGET).halted();
+        let next = worker + 4;
+        assert_eq!(
+            run.outs(20),
+            [
+                worker, 0, 0xDEAD, 0x12345, next, 0x67890, next, 0, 0, 1, 1, 1, 1, 2, 0x12345, 259,
+                258, next, 0, 0xCAFE
+            ]
+        );
+        assert_ne!(run.out(20), 0);
+        assert_eq!(run.out(20), run.out(21), "worker stack must be reused");
+        assert!(run.memory.read_u64(FIRST_SLOT + 0x1000).is_err());
+
+        let run = run_with("main_fls_teardown", quantum, BUDGET).halted();
+        assert_eq!(
+            run.outs(17),
+            [
+                worker, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12345, 259, 258
+            ]
+        );
+        assert!(run.memory.read_u64(FIRST_SLOT + 0x1000).is_err());
+    }
+}
+
+#[test]
 fn every_small_budget_stops_cleanly() {
     for main in [
         "main_limit",
@@ -1235,4 +1484,138 @@ fn a_continued_run_keeps_a_condition_sleep() {
     assert_eq!(guest.clock.performance_count(), 10_000_000);
     let out = |index: u64| guest.memory.read_u64(SHARED + 8 * index).unwrap();
     assert_eq!((out(0), out(1), out(2)), (0, 1460, 1));
+}
+
+#[test]
+fn task_queue_ready_work_survives_long_and_infinite_timeouts() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_ready", quantum, BUDGET).halted();
+        assert_eq!(run.outs(8), [1, 1, 1, 1, 1, 1, 1, 2], "quantum {quantum}");
+    }
+}
+
+#[test]
+fn a_waiting_task_queue_dispatch_does_not_block_other_guest_threads() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_cross_thread_submit", quantum, BUDGET).halted();
+        // Dispatch returned true, the callback ran on the main thread, and the
+        // worker's submit succeeded.
+        assert_eq!(run.outs(4), [1, 1, 1, 1], "quantum {quantum}");
+    }
+}
+
+#[test]
+fn terminating_a_task_queue_wakes_an_infinite_dispatch_as_false() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_infinite_terminated", quantum, BUDGET).halted();
+        assert_eq!(run.outs(4), [0, 1, 0, 1], "quantum {quantum}");
+    }
+}
+
+#[test]
+fn a_task_queue_dispatch_timeout_expires_without_dropping_the_queue() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_timeout", quantum, BUDGET).halted();
+        assert_eq!(run.outs(5), [0, 1, 1, 1, 1], "quantum {quantum}");
+        // The monotonic test clock starts at zero; the waiter sleeps exactly 25 ms.
+        assert_eq!(run.clock.performance_count(), 250_000, "quantum {quantum}");
+    }
+}
+
+#[test]
+fn work_submitted_after_a_task_queue_deadline_stays_queued() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_late_submit", quantum, BUDGET).halted();
+        assert_eq!(run.outs(5), [0, 1, 1, 1, 1], "quantum {quantum}");
+        assert_eq!(run.clock.performance_count(), 500_000, "quantum {quantum}");
+    }
+}
+
+#[test]
+fn task_queue_termination_orders_ports_and_completion_callback() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_termination_order", quantum, BUDGET).halted();
+        // Creation/submission/termination succeeded; the first completion poll is
+        // gated, then work, completion and termination callbacks dispatch once.
+        assert_eq!(
+            run.outs(9),
+            [1, 1, 1, 1, 0, 1, 1, 1, 0],
+            "quantum {quantum}"
+        );
+        let low = |index| run.out(index) & 0xffff_ffff;
+        assert_eq!((low(20), low(21), low(22)), (1, 2, 3), "quantum {quantum}");
+        assert_eq!(run.out(20) >> 32, 1, "work cancellation");
+        assert_eq!(run.out(21) >> 32, 1, "completion cancellation");
+    }
+}
+
+#[test]
+fn synchronous_task_queue_termination_waits_for_callback_return() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_termination_wait", quantum, BUDGET).halted();
+        assert_eq!(run.outs(6), [1, 1, 1, 1, 3, 3], "quantum {quantum}");
+    }
+}
+
+#[test]
+fn task_queue_termination_follows_queue_object_ownership() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_termination_owner_scope", quantum, BUDGET).halted();
+        assert_eq!(
+            run.outs(11),
+            [1, 1, 1, 1, 0x8000_4004, 1, 0, 1, 1, 1, 1],
+            "quantum {quantum}"
+        );
+        assert_eq!(run.out(20) >> 32, 1, "duplicate handle cancellation");
+        assert_eq!(run.out(21) >> 32, 0, "composite remains independent");
+    }
+}
+
+#[test]
+fn threadpool_work_is_automatic_while_manual_completion_waits() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_threadpool_work_manual_completion", quantum, BUDGET).halted();
+        assert_eq!(run.outs(7), [1, 1, 1, 1, 0, 1, 2], "quantum {quantum}");
+        assert_ne!(run.out(18), u64::from(MAIN_ID), "work thread");
+        assert_eq!(run.out(19), u64::from(MAIN_ID), "completion thread");
+        assert_eq!((run.out(28), run.out(29)), (0, 0), "not cancelled");
+    }
+}
+
+#[test]
+fn threadpool_both_ports_run_without_a_manual_pump() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_threadpool_both_ports", quantum, BUDGET).halted();
+        assert_eq!((run.out(0), run.out(1), run.out(2)), (1, 1, 1));
+        assert!(run.out(3) != 0 && run.out(4) != 0, "both callbacks ran");
+        assert_ne!(run.out(18), u64::from(MAIN_ID), "work thread");
+        assert_ne!(run.out(19), u64::from(MAIN_ID), "completion thread");
+    }
+}
+
+#[test]
+fn synchronous_termination_covers_a_not_yet_started_threadpool_worker() {
+    let run = run_with("main_tq_threadpool_termination_wait", 1_000_000, BUDGET).halted();
+    assert_eq!(run.outs(6), [1, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn unsupported_task_queue_modes_fail_explicitly() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_threadpool_unsupported_modes", quantum, BUDGET).halted();
+        assert_eq!(
+            run.outs(5),
+            [0x8007_0032, 0x8007_0032, 0x8007_0057, 0, 0x8007_0032],
+            "quantum {quantum}"
+        );
+    }
+}
+
+#[test]
+fn delayed_task_queue_work_uses_the_scheduler_clock() {
+    for quantum in [64, 1024, 1_000_000] {
+        let run = run_with("main_tq_delayed_infinite", quantum, BUDGET).halted();
+        assert_eq!(run.outs(4), [1, 1, 1, 1], "quantum {quantum}");
+        assert_eq!(run.clock.performance_count(), 250_000, "quantum {quantum}");
+    }
 }

@@ -440,12 +440,868 @@ mod review {
         assert_eq!(independent.as_deref().ok(), expected, "{independent:?}");
     }
 
+    /// The encoding is valid, so the compiler accepts it, but the value is
+    /// outside the modelled domain, so both interpreters refuse it at run
+    /// time. The compiler cannot see the operands when they are in VGPRs.
+    fn verify_refused_at_run_time(code: &[u8], input: &[u32]) {
+        assert!(
+            compile(Architecture::Gfx1030, code).is_ok(),
+            "the compiler must accept the encoding"
+        );
+        let reference = xenora_ref::execute(code, input).unwrap_err();
+        assert_eq!(reference.offset, 16, "{reference:?}");
+        assert_eq!(
+            reference.detail, "binary32 operand or result outside domain",
+            "{reference:?}"
+        );
+        let independent = independent_ref::execute(code, input).unwrap_err();
+        assert!(independent.starts_with("0x10:"), "{independent}");
+    }
+
     fn check(input: &[u32]) {
         let expected: Vec<_> = input
             .iter()
             .map(|&x| ((u64::from(x) + 0x1234_5678) % (1_u64 << 32)) as u32)
             .collect();
         assert_eq!(xenora_ref::execute(FIXTURE, input).unwrap(), expected);
+    }
+
+    const DATA_SHARE_FIXTURE: &[u8] = include_bytes!("../../fixtures/rdna2/data-share.bin");
+    const DATA_SHARE_ATOMIC_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-atomic.bin");
+    const DATA_SHARE_PAIR_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-pair.bin");
+
+    fn data_share_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 4).collect()
+    }
+
+    fn data_share_expected() -> Vec<u32> {
+        data_share_input()
+            .iter()
+            .map(|x| if x % 8 == 0 { x + 5 } else { x - 3 })
+            .collect()
+    }
+
+    fn data_share_pair_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 8).collect()
+    }
+
+    fn data_share_pair_expected() -> Vec<u32> {
+        data_share_pair_input().iter().map(|x| 2 * x + 3).collect()
+    }
+
+    #[test]
+    fn data_share_fixtures_match_known_answers_on_both_interpreters() {
+        let input = data_share_input();
+        let pair_input = data_share_pair_input();
+        verify(DATA_SHARE_FIXTURE, &input, Some(&data_share_expected()));
+        verify(DATA_SHARE_ATOMIC_FIXTURE, &[0; 64], Some(&[64; 64]));
+        verify(
+            DATA_SHARE_PAIR_FIXTURE,
+            &pair_input,
+            Some(&data_share_pair_expected()),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn data_share_fixtures_match_known_answers_on_native_metal() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input = data_share_input();
+        let expected = data_share_expected();
+        let atomic_input = [0; 64];
+        let atomic_expected = [64; 64];
+        let pair_input = data_share_pair_input();
+        let pair_expected = data_share_pair_expected();
+        for (code, input, expected) in [
+            (DATA_SHARE_FIXTURE, input.as_slice(), expected.as_slice()),
+            (
+                DATA_SHARE_ATOMIC_FIXTURE,
+                atomic_input.as_slice(),
+                atomic_expected.as_slice(),
+            ),
+            (
+                DATA_SHARE_PAIR_FIXTURE,
+                pair_input.as_slice(),
+                pair_expected.as_slice(),
+            ),
+        ] {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    const IMAGE_SAMPLE_LZ_DMASK1: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask1.bin");
+    const IMAGE_SAMPLE_LZ_DMASK8: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask8.bin");
+    const IMAGE_SAMPLE_LZ_DMASK5: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask5.bin");
+    const IMAGE_SAMPLE_LZ_DMASKF: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-lz-dmaskf.bin");
+    const IMAGE_SAMPLE_L_LOD0: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-l-lod0.bin");
+    const IMAGE_SAMPLE_L_LOD1: &[u8] =
+        include_bytes!("../../fixtures/rdna2/image-sample-l-lod1.bin");
+    const IMAGE_SAMPLE_B: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-b.bin");
+    const IMAGE_SAMPLE_D: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-d.bin");
+    const IMAGE_GATHER4: &[u8] = include_bytes!("../../fixtures/rdna2/image-gather4.bin");
+
+    /// The 20 per-lane (u, v) cases. Every value has a zero low 16-bit half so
+    /// the fixture can pack both into one word (see `packed`).
+    const IMAGE_SAMPLE_CASES: [(f32, f32); 20] = [
+        (0.125, 0.125), // mip 0 texel (0, 0) centre
+        (0.375, 0.125), // texel (1, 0)
+        (0.625, 0.125), // texel (2, 0)
+        (0.875, 0.125), // texel (3, 0)
+        (0.125, 0.375), // texel (0, 1)
+        (0.125, 0.625), // texel (0, 2)
+        (0.125, 0.875), // texel (0, 3)
+        (0.875, 0.875), // texel (3, 3)
+        (0.25, 0.25),   // exactly on the edge: 0.25 * 4 = 1.0
+        (0.5, 0.5),     // exactly on the edge: 0.5 * 4 = 2.0
+        (-0.5, 0.125),  // u < 0 clamps to x = 0
+        (1.5, 0.125),   // u > 1 clamps to x = 3
+        (0.125, 1.5),   // v > 1 clamps to y = 3
+        (-0.5, -0.5),   // both clamp to the first texel
+        (1.5, 1.5),     // both clamp to the last texel
+        (0.0, 0.0),     // first texel
+        (1.0, 1.0),     // last texel
+        (0.75, 0.25),   // texel (3, 1)
+        (0.25, 0.75),   // texel (1, 3)
+        (0.5, 0.25),    // texel (2, 1)
+    ];
+
+    fn packed(u: f32, v: f32) -> u32 {
+        (u.to_bits() >> 16) | (v.to_bits() & 0xffff_0000)
+    }
+
+    /// Texel byte `(level << 6) | (y << 4) | (x << 2) | channel` makes every
+    /// channel of every texel distinct.
+    fn texel_byte(level: u32, x: usize, y: usize, channel: usize) -> u8 {
+        ((level << 6) | ((y as u32) << 4) | ((x as u32) << 2) | channel as u32) as u8
+    }
+
+    fn image_sample_texels() -> Vec<u32> {
+        let mut bytes = Vec::new();
+        for level in 0..2u32 {
+            let extent = 4usize >> level;
+            for y in 0..extent {
+                for x in 0..extent {
+                    for channel in 0..4 {
+                        bytes.push(texel_byte(level, x, y, channel));
+                    }
+                }
+            }
+        }
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// The synthetic input: a 4x4 RGBA8 unorm T# with two levels (base field 1
+    /// = byte offset 0x100), an S# with point mip filtering and a 1.0 maximum
+    /// LOD, the 20 packed coordinate cases at words 12..32, and the texels at
+    /// word 64.
+    fn image_sample_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 3 high bits
+            0x8000_C000, // width-1 3 low bits, height-1 3, resource level 1
+            0x9001_0fac, // dst_sel RGBA, base 0, last 1, type 9 (2D)
+            0,
+            0,
+            0,
+            0,           // 256-bit extension words (zero for a 2D texture)
+            0x0000_0092, // S# clamp_x/y/z = ClampLastTexel (2)
+            0x0010_0000, // S# max lod 0x100 = 1.0 (4.8 fixed point)
+            0x0400_0000, // S# mip filter point (1) at 91:90
+            0,
+        ];
+        input.extend(IMAGE_SAMPLE_CASES.map(|(u, v)| packed(u, v)));
+        input.resize(64, 0);
+        input.extend(image_sample_texels());
+        input
+    }
+
+    fn texel_index(u: f32, v: f32, mip: u32) -> (usize, usize) {
+        let extent = 4usize >> mip;
+        let x = ((u.clamp(0.0, 1.0) * extent as f32).floor() as usize).min(extent - 1);
+        let y = ((v.clamp(0.0, 1.0) * extent as f32).floor() as usize).min(extent - 1);
+        (x, y)
+    }
+
+    /// One output word per dispatch index. Every lane loads its packed coordinate
+    /// word `input[lane]`, splits it into u and v, and samples `component` of the
+    /// mip. The non-case words (descriptors and texel bytes) are still finite
+    /// coordinates and follow the same formula.
+    fn image_sample_expected(input: &[u32], mip: u32, component: usize) -> Vec<u32> {
+        input
+            .iter()
+            .map(|&word| {
+                let u = f32::from_bits((word & 0xffff) << 16);
+                let v = f32::from_bits(word & 0xffff_0000);
+                let (x, y) = texel_index(u, v, mip);
+                (f32::from(texel_byte(mip, x, y, component)) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    /// The destination VGPR of every DMASK-selected component, in R, G, B, A
+    /// order of the set bits. VDATA is v5.
+    fn image_sample_destinations(dmask: u8) -> Vec<(u8, usize)> {
+        let mut destinations = Vec::new();
+        let mut slot = 5u8;
+        for component in 0..4 {
+            if dmask & (1 << component) != 0 {
+                destinations.push((slot, component));
+                slot += 1;
+            }
+        }
+        destinations
+    }
+
+    /// Rewrite the single output store to read a different destination VGPR, so
+    /// every component the sample wrote can be observed. The store is the third
+    /// instruction from the end (store, vscnt wait, endpgm).
+    fn store_destination(code: &[u8], vgpr: u8) -> Vec<u8> {
+        let mut code = code.to_vec();
+        let store = code.len() - 16;
+        assert_eq!(code[store + 7], 0x80, "buffer_store encoding");
+        code[store + 5] = vgpr;
+        code
+    }
+
+    const IMAGE_LOAD: &[u8] = include_bytes!("../../fixtures/rdna2/image-load.bin");
+    const IMAGE_LOAD_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-load-mip.bin");
+    const IMAGE_STORE: &[u8] = include_bytes!("../../fixtures/rdna2/image-store.bin");
+    const IMAGE_STORE_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-mip.bin");
+    const IMAGE_STORE_DMASK5: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-dmask5.bin");
+    const IMAGE_GET_RESINFO: &[u8] = include_bytes!("../../fixtures/rdna2/image-get-resinfo.bin");
+
+    fn packed_i16x2(x: i32, y: i32) -> u32 {
+        u32::from(x as u16) | (u32::from(y as u16) << 16)
+    }
+
+    /// Synthetic typed-load input: a two-level 4x4/2x2 RGBA8 T# at words 0-7,
+    /// controlled packed coordinate words at 8+lane for the first lanes, zero
+    /// padding through word 63, and tightly packed texel words from word 64.
+    /// The dispatch intentionally includes lanes beyond the controlled matrix:
+    /// their coordinate words are padding, texture data or zeroes past the end,
+    /// and the expected model applies the same address rule to every lane.
+    fn image_load_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 3 high bits
+            0x8000_C000, // width-1 3 low bits, height-1 3, resource level 1
+            0x9001_0fac, // dst_sel RGBA, base 0, last 1, type 9 (2D)
+            0,
+            0,
+            0,
+            0, // extension words
+        ];
+        let cases = [
+            (0, 0),
+            (3, 3),
+            (1, 1),
+            (3, 0),
+            (0, 3),
+            (-1, 0),
+            (4, 0),
+            (0, -1),
+            (0, 4),
+            (-32768, 0),
+            (32767, 0),
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (1, 0),
+            (0, 1),
+        ];
+        for (lane, &(x, y)) in cases.iter().enumerate() {
+            input.push(packed_i16x2(x, y));
+            assert_eq!(input.len(), 8 + lane + 1);
+        }
+        input.resize(64, 0);
+        input.extend(image_sample_texels());
+        input
+    }
+
+    /// Independently derive the selected typed-load component. The fixture
+    /// sign-extends both 16-bit halves, but only the in-range positive matrix
+    /// depends on that; every negative half becomes a large unsigned address
+    /// and is outside the texture. Out-of-range lanes read zero by Xenora's
+    /// explicit bounded contract.
+    fn image_load_expected(input: &[u32], mip: u32, component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                let word = input.get(8 + lane).copied().unwrap_or(0);
+                let x = word & 0xffff;
+                let y = word >> 16;
+                let extent = 4usize >> mip;
+                let in_bounds = (x as usize) < extent && (y as usize) < extent;
+                if !in_bounds {
+                    0
+                } else {
+                    (f32::from(texel_byte(mip, x as usize, y as usize, component)) / 255.0)
+                        .to_bits()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_load_reads_base_level_zero_on_both_interpreters() {
+        let input = image_load_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let code = store_destination(IMAGE_LOAD, destination);
+            let expected = image_load_expected(&input, 0, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let expected = image_load_expected(&input, 0, 0);
+        assert_eq!(expected[0], 0x0000_0000); // byte 0 / 255
+        assert_eq!(expected[1], 0x3e70_f0f1); // byte 60 / 255 at (3,3)
+        assert_eq!(expected[5], 0, "x=-1 is outside the level");
+        assert_eq!(expected[6], 0, "x=4 is outside the level");
+        assert_ne!(expected[1], expected[2], "distinct texels must not alias");
+    }
+
+    #[test]
+    fn image_load_mip_reads_the_explicit_integer_level_on_both_interpreters() {
+        let input = image_load_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let code = store_destination(IMAGE_LOAD_MIP, destination);
+            let expected = image_load_expected(&input, 1, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let expected = image_load_expected(&input, 1, 0);
+        assert_eq!(expected[0], 0x3e80_8081); // byte 64 / 255 at mip 1 (0,0)
+        assert_eq!(expected[1], 0, "(3,3) is outside the 2x2 mip");
+        assert_eq!(expected[2], 0x3ea8_a8a9); // byte 84 / 255 at mip 1 (1,1)
+        assert_ne!(expected[0], expected[2]);
+    }
+
+    /// Input for the 8x8 one-level typed-store fixture. Active lanes are the
+    /// first two lanes of every wave; their coordinates are a fixed unique
+    /// matrix. The texture bytes are zero except where coordinate data happens
+    /// to overlap the synthetic input image backing, which is irrelevant
+    /// because every active store writes all four channels before readback.
+    fn image_store_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 7 high bits
+            0x8001_C001, // width-1 7 low bits, height-1 7, resource level set
+            0x9000_0fac, // dst_sel RGBA, base 0, last 0, type 9 (2D)
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(128, 0);
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        let coords = [
+            (0, 0),
+            (3, 5),
+            (6, 2),
+            (1, 7),
+            (4, 4),
+            (7, 1),
+            (2, 6),
+            (5, 3),
+        ];
+        for (index, &lane) in active.iter().enumerate() {
+            let (x, y) = coords[index];
+            input[8 + lane] = packed_i16x2(x, y);
+        }
+        input
+    }
+
+    /// Input for the two-level explicit-mip fixture. The active lanes write
+    /// ten distinct texels of the 4x4 mip one.
+    fn image_store_mip_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001,
+            0xC380_0000,
+            0x8001_C001,
+            0x9001_0fac, // base 0, last 1
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(144, 0);
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        for (index, &lane) in active.iter().enumerate() {
+            input[8 + lane] = packed_i16x2((index % 4) as i32, (index / 4) as i32);
+        }
+        input
+    }
+
+    /// Expected readback of one channel. The fixture converts lane+1 to red,
+    /// 0.5 to green, 0.25 to blue and 1.0 to alpha. Conversion is clamped,
+    /// scaled by 255 and rounded to nearest-even; inactive lanes preserve the
+    /// zero written before the EXEC mask was narrowed.
+    fn image_store_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                if lane % 32 >= 2 {
+                    return 0;
+                }
+                let byte = match component {
+                    0 => lane as u8 + 1,
+                    1 => 128,
+                    2 => 64,
+                    3 => 255,
+                    _ => unreachable!(),
+                };
+                (f32::from(byte) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_store_readback_matches_on_compiler_and_both_interpreters() {
+        let input = image_store_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let vgpr = 12 + (destination - 5);
+            let code = store_destination(IMAGE_STORE, vgpr);
+            let expected = image_store_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let red = image_store_expected(&input, 0);
+        assert_eq!(red[0], (f32::from(1u8) / 255.0).to_bits());
+        assert_eq!(red[1], (f32::from(2u8) / 255.0).to_bits());
+        assert_eq!(red[2], 0, "lane 2 is inactive under the fixture mask");
+        assert_eq!(red[32], (f32::from(33u8) / 255.0).to_bits());
+    }
+
+    #[test]
+    fn image_store_mip_readback_matches_on_compiler_and_both_interpreters() {
+        let input = image_store_mip_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let vgpr = 12 + (destination - 5);
+            let code = store_destination(IMAGE_STORE_MIP, vgpr);
+            let expected = image_store_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    /// Partial-DMASK input with a nonzero initial texture pattern. The store
+    /// replaces red and blue; AMD's whole-element write rule zero-fills green
+    /// and alpha rather than preserving the original texel bytes.
+    fn image_store_dmask5_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001,
+            0xC380_0000,
+            0x8001_C001,
+            0x9000_0fac,
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(128, 0);
+        for (index, word) in input[64..128].iter_mut().enumerate() {
+            let base = index as u8;
+            *word = u32::from_le_bytes([
+                0x30u8.wrapping_add(base),
+                0x40u8.wrapping_add(base),
+                0x50u8.wrapping_add(base),
+                0x60u8.wrapping_add(base),
+            ]);
+        }
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        let coords = [
+            (0, 0),
+            (3, 5),
+            (6, 2),
+            (1, 7),
+            (4, 4),
+            (7, 1),
+            (2, 6),
+            (5, 3),
+        ];
+        for (index, &lane) in active.iter().enumerate() {
+            let (x, y) = coords[index];
+            input[8 + lane] = packed_i16x2(x, y);
+        }
+        input
+    }
+
+    fn image_store_dmask5_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                if lane % 32 >= 2 {
+                    return 0;
+                }
+                let byte = match component {
+                    0 => lane as u8 + 1,
+                    1 | 3 => 0,
+                    2 => 64,
+                    _ => unreachable!(),
+                };
+                (f32::from(byte) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_store_partial_dmask_zero_fills_unselected_channels() {
+        let input = image_store_dmask5_input();
+        for (vgpr, component) in [(12, 0), (13, 1), (14, 2), (15, 3)] {
+            let code = store_destination(IMAGE_STORE_DMASK5, vgpr);
+            let expected = image_store_dmask5_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_store_out_of_range_coordinate_is_refused_at_run_time() {
+        let mut input = image_store_input();
+        input[8] = packed_i16x2(8, 0);
+        let reference = xenora_ref::execute(IMAGE_STORE, &input).unwrap_err();
+        assert!(
+            reference.detail.contains("typed image store") && reference.detail.contains("outside"),
+            "{reference:?}"
+        );
+        let independent = independent_ref::execute(IMAGE_STORE, &input).unwrap_err();
+        assert!(
+            independent.contains("coordinate outside the resource"),
+            "{independent}"
+        );
+        assert!(compile(Architecture::Gfx1030, IMAGE_STORE).is_ok());
+    }
+
+    /// Synthetic resource-information input: an 8x8/two-level RGBA8 T# at
+    /// words 0-7, controlled integer mip selectors for the first lanes and
+    /// zero padding/texture backing for the rest. Zero is a valid mip zero
+    /// selector, so uncontrolled lanes query the base level.
+    fn image_get_resinfo_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 7 high bits
+            0x8001_C001, // width-1 7 low bits, height-1 7, resource level set
+            0x9001_0fac, // dst_sel RGBA, base 0, last 1, type 9 (2D)
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(144, 0);
+        let mips = [0, 1, 2, 0, 1, u32::MAX, 0, 1, 3, 0, 1, 0, 2, 1, 0, 1];
+        for (lane, mip) in mips.into_iter().enumerate() {
+            input[8 + lane] = mip;
+        }
+        input
+    }
+
+    /// Independently derive one resource-information result. The public RDNA 2
+    /// text fixes the destination order as VGPRs 3-0 =
+    /// {num_mip_levels, depth, height, width}; the component index here is the
+    /// forward slot order width, height, depth, mip count. Xenora's bounded
+    /// contract writes all four zero for an out-of-range mip selector.
+    fn image_get_resinfo_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                let mip = input.get(8 + lane).copied().unwrap_or(0);
+                if mip >= 2 {
+                    return 0;
+                }
+                match component {
+                    0 => 8 >> mip,
+                    1 => 8 >> mip,
+                    2 => 1,
+                    3 => 2,
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_get_resinfo_matches_on_compiler_and_both_interpreters() {
+        let input = image_get_resinfo_input();
+        for (vgpr, component) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_GET_RESINFO, vgpr);
+            let expected = image_get_resinfo_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let width = image_get_resinfo_expected(&input, 0);
+        let height = image_get_resinfo_expected(&input, 1);
+        let depth = image_get_resinfo_expected(&input, 2);
+        let mip_count = image_get_resinfo_expected(&input, 3);
+        assert_eq!((width[0], height[0], depth[0], mip_count[0]), (8, 8, 1, 2));
+        assert_eq!((width[1], height[1], depth[1], mip_count[1]), (4, 4, 1, 2));
+        assert_eq!(
+            (width[2], height[2], depth[2], mip_count[2]),
+            (0, 0, 0, 0),
+            "mip 2 is outside the two-level resource"
+        );
+        assert_eq!(
+            (width[5], height[5], depth[5], mip_count[5]),
+            (0, 0, 0, 0),
+            "u32::MAX is outside the mip range"
+        );
+    }
+
+    #[test]
+    fn image_get_resinfo_rejects_a_destination_span_past_v255() {
+        let input = image_get_resinfo_input();
+        let mut code = IMAGE_GET_RESINFO.to_vec();
+        assert_eq!(
+            &code[0x44..0x4c],
+            &[0x08, 0x1f, 0x38, 0xf0, 0x01, 0x05, 0x02, 0x00]
+        );
+        code[0x49] = 253;
+        for result in [
+            xenora_ref::execute(&code, &input).map_err(|error| error.to_string()),
+            crate::independent_ref::execute(&code, &input),
+        ] {
+            let error = result.expect_err("destination v[253:256] is outside the register file");
+            assert!(error.contains("register span"), "{error}");
+        }
+    }
+
+    #[test]
+    fn image_get_resinfo_fixture_carries_the_expected_mimg_form() {
+        let program =
+            xenora_ref::decode(IMAGE_GET_RESINFO).expect("decode resource-information fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageGetResInfo {
+                dst: 5,
+                coord: 1,
+                resource: 8,
+                dmask: 0xf,
+            }
+        )));
+    }
+
+    #[test]
+    fn image_load_fixtures_carry_the_expected_mimg_form() {
+        for (fixture, explicit) in [(IMAGE_LOAD, false), (IMAGE_LOAD_MIP, true)] {
+            let program = xenora_ref::decode(fixture).expect("decode typed image load fixture");
+            assert!(program.iter().any(|instruction| matches!(
+                instruction.op,
+                xenora_ref::Op::ImageLoad {
+                    dst: 5,
+                    coord: 2,
+                    resource: 8,
+                    dmask: 0xf,
+                    explicit_mip: actual,
+                } if actual == explicit
+            )));
+        }
+    }
+
+    /// Independently derive one gather result in the documented Metal order:
+    /// (-,+), (+,+), (+,-), (-,-), with half-texel unnormalized deltas. The
+    /// gathered channel is fixed by DMASK; the four destination slots are the
+    /// four footprint positions.
+    fn image_gather4_expected(input: &[u32], component: usize, result: usize) -> Vec<u32> {
+        input
+            .iter()
+            .map(|&word| {
+                let u = f32::from_bits((word & 0xffff) << 16);
+                let v = f32::from_bits(word & 0xffff_0000);
+                let du = 0.5 / 4.0;
+                let dv = 0.5 / 4.0;
+                let (x, y) = match result {
+                    0 => (u - du, v + dv),
+                    1 => (u + du, v + dv),
+                    2 => (u + du, v - dv),
+                    3 => (u - du, v - dv),
+                    _ => unreachable!(),
+                };
+                let (x, y) = texel_index(x, y, 0);
+                (f32::from(texel_byte(0, x, y, component)) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_gather4_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, result) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_GATHER4, vgpr);
+            let expected = image_gather4_expected(&input, 0, result);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_gather4_rejects_multi_component_dmask_and_a_short_destination_span() {
+        let input = image_sample_input();
+        let mimg = IMAGE_GATHER4.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x3, "multi-component DMASK"),
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination v[253:256]"),
+        ] {
+            let mut code = IMAGE_GATHER4.to_vec();
+            assert_eq!(code[mimg], 0x08, "gather MIMG first byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
+    }
+
+    #[test]
+    fn image_gather4_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_GATHER4).expect("decode gather4 fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageGather4 {
+                dst: 5,
+                coord: 2,
+                resource: 8,
+                sampler: 16,
+                dmask: 0x1,
+            }
+        )));
+    }
+
+    /// Bounded IMAGE_SAMPLE_D: the explicit derivative constants produce a
+    /// maximum scaled footprint of exactly two texels, selecting mip 1 for
+    /// every lane while the lane coordinate body still selects the texel.
+    #[test]
+    fn image_sample_d_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_D, vgpr);
+            let expected = image_sample_expected(&input, 1, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_d_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_D).expect("decode derivative sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSampleD {
+                dst: 8,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+            }
+        )));
+    }
+
+    #[test]
+    fn image_sample_d_rejects_bad_masks_and_register_spans() {
+        let input = image_sample_input();
+        let mimg = IMAGE_SAMPLE_D.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination span"),
+            (4, 251, "coordinate span"),
+        ] {
+            let mut code = IMAGE_SAMPLE_D.to_vec();
+            assert_eq!(code[mimg + 2], 0x88, "IMAGE_SAMPLE_D opcode byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
+    }
+
+    /// Bounded IMAGE_SAMPLE_B: wave-uniform u=0.25/v=0.75 make the derivative
+    /// LOD zero, and the leading address word is the instruction bias 1.0.
+    /// Every lane therefore samples mip 1 texel (0, 1), whose byte is
+    /// 0x50 + channel in the synthetic texture.
+    fn image_sample_b_expected(component: usize, lanes: usize) -> Vec<u32> {
+        vec![(f32::from(0x50 + component as u8) / 255.0).to_bits(); lanes]
+    }
+
+    #[test]
+    fn image_sample_b_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_B, vgpr);
+            let expected = image_sample_b_expected(component, input.len());
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_b_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_B).expect("decode biased sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSample {
+                dst: 5,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+                explicit_lod: true,
+                biased: true,
+            }
+        )));
+    }
+
+    #[test]
+    fn image_sample_lz_dmask_matrix_matches_independent_reference() {
+        let input = image_sample_input();
+        let fixtures: [(&[u8], u8); 4] = [
+            (IMAGE_SAMPLE_LZ_DMASK1, 0x1),
+            (IMAGE_SAMPLE_LZ_DMASK8, 0x8),
+            (IMAGE_SAMPLE_LZ_DMASK5, 0x5),
+            (IMAGE_SAMPLE_LZ_DMASKF, 0xf),
+        ];
+        for (fixture, dmask) in fixtures {
+            for (destination, component) in image_sample_destinations(dmask) {
+                let code = store_destination(fixture, destination);
+                let expected = image_sample_expected(&input, 0, component);
+                verify(&code, &input, Some(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn image_sample_l_reads_lod_zero_and_one() {
+        let input = image_sample_input();
+        for (fixture, mip) in [(IMAGE_SAMPLE_L_LOD0, 0u32), (IMAGE_SAMPLE_L_LOD1, 1)] {
+            for (destination, component) in image_sample_destinations(0xf) {
+                let code = store_destination(fixture, destination);
+                let expected = image_sample_expected(&input, mip, component);
+                verify(&code, &input, Some(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn image_sample_fixtures_carry_the_expected_mimg_form() {
+        for (fixture, dmask, explicit) in [
+            (IMAGE_SAMPLE_LZ_DMASK1, 0x1u8, false),
+            (IMAGE_SAMPLE_LZ_DMASK8, 0x8, false),
+            (IMAGE_SAMPLE_LZ_DMASK5, 0x5, false),
+            (IMAGE_SAMPLE_LZ_DMASKF, 0xf, false),
+            (IMAGE_SAMPLE_L_LOD0, 0xf, true),
+            (IMAGE_SAMPLE_L_LOD1, 0xf, true),
+        ] {
+            let program = xenora_ref::decode(fixture).expect("decode image sample fixture");
+            assert!(program.iter().any(|instruction| matches!(
+                instruction.op,
+                xenora_ref::Op::ImageSample {
+                    dst: 5,
+                    coord: 2,
+                    resource: 8,
+                    sampler: 16,
+                    dmask: actual,
+                    explicit_lod: actual_lod,
+                    ..
+                } if actual == dmask && actual_lod == explicit
+            )));
+        }
     }
 
     #[test]
@@ -470,17 +1326,52 @@ mod review {
     }
 
     #[test]
-    fn compiler_and_reference_agree_on_acceptance_of_each_single_bit_mutation() {
+    fn compiler_is_no_more_permissive_than_the_reference_for_each_single_bit_mutation() {
         for bit in 0..FIXTURE.len() * 8 {
             let mut code = FIXTURE.to_vec();
             code[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(
                 compile(Architecture::Gfx1030, &code).is_ok(),
-                xenora_ref::execute(&code, &[42]).is_ok(),
+                xenora_ref::execute(&code, &[0x3f80_0000]).is_ok(),
                 "acceptance differed at byte {}, bit {}",
                 bit / 8,
                 bit % 8,
             );
+            let compiled = compile(Architecture::Gfx1030, &code);
+            let reference = xenora_ref::execute(&code, &[42]);
+            if reference
+                .as_ref()
+                .is_err_and(|error| error.detail == "binary32 operand or result outside domain")
+            {
+                // Runtime-domain refusal is distinct from a structural refusal.
+                // The exact acceptance comparison above uses an in-domain value.
+                assert!(compiled.is_ok());
+                continue;
+            }
+            if reference.is_ok() {
+                match compiled {
+                    Ok(_) => {}
+                    Err(xenora_shader::CompileError::Verify { reason, .. }) => assert!(
+                        reason.contains("provably affine")
+                            || reason.contains("statically disjoint"),
+                        "compiler-only rejection at byte {}, bit {}: {reason}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                    Err(error) => panic!(
+                        "compiler rejected a reference acceptance at byte {}, bit {}: {error}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                }
+            } else {
+                assert!(
+                    compiled.is_err(),
+                    "compiler accepted a reference rejection at byte {}, bit {}",
+                    bit / 8,
+                    bit % 8,
+                );
+            }
         }
     }
 
@@ -516,9 +1407,9 @@ mod review {
     }
 
     #[test]
-    fn float_results_and_rejections_follow_the_exact_domain() {
+    fn float_results_and_rejections_follow_the_guide_domain() {
         let fixture = include_bytes!("../../fixtures/rdna2/float-exact.bin");
-        let input = [
+        let input: [u32; 8] = [
             0,
             0x003f_ffff,
             0x0040_0000,
@@ -542,19 +1433,38 @@ mod review {
         assert_eq!(xenora_ref::execute(fixture, &input).unwrap(), expected);
         assert!(compile(Architecture::Gfx1030, fixture).is_ok());
 
-        for rejected_literal in [1_u32, 0x3380_0000, 0x0080_0000, 0xff80_0000] {
-            // Subnormal, midpoint rounding at 1, binary64 absorption, infinity.
+        // The guide's rule for the arithmetic forms (12.7, page 131) is a plain
+        // IEEE binary32 operation: it has no sign restriction and no
+        // exactness requirement, so these constants are computed rather than
+        // refused. The values are hand-derived; the fixture computes
+        // (x + c) * c with x = 1 for the input below.
+        //   c = 2^-24: 1 + 2^-24 is the midpoint between 1 and 1 + 2^-23, so it
+        //     rounds to the even one, 1, and 1 * 2^-24 = 2^-24.
+        //   c = 2^-126: 1 + 2^-126 rounds to 1, and 1 * 2^-126 = 2^-126.
+        //   c = -inf: 1 + (-inf) = -inf, and (-inf) * (-inf) = +inf.
+        for (constant, value) in [
+            (0x3380_0000u32, 0x3380_0000u32),
+            (0x0080_0000, 0x0080_0000),
+            (0xff80_0000, 0x7f80_0000),
+        ] {
             let mut changed = *fixture;
-            changed[36..40].copy_from_slice(&rejected_literal.to_le_bytes());
+            changed[36..40].copy_from_slice(&constant.to_le_bytes());
             assert!(
-                compile(Architecture::Gfx1030, &changed).is_err(),
-                "{rejected_literal:08x}"
+                compile(Architecture::Gfx1030, &changed).is_ok(),
+                "{constant:08x}"
             );
-            assert!(
-                xenora_ref::execute(&changed, &[0]).is_err(),
-                "{rejected_literal:08x}"
+            assert_eq!(
+                xenora_ref::execute(&changed, &[0]).unwrap(),
+                vec![value],
+                "{constant:08x}"
             );
         }
+        // A subnormal operand is outside the domain: Metal flushes it, so the
+        // interpreters refuse it at run time rather than return a value the
+        // two paths would not agree on.
+        let mut subnormal = *fixture;
+        subnormal[36..40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(xenora_ref::execute(&subnormal, &[0]).is_err());
     }
 
     #[test]
@@ -606,37 +1516,37 @@ mod review {
     }
 
     #[test]
-    fn binary32_boundaries_follow_exact_significand_arithmetic() {
+    fn binary32_boundaries_follow_the_guide_domain() {
         const ADD: u32 = 0x0602_0702;
         const MUL: u32 = 0x1002_0702;
         let input = [0, 0x0040_0000, u32::MAX];
         let one = 0x3f80_0000;
         let min_normal = 0x0080_0000;
         let max_normal = 0x7f7f_ffff;
+        // The guide's arithmetic forms (12.7, page 131) are plain IEEE
+        // binary32 operations, so a value outside the old "positive, normal,
+        // exact" subset is computed whenever the two paths agree on it. The
+        // expectations are hand-derived: the rounding is to nearest with ties
+        // to even (MODE.FP_ROUND pinned to 0, guide 3.5 page 15), an overflow
+        // gives a signed infinity, and +0 equals -0.
         for (op, a, b, expected) in [
             (ADD, one, 0x3400_0000, Some(0x3f80_0001)), // 1 + 2^-23
             (ADD, 0x3f7f_ffff, 0x3380_0000, Some(one)), // (1 - 2^-24) + 2^-24
             (ADD, min_normal, min_normal, Some(0x0100_0000)), // 2^-125
-            (ADD, one, 0x3380_0000, None),              // Midpoint 1 + 2^-24
-            (ADD, one, min_normal, None), // Absorbed in binary64 if computed in host FP
-            (ADD, max_normal, max_normal, None), // Overflow
             (MUL, 0x3fc0_0000, 0x3fc0_0000, Some(0x4010_0000)), // (3/2)^2 = 9/4
-            (MUL, 0x7e80_0000, min_normal, Some(one)), // 2^126 × 2^-126
+            (MUL, 0x7e80_0000, min_normal, Some(one)),  // 2^126 × 2^-126
             (MUL, max_normal, one, Some(max_normal)),
-            (MUL, 0x4580_0800, 0x4580_0800, None), // 4097² = 16,785,409, an odd integer
-            (MUL, min_normal, 0x3f00_0000, None),  // 2^-127 is subnormal
-            (MUL, max_normal, 0x4000_0000, None),  // Overflow
-            (ADD, 0, one, None),                   // Positive zero
-            (ADD, one, 0x8000_0000, None),         // Negative zero
-            (ADD, 0xbf80_0000, 0x4000_0000, None), // Result normal, operand negative
-            (ADD, 0x4000_0000, 0xbf80_0000, None), // Same result, other operand negative
-            (ADD, one, 1, None),                   // Smallest positive subnormal
-            (MUL, 1, 0x7e80_0000, None), // Subnormal operand would yield exact normal 2^-23
-            (MUL, 0x7e80_0000, 1, None),
-            (ADD, one, 0x7f80_0000, None), // Infinity
-            (MUL, 0xff80_0000, one, None), // Negative infinity
-            (ADD, one, 0x7fc0_0001, None), // Quiet NaN with payload
-            (MUL, 0x7f80_0001, one, None), // Signaling NaN with payload
+            (ADD, one, 0x3380_0000, Some(one)), // Midpoint 1 + 2^-24, ties to even
+            (ADD, one, min_normal, Some(one)),  // 1 + 2^-126 rounds to 1
+            (ADD, max_normal, max_normal, Some(0x7f80_0000)), // Overflow
+            (MUL, 0x4580_0800, 0x4580_0800, Some(0x4b80_1000)), // 4097² is a midpoint, so it rounds to even
+            (MUL, max_normal, 0x4000_0000, Some(0x7f80_0000)),  // Overflow
+            (ADD, 0, one, Some(one)),                           // Positive zero
+            (ADD, one, 0x8000_0000, Some(one)),                 // Negative zero
+            (ADD, 0xbf80_0000, 0x4000_0000, Some(one)),         // Result normal, operand negative
+            (ADD, 0x4000_0000, 0xbf80_0000, Some(one)), // Same result, other operand negative
+            (ADD, one, 0x7f80_0000, Some(0x7f80_0000)), // Infinity
+            (MUL, 0xff80_0000, one, Some(0xff80_0000)), // Negative infinity
         ] {
             // Force literal moves into v2 and v3. VOP2 writes v1, the existing
             // store source. The exact words were cross-checked with gfx1030 llvm-mc.
@@ -648,6 +1558,22 @@ mod review {
                 &input,
                 expected.as_ref().map(|values| values.as_slice()),
             );
+        }
+        // A subnormal operand or result is outside the domain: Metal flushes
+        // it, so the interpreters refuse it at run time. The encoding itself is
+        // valid and the compiler accepts it, because the operands are in
+        // VGPRs and it cannot see their values.
+        for (op, a, b) in [
+            (MUL, min_normal, 0x3f00_0000), // 2^-127 is subnormal
+            (ADD, one, 1),                  // Smallest positive subnormal
+            (MUL, 1, 0x7e80_0000),          // Subnormal operand would yield exact normal 2^-23
+            (MUL, 0x7e80_0000, 1),
+            (ADD, one, 0x7fc0_0001), // Quiet NaN with payload
+            (MUL, 0x7f80_0001, one), // Signaling NaN with payload
+        ] {
+            let mut code = words(&[0x7e04_02ff, a, 0x7e06_02ff, b, op]);
+            code.extend_from_slice(&FIXTURE[28..]);
+            verify_refused_at_run_time(&code, &input);
         }
     }
 
@@ -701,7 +1627,6 @@ mod review {
             &[0xbf82_0001u32, 0xbf81_0000][..],       // Early termination.
             &[0xbf82_0001, 0xbeec_0380],              // Privileged TTMP0 destination.
             &[0xbf82_0002, 0xe030_3000, 0x8000_0100], // Unsupported OFFEN with IDXEN.
-            &[0xbf82_0002, 0xe030_2000, 0x8000_0101], // v1 instead of v0 as index.
             &[0xbf82_0002, 0xe030_2000, 0x8001_0100], // Load the wrong buffer.
             &[0xbf82_0002, 0xe070_2000, 0x8000_0100], // Store to the input buffer.
         ] {
@@ -713,6 +1638,11 @@ mod review {
         let mut skipped_move = words(&[0xbf82_0001, 0x7e02_03ff]);
         skipped_move.extend_from_slice(FIXTURE);
         verify(&skipped_move, &[1], Some(&[0x1234_5679]));
+        // Dynamic input indices are now part of the bounded memory subset, even
+        // when the dynamically indexed instruction itself is unreachable.
+        let mut skipped_dynamic_load = words(&[0xbf82_0002, 0xe030_2000, 0x8000_0101]);
+        skipped_dynamic_load.extend_from_slice(FIXTURE);
+        verify(&skipped_dynamic_load, &[1], Some(&[0x1234_5679]));
     }
 
     #[test]
@@ -1973,5 +2903,469 @@ mod review {
         assert_eq!(run(COMPARE_FT_FIXTURE, &input), compare_ft_expected(&input));
         programs += 1;
         eprintln!("{programs} VOPC programs matched on native Metal");
+    }
+    type MubufExpected = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
+    fn mubuf_expected_memory() -> MubufExpected {
+        let input: Vec<u32> = (0..64).collect();
+        let mut atomic = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            atomic[base + 1] = 1;
+            atomic[base + 2] = lane + 1;
+        }
+        let load_x2: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        let load_x4: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        let mut store_x2 = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            store_x2[(2 * lane) as usize] = lane;
+            store_x2[(2 * lane + 1) as usize] = lane + 1;
+        }
+        let mut store_x4 = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                store_x4[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        (atomic, load_x2, load_x4, store_x2, store_x4)
+    }
+
+    fn mubuf_boundary_cases() -> Vec<(Vec<u8>, Vec<u32>, Vec<u32>)> {
+        vec![
+            (
+                // LLVM gfx1030: the two-word load starts at the maximum
+                // index and writes v254:v255. Neither component is in range;
+                // the second must not wrap to word zero.
+                words(&[
+                    0x7e02_02c1, // v_mov_b32 v1, -1
+                    0xe034_2000,
+                    0x8000_fe01, // buffer_load_dwordx2 v[254:255], v1
+                    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+                    0xd525_0002,
+                    0x0203_fffe, // v_add_nc_u32 v2, v254, v255
+                    0xe070_2000,
+                    0x8001_0200, // buffer_store_dword v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![7, 11, 13],
+                vec![0, 0, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![18, 13, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![0, 1, 1],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec(),
+                vec![0, 0, 0],
+                vec![0, 1, 1],
+            ),
+            (
+                // Indexed input selects the shared ABI even though the
+                // output is a lane-local byte store. Untouched upper bits
+                // retain zero rather than the diagnostic poison pattern.
+                words(&[
+                    0x7e02_0280, // v_mov_b32 v1, 0
+                    0xe034_2000,
+                    0x8000_0201, // buffer_load_dwordx2 v[2:3], v1
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0x78, 0x78],
+            ),
+            (
+                // The original lane-local ABI keeps the poison fill as a
+                // write-coverage diagnostic for a narrowed output store.
+                words(&[
+                    0xe030_2000,
+                    0x8000_0200, // buffer_load_dword v2, v0
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0xa5a5_a578, 0xa5a5_a5ef],
+            ),
+        ]
+    }
+
+    #[test]
+    fn scratch_private_fixture_roundtrips_dword_widths_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| (*value).wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_subword_sign_and_zero_extensions_match_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_subword_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+
+        // The byte access starts at offset 64: even one byte is wholly outside
+        // the bounded allocation, so its zero/sign-extended loads are zero while
+        // the in-range short access still contributes four.
+        let mut byte_out = fixture.to_vec();
+        byte_out[20] = 0xc0; // inline integer 64 in the v1 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(4)).collect();
+        verify(&byte_out, &input, Some(&expected));
+
+        // The short access starts at offset 63 and crosses the end, so it is
+        // ignored as one whole access while the byte access contributes two.
+        let mut short_out = fixture.to_vec();
+        short_out[40] = 0xbf; // inline integer 63 in the v4 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(2)).collect();
+        verify(&short_out, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_signed_immediate_roundtrips_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        verify(code, &input, Some(&input));
+    }
+
+    #[test]
+    fn scratch_private_negative_effective_offset_reads_zero() {
+        let mut code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin").to_vec();
+        // Change the load-time v3 base from 12 to zero. Its signed immediate
+        // -4 then produces the negative effective offset -4, which is outside
+        // Xenora's bounded allocation and reads zero as one whole access.
+        assert_eq!(code[24], 0x8c);
+        code[24] = 0x80;
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        verify(&code, &input, Some(&[0; 4]));
+    }
+
+    #[test]
+    fn scratch_private_x3_roundtrips_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 6] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_supports_misaligned_accesses_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let base_expected = |value: u32, first_width: u32| {
+            let base = value.wrapping_add(0x40);
+            base.wrapping_mul(first_width)
+                .wrapping_add(base.wrapping_mul(2))
+        };
+
+        // Inline integer move encodings: the three scratch offsets occupy the
+        // low source byte at file offsets 52, 64 and 76. Move every access by
+        // one byte; the byte-addressed private memory still round-trips.
+        let mut misaligned = fixture.to_vec();
+        for (position, immediate) in [(52, 0x81), (64, 0x89), (76, 0x91)] {
+            misaligned[position] = immediate;
+        }
+        let expected: Vec<u32> = input.iter().map(|value| base_expected(*value, 1)).collect();
+        verify(&misaligned, &input, Some(&expected));
+
+        // A four-byte access at byte 61 crosses the end of the 64-byte bounded
+        // allocation. Xenora's documented whole-access rule ignores the store
+        // and makes the matching load zero; the x2/x4 accesses still succeed.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[52] = 0xbd; // inline integer 61
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2))
+            .collect();
+        verify(&out_of_range, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_x3_misaligns_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+
+        // The inline zero immediate in the v1 move starts at byte 44. A byte
+        // offset of one is misaligned but wholly inside the 64-byte private
+        // allocation for a twelve-byte x3 access.
+        let mut misaligned = fixture.to_vec();
+        misaligned[44] = 0x81;
+        verify(&misaligned, &input, Some(&expected));
+
+        // At byte 53 the twelve-byte access crosses the end. Xenora's
+        // whole-access rule ignores the store and makes every loaded word zero.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[44] = 0xb5; // inline integer 53
+        verify(&out_of_range, &input, Some(&[0; 4]));
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_x3_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 41 + 3).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_subword_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 43 + 7).collect();
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_immediate_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 47 + 9).collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, input);
+
+        // The corresponding negative-effective-offset mutation must also be a
+        // whole-access zero on the native path rather than a wrapped index.
+        let mut negative = code.to_vec();
+        negative[24] = 0x80;
+        let compiled = compile(Architecture::Gfx1030, &negative).unwrap();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, vec![0; input.len()]);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 37 + 5).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn mubuf_boundaries_match_both_interpreters() {
+        for (code, input, expected) in mubuf_boundary_cases() {
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn mubuf_rejects_output_indices_without_a_dispatch_wide_disjointness_proof() {
+        let mut input_index = FIXTURE.to_vec();
+        input_index[32] = 1; // The output index is v1 = input + 0x12345678.
+        let colliding_input = 0_u32.wrapping_sub(0x1234_5678);
+        // Two invocations would both write index zero. The one-lane case is
+        // also outside the bounded structural ABI, regardless of its values.
+        verify(&input_index, &[colliding_input, colliding_input], None);
+        verify(&input_index, &[0x3f80_0000], None);
+
+        let mut constant_index = FIXTURE.to_vec();
+        constant_index[32] = 2; // v2 holds the constant 0x12345678.
+        verify(&constant_index, &[42, 42], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[28] = 3; // First atomic uses the constant v3 as its index.
+        verify(&atomic, &[0, 0], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[61] = 0; // A returning compare-and-swap would overwrite v0.
+        verify(&atomic, &[0, 0], None);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn mubuf_memory_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input: Vec<u32> = (0..64).collect();
+        let (atomic, load_x2, load_x4, store_x2, store_x4) = mubuf_expected_memory();
+        let cases: [(&[u8], &[u32], Vec<u32>); 5] = [
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin"),
+                &vec![0_u32; 64],
+                atomic,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin"),
+                &input,
+                load_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin"),
+                &input,
+                load_x4,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin"),
+                &input,
+                store_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin"),
+                &input,
+                store_x4,
+            ),
+        ];
+        let run = |code: &[u8], input: &[u32]| {
+            use xenora_shader::ComputeOutputMemory;
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            match compiled.compute_output {
+                Some(ComputeOutputMemory::LaneLocal) => {
+                    metal.run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                Some(ComputeOutputMemory::SharedIndexed) => {
+                    metal.run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                Some(ComputeOutputMemory::FlatAperture) => {
+                    metal.run_words_flat(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                None => panic!("graphics pipeline returned for a compute fixture"),
+            }
+            .unwrap()
+        };
+        for (code, input, expected) in cases {
+            let actual = run(code, input);
+            assert_eq!(actual, expected);
+        }
+        let boundaries = mubuf_boundary_cases();
+        for (code, input, expected) in &boundaries {
+            let actual = run(code, input);
+            assert_eq!(&actual, expected);
+        }
+        eprintln!(
+            "{} MUBUF memory programs matched on native Metal",
+            5 + boundaries.len()
+        );
+    }
+
+    #[test]
+    fn mubuf_atomic_fixture_matches_interleaved_memory_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin");
+        let input = vec![0_u32; 64];
+        let mut expected = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            expected[base] = 0;
+            expected[base + 1] = 1;
+            expected[base + 2] = lane + 1;
+        }
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn mubuf_multiword_loads_and_stores_match_on_both_interpreters() {
+        let input: Vec<u32> = (0..64).collect();
+
+        let load_x2 = include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin");
+        let expected_x2_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        verify(load_x2, &input, Some(&expected_x2_load));
+
+        let load_x4 = include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin");
+        let expected_x4_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        verify(load_x4, &input, Some(&expected_x4_load));
+
+        let store_x2 = include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin");
+        let mut expected_x2_store = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            expected_x2_store[(2 * lane) as usize] = lane;
+            expected_x2_store[(2 * lane + 1) as usize] = lane + 1;
+        }
+        verify(store_x2, &input, Some(&expected_x2_store));
+
+        let store_x4 = include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin");
+        let mut expected_x4_store = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                expected_x4_store[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        verify(store_x4, &input, Some(&expected_x4_store));
     }
 }

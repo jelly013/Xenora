@@ -486,12 +486,36 @@ fn unsupported_sop1_operands_are_rejected() {
 }
 
 #[test]
+fn initialized_vcc_halves_remain_outside_the_unary_source_domain() {
+    // Define the VCC half first: reading an unknown value during verification
+    // is not a substitute for rejecting the unsupported source at decode.
+    for (form, name) in FORMS {
+        for selector in [106, 107] {
+            let code = program(
+                &[(selector, 1)],
+                false,
+                &[sop1(form as u32, 10, selector)],
+                10,
+            );
+            assert!(
+                matches!(compile(Architecture::Gfx1030, &code),
+                Err(CompileError::Decode(error)) if error.offset == ALU_OFFSET),
+                "{name} must reject initialized source {selector} at the SOP1 word"
+            );
+            assert_rejected_at_alu(&format!("{name} initialized source {selector}"), &code);
+        }
+    }
+}
+
+#[test]
 fn other_sop1_opcodes_stay_unsupported() {
-    // Every 8-bit SOP1 opcode except s_mov_b32 (3) and the eleven forms.
+    // Every 8-bit SOP1 opcode except s_mov_b32 (3), the eleven forms and the
+    // twelve EXEC-writing forms of guide 12.3, printed pages 120-122.
     let supported: Vec<u32> = FORMS
         .iter()
         .map(|&(form, _)| form as u32)
         .chain([3])
+        .chain(60..=71)
         .collect();
     for op in (0..=255).filter(|op| !supported.contains(op)) {
         let code = program(&[(8, 1)], false, &[sop1(op, 10, 8)], 10);

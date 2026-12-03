@@ -17,10 +17,22 @@ embedded draw) `framebuffer_verified`. `entry_started` marks the
 transition into guest code, so a timeout during entry can still show
 `tls_completed` as the last completed stage. `entry_returned` says the
 CPU engine returned, including faults or step-limit exhaustion. If a
-thread-local storage callback exits the process, the last completed stage
-is `tls_completed` and the report has no entry events. The record reflects
-this run's observations. Static PE findings are reported
-by the probe.
+thread-local storage callback in a standalone PE exits the process, the last
+completed stage is `tls_completed` and the report omits entry events. The
+record reflects this run's observations. Static PE findings are reported by
+the probe.
+
+Explicit multi-image packages use the same stage names for whole-package
+phases. Package loading has no single-image parse event stream, so the
+runner emits `parsed` through `imports_bound` only after the package loader
+proves that those phases completed. If the root executable is entered, the
+entry observer proves that module TLS callbacks and DLL attach completed;
+the report then includes `tls_completed` and `entry_started` before the
+entry result. A DLL that returns false during attach is a `known_failure`
+before TLS completion or entry. If a TLS callback or `DllMain` exits the
+guest during package initialization, the report carries `guest_exit` with
+`imports_bound` as the last completed stage. Package detach callbacks run
+after the entry outcome and preserve its exit status.
 
 Outcome kinds are `verified` for an embedded fixture with a verified
 frame, `guest_exit` with the full 32-bit `guest_status`,
@@ -31,10 +43,10 @@ exit. Message text is limited to 1,024 UTF-8 bytes and carries
 `message_truncated`. Software should use the stage and outcome fields
 for decisions, and show messages as diagnostic text.
 
-The private diagnostic socket occupies the worker's standard input
-descriptor when reporting is enabled. The worker currently has no guest
-input stream. [Guest standard input (#467)](https://github.com/ranveersoni98/Xenora/issues/467)
-will need a separate transport so it can work with startup reports.
+The worker inherits standard input with or without reporting. Piped input
+has the same 1 MiB limit, is read to EOF before guest entry, and remains
+subject to the wall deadline. Terminal input is treated as empty. The
+worker sends diagnostic records over a separate private socket.
 The supervisor inspects at most 2,048 diagnostic bytes and keeps only
 the ordered, valid stage prefix. The protocol status is
 `complete` when an intact outcome agrees with process termination,

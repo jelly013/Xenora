@@ -54,14 +54,44 @@ fn hosted(name: &str) -> PathBuf {
     build("build-gate-a2.sh", "run-program-a2", &OUT).join(format!("{name}.exe"))
 }
 
+fn crt_tmp(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-tmp.sh", "run-program-crt-tmp", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_fds(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-fds.sh", "run-program-crt-fds", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_clock(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-clock.sh", "run-program-crt-clock", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_wide(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-wide.sh", "run-program-crt-wide", &OUT).join(format!("{name}.exe"))
+}
+
 fn crt_files(name: &str) -> PathBuf {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     build("build-crt-files.sh", "run-program-crt-files", &OUT).join(format!("{name}.exe"))
 }
 
+fn crt_wstream(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-wstream.sh", "run-program-crt-wstream", &OUT).join(format!("{name}.exe"))
+}
+
 fn crt_math(name: &str) -> PathBuf {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     build("build-crt-math.sh", "run-program-crt-math", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_swprintf(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-swprintf.sh", "run-program-crt-swprintf", &OUT).join(format!("{name}.exe"))
 }
 
 fn freestanding(name: &str) -> PathBuf {
@@ -72,6 +102,51 @@ fn freestanding(name: &str) -> PathBuf {
 fn crt_sprintf(name: &str) -> PathBuf {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     build("build-crt-sprintf.sh", "run-program-crt-sprintf", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_codepages(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-codepages.sh", "run-program-crt-codepages", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_locale(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-locale.sh", "run-program-crt-locale", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_compare(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-compare.sh", "run-program-crt-compare", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_console(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-console.sh", "run-program-crt-console", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_winfiles(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-winfiles.sh", "run-program-crt-winfiles", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_winmemory(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-winmemory.sh", "run-program-crt-winmemory", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_winsys(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-winsys.sh", "run-program-crt-winsys", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_winlocks(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-winlocks.sh", "run-program-crt-winlocks", &OUT).join(format!("{name}.exe"))
+}
+
+fn crt_crtutils(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-crtutils.sh", "run-program-crt-crtutils", &OUT).join(format!("{name}.exe"))
 }
 
 /// The SHA-256 of a file, from the host's `shasum`.
@@ -150,6 +225,11 @@ fn run_program_with_input(path: &Path, arguments: &[&str], input: &[u8]) -> Run 
     }
 }
 
+fn crt_secure(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-secure.sh", "run-program-crt-secure", &OUT).join(format!("{name}.exe"))
+}
+
 fn crt_stdin(name: &str) -> PathBuf {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     build("build-crt-stdin.sh", "run-program-crt-stdin", &OUT).join(format!("{name}.exe"))
@@ -201,6 +281,33 @@ fn a_wrong_line_count_is_detected_and_input_beyond_the_limit_is_refused() {
         run.stderr
     );
     assert!(!run.stdout.contains("crt_stdin"), "{}", run.stdout);
+}
+
+fn crt_scanf(name: &str) -> PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    build("build-crt-scanf.sh", "run-program-crt-scanf", &OUT).join(format!("{name}.exe"))
+}
+
+/// The input `crt_scanf.c` expects on its standard input, in CR LF.
+const SCANF_INPUT: &[u8] = b"42 word\r\n3.25,tail\r\nend";
+
+#[test]
+fn a_program_reading_formatted_input_from_strings_stdin_and_files_passes_its_checks() {
+    for name in ["crt-scanf-O0", "crt-scanf-O2"] {
+        let run = run_program_with_input(&crt_scanf(name), &[], SCANF_INPUT);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stdout, "crt_scanf: 27 of 27 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program_with_input(&crt_scanf("crt-scanf-break"), &[], SCANF_INPUT);
+    assert_eq!(run.code, Some(17), "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "check 17 failed: stdin line feed left unread\r\ncrt_scanf: 26 of 27 checks passed\r\n"
+    );
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -325,13 +432,13 @@ fn program_arguments_arrive_as_they_were_written() {
 
 #[test]
 fn a_program_using_math_h_gets_its_results_from_the_runtime() {
-    // crt_math.c checks each of the 49 functions of #468 against values it
-    // carries, and exits with the number of the first check that failed.
+    // crt_math.c checks the 49 functions of #468 and the four binary32
+    // functions of #986, then exits with the number of the first failed check.
     for name in ["crt-math-O0", "crt-math-O2"] {
         let run = run_program(&crt_math(name), &[], &[]);
         assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
         assert_eq!(
-            run.stdout, "crt_math: 110 of 110 checks passed\r\n",
+            run.stdout, "crt_math: 117 of 117 checks passed\r\n",
             "{name}"
         );
         assert_eq!(run.stderr, "", "{name}");
@@ -340,7 +447,7 @@ fn a_program_using_math_h_gets_its_results_from_the_runtime() {
     assert_eq!(run.code, Some(67), "{}", run.stderr);
     assert_eq!(
         run.stdout,
-        "check 67 failed: atan2\r\ncrt_math: 109 of 110 checks passed\r\n"
+        "check 67 failed: atan2\r\ncrt_math: 116 of 117 checks passed\r\n"
     );
 }
 
@@ -360,6 +467,130 @@ fn a_program_moving_through_files_and_renaming_them_passes_its_checks() {
     assert_eq!(
         run.stdout,
         "check 17 failed: text position counts the CR\r\ncrt_files: 27 of 28 checks passed\r\n"
+    );
+}
+
+#[test]
+fn a_program_using_temporary_files_passes_its_checks() {
+    for name in ["crt-tmp-O0", "crt-tmp-O2"] {
+        let run = run_program(&crt_tmp(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.stdout, "crt_tmp: 9 of 9 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program(&crt_tmp("crt-tmp-break"), &[], &[]);
+    assert_eq!(run.code, Some(10), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("check 10 failed: control"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_program_using_file_descriptors_passes_its_checks() {
+    for name in ["crt-fds-O0", "crt-fds-O2"] {
+        let run = run_program(&crt_fds(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.stdout, "crt_fds: 35 of 35 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program(&crt_fds("crt-fds-break"), &[], &[]);
+    assert_eq!(run.code, Some(36), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("check 36 failed: control"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_program_using_fopen_s_and_stream_indicators_passes_its_checks() {
+    for name in ["crt-secure-O0", "crt-secure-O2"] {
+        let run = run_program(&crt_secure(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stdout, "crt_secure: 16 of 16 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program(&crt_secure("crt-secure-break"), &[], &[]);
+    assert_eq!(run.code, Some(17), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("check 17 failed: control"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_program_using_the_c_clock_passes_its_checks() {
+    for name in ["crt-clock-O0", "crt-clock-O2"] {
+        let run = run_program(&crt_clock(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stdout, "crt_clock: 18 of 18 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program(&crt_clock("crt-clock-break"), &[], &[]);
+    assert_eq!(run.code, Some(19), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("check 19 failed: control"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_program_using_wide_conversions_passes_its_checks() {
+    for name in ["crt-wide-O0", "crt-wide-O2"] {
+        let run = run_program(&crt_wide(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.stdout, "crt_wide: 30 of 30 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    let run = run_program(&crt_wide("crt-wide-break"), &[], &[]);
+    assert_eq!(run.code, Some(31), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("check 31 failed: control"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_program_reading_and_writing_wide_stream_io_passes_its_checks() {
+    for name in ["crt-wstream-O0", "crt-wstream-O2"] {
+        let run = run_program(&crt_wstream(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        // `putwchar` oriented stdout wide: its byte is the program's only
+        // standard output; the diagnostics are on stderr.
+        assert_eq!(run.stdout, "z", "{name}");
+        assert_eq!(run.stderr, "crt-wstream: 17/17 checks passed\r\n", "{name}");
+    }
+    let run = run_program(&crt_wstream("crt-wstream-break"), &[], &[]);
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert_eq!(
+        run.stderr,
+        "check 2 failed: fputws\r\ncrt-wstream: 16/17 checks passed\r\n"
+    );
+}
+
+#[test]
+fn a_program_formatting_wide_strings_in_buffers_passes_its_checks() {
+    for name in ["crt-swprintf-O0", "crt-swprintf-O2"] {
+        let run = run_program(&crt_swprintf(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.stderr, "crt-swprintf: 9/9 checks passed\r\n", "{name}");
+    }
+    let run = run_program(&crt_swprintf("crt-swprintf-break"), &[], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        run.stderr,
+        "check 1 failed: integer conversion\r\ncrt-swprintf: 8/9 checks passed\r\n"
     );
 }
 
@@ -453,7 +684,7 @@ fn a_step_limit_that_is_too_small_is_a_failure_not_an_exit() {
     assert_eq!(run.code, Some(125), "{}", run.stderr);
     assert_eq!(
         run.stderr,
-        "run failed: the program stopped without exiting after 5000 entry steps: \
+        "run failed: the program stopped without exiting after 5002 entry steps: \
          StepLimitExceeded\n"
     );
     // What it had written by then is shown, and is the start of the whole.
@@ -531,14 +762,18 @@ fn a_program_has_no_step_limit_unless_one_is_given() {
     // inside its loop. One more than the count runs (the loader reports the
     // limit when the count is used up exactly at the exit), and so does the
     // largest number there is.
+    // The scheduler counts the two dispatch trampolines of the main thread
+    // as instructions, which direct execution never had: the report is the
+    // budget plus those two.
     let short = (needed / 2).to_string();
     let run = run_program(&path, &["--max-steps", &short], &arguments);
     assert_eq!(run.code, Some(125), "{}", run.stderr);
+    let reported = needed / 2 + 2;
     assert_eq!(
         run.stderr,
         format!(
             "gate a2: counting to 500000\r\nrun failed: the program stopped without exiting \
-             after {short} entry steps: StepLimitExceeded\n"
+             after {reported} entry steps: StepLimitExceeded\n"
         )
     );
     assert_eq!(run.stdout, echoed("gate-a2-spin", &arguments));
@@ -682,6 +917,60 @@ fn startup_report(run: &Run) -> &str {
     reports[0]
 }
 
+fn session_report(run: &Run) -> &str {
+    let reports: Vec<_> = run
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("xenora-session-compat "))
+        .collect();
+    assert_eq!(reports.len(), 1, "{}", run.stderr);
+    reports[0]
+}
+
+#[test]
+fn session_report_uses_the_shared_schema_and_marks_unsupported_stages() {
+    let path = freestanding("gate-a1-O2");
+    let run = run_program(&path, &["--startup-report"], &[]);
+    let report = session_report(&run);
+    assert!(report.contains(r#""schema_version":1"#), "{report}");
+    assert!(
+        report.contains(r#""kind":"session_compatibility_report""#),
+        "{report}"
+    );
+    assert!(report.contains(r#""source":"cli""#), "{report}");
+    assert!(report.contains(r#""status":"completed""#), "{report}");
+    assert!(report.contains(r#""guest_status":10592673"#), "{report}");
+    assert!(report.contains(r#""detail":"imports_bound""#), "{report}");
+    assert!(
+        report.contains(r#""category":"frame_presentation","state":"unsupported""#),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""category":"session_shutdown","state":"not_observed""#),
+        "{report}"
+    );
+}
+
+#[test]
+fn session_report_keeps_an_admission_failure_out_of_the_loader_stages() {
+    let run = run_program(
+        &fixture("trusted-runner"),
+        &["--sha256", &"0".repeat(64), "--startup-report"],
+        &[],
+    );
+    let report = session_report(&run);
+    assert!(report.contains(r#""status":"failed""#), "{report}");
+    assert!(report.contains(r#""phase":"admission""#), "{report}");
+    assert!(
+        report.contains(r#""category":"image_admission","state":"not_observed""#),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""category":"cpu_execution","state":"not_observed""#),
+        "{report}"
+    );
+}
+
 #[test]
 fn startup_report_is_ordered_and_preserves_the_guest_status() {
     let path = freestanding("gate-a1-O2");
@@ -774,6 +1063,26 @@ fn startup_report_keeps_the_admission_failure_outside_the_loader_stages() {
 }
 
 #[test]
+fn standalone_dll_is_rejected_during_admission_even_with_exe_suffix() {
+    let dll = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pe/package-scene/xenora_scene.dll");
+    let disguised = scratch("dll-root.exe");
+    std::fs::copy(dll, &disguised).unwrap();
+    let run = run_program(&disguised, &["--startup-report"], &[]);
+    std::fs::remove_file(disguised).unwrap();
+
+    assert_eq!(run.code, Some(125), "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    assert_eq!(
+        startup_report(&run),
+        concat!(
+            r#"{"schema_version":1,"events":[],"last_completed_stage":null,"protocol":"complete","outcome":"#,
+            r#"{"kind":"known_failure","phase":"admission","message":"execution denied: program root must be a PE executable","message_truncated":false,"worker_code":125}}"#,
+        )
+    );
+}
+
+#[test]
 #[ignore = "requires native Metal; run with API and shader validation enabled"]
 fn startup_report_ends_in_verified_metal_frame() {
     let path = fixture("trusted-runner");
@@ -836,4 +1145,157 @@ fn a_program_using_the_buffer_forms_of_printf_runs_and_detects_a_wrong_result() 
         run.stdout,
         "!\r\ncheck 31 failed: control\r\ncrt_sprintf: 30 of 31 checks passed\r\n"
     );
+}
+
+#[test]
+fn a_program_using_the_encoding_conversions_runs_and_detects_a_wrong_result() {
+    for name in ["crt-codepages-O0", "crt-codepages-O2"] {
+        let run = run_program(&crt_codepages(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(
+            run.stdout, "crt-codepages: 23/23 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_codepages("crt-codepages-break"), &[], &[]);
+    assert_eq!(run.code, Some(24), "control: {:?}", run.stdout);
+    assert_eq!(
+        run.stdout,
+        "check 24 failed: the control fails\r\ncrt-codepages: 1/24 checks failed, first 24\r\n"
+    );
+}
+
+#[test]
+fn a_program_using_the_locale_identity_runs_and_detects_a_wrong_result() {
+    for name in ["crt-locale-O0", "crt-locale-O2"] {
+        let run = run_program(&crt_locale(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(run.stdout, "crt-locale: 18/18 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_locale("crt-locale-break"), &[], &[]);
+    assert_eq!(run.code, Some(19), "control: {:?}", run.stdout);
+    assert_eq!(
+        run.stdout,
+        "check 19 failed: the control fails\r\ncrt-locale: 1/19 checks failed, first 19\r\n"
+    );
+}
+
+#[test]
+fn a_program_comparing_strings_runs_and_detects_a_wrong_result() {
+    for name in ["crt-compare-O0", "crt-compare-O2"] {
+        let run = run_program(&crt_compare(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(run.stdout, "crt-compare: 26/26 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_compare("crt-compare-break"), &[], &[]);
+    assert_eq!(run.code, Some(27), "control: {:?}", run.stdout);
+    assert_eq!(
+        run.stdout,
+        "check 27 failed: the control fails\r\ncrt-compare: 1/27 checks failed, first 27\r\n"
+    );
+}
+
+#[test]
+fn a_program_using_the_console_runs_and_detects_a_wrong_result() {
+    for name in ["crt-console-O0", "crt-console-O2"] {
+        let run = run_program(&crt_console(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert!(
+            run.stdout.contains("crt-console: 20/20 checks passed\r\n"),
+            "{name}: {:?}",
+            run.stdout
+        );
+        // printf and WriteConsole share one capture, in call order.
+        // WriteConsole writes its bytes raw: LF, not the CRT's CR LF.
+        let narrow = run.stdout.find("narrow\n").expect("narrow write");
+        let wide = run.stdout.find("wide\n").expect("wide write");
+        assert!(narrow < wide, "{name}: {:?}", run.stdout);
+        assert!(run.stderr.contains("to-error"), "{name}: {:?}", run.stderr);
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_console("crt-console-break"), &[], &[]);
+    assert_eq!(run.code, Some(21), "control: {:?}", run.stdout);
+}
+
+#[test]
+fn a_program_using_the_windows_file_services_runs_and_detects_a_wrong_result() {
+    for name in ["crt-winfiles-O0", "crt-winfiles-O2"] {
+        let run = run_program(&crt_winfiles(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(
+            run.stdout, "crt-winfiles: 25/25 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_winfiles("crt-winfiles-break"), &[], &[]);
+    assert_eq!(run.code, Some(26), "control: {:?}", run.stdout);
+}
+
+#[test]
+fn a_program_using_the_legacy_memory_services_runs_and_detects_a_wrong_result() {
+    for name in ["crt-winmemory-O0", "crt-winmemory-O2"] {
+        let run = run_program(&crt_winmemory(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(
+            run.stdout, "crt-winmemory: 16/16 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_winmemory("crt-winmemory-break"), &[], &[]);
+    assert_eq!(run.code, Some(17), "control: {:?}", run.stdout);
+}
+
+#[test]
+fn a_program_using_the_error_environment_and_system_services_runs() {
+    for name in ["crt-winsys-O0", "crt-winsys-O2"] {
+        let run = run_program(&crt_winsys(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(run.stdout, "crt-winsys: 25/25 checks passed\r\n", "{name}");
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_winsys("crt-winsys-break"), &[], &[]);
+    assert_eq!(run.code, Some(26), "control: {:?}", run.stdout);
+}
+
+#[test]
+fn a_program_using_byte_range_locks_and_the_file_mode_services_runs() {
+    for name in ["crt-winlocks-O0", "crt-winlocks-O2"] {
+        let run = run_program(&crt_winlocks(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(
+            run.stdout, "crt-winlocks: 56/56 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_winlocks("crt-winlocks-break"), &[], &[]);
+    assert_eq!(run.code, Some(57), "control: {:?}", run.stdout);
+}
+
+#[test]
+fn a_program_using_the_small_crt_utilities_runs() {
+    for name in ["crt-crtutils-O0", "crt-crtutils-O2"] {
+        let run = run_program(&crt_crtutils(name), &[], &[]);
+        assert_eq!(run.code, Some(0), "{name}: {:?}", run.stdout);
+        assert_eq!(
+            run.stdout, "crt-crtutils: 23/23 checks passed\r\n",
+            "{name}"
+        );
+        assert_eq!(run.stderr, "", "{name}");
+    }
+    // The control must fail its last check: the exit code is its number.
+    let run = run_program(&crt_crtutils("crt-crtutils-break"), &[], &[]);
+    assert_eq!(run.code, Some(24), "control: {:?}", run.stdout);
 }

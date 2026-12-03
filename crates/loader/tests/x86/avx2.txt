@@ -1,0 +1,302 @@
+c4 c1 35 db da | vpand ymm3, ymm9, ymm10
+c5 b5 db 5c be 10 | vpand ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c5 b5 db db | vpand ymm3, ymm9, ymm3
+c4 c1 35 df da | vpandn ymm3, ymm9, ymm10
+c5 b5 df 5c be 10 | vpandn ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c5 b5 df db | vpandn ymm3, ymm9, ymm3
+c4 c1 35 eb da | vpor ymm3, ymm9, ymm10
+c5 b5 eb 5c be 10 | vpor ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c5 b5 eb db | vpor ymm3, ymm9, ymm3
+c4 c1 35 ef da | vpxor ymm3, ymm9, ymm10
+c5 b5 ef 5c be 10 | vpxor ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c5 b5 ef db | vpxor ymm3, ymm9, ymm3
+c4 c2 7d 20 d9 | vpmovsxbw ymm3, xmm9
+c4 e2 7d 20 5c be 10 | vpmovsxbw ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 20 db | vpmovsxbw ymm3, xmm3
+c4 c2 7d 21 d9 | vpmovsxbd ymm3, xmm9
+c4 e2 7d 21 5c be 10 | vpmovsxbd ymm3, qword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 21 db | vpmovsxbd ymm3, xmm3
+c4 c2 7d 22 d9 | vpmovsxbq ymm3, xmm9
+c4 e2 7d 22 5c be 10 | vpmovsxbq ymm3, dword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 22 db | vpmovsxbq ymm3, xmm3
+c4 c2 7d 23 d9 | vpmovsxwd ymm3, xmm9
+c4 e2 7d 23 5c be 10 | vpmovsxwd ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 23 db | vpmovsxwd ymm3, xmm3
+c4 c2 7d 24 d9 | vpmovsxwq ymm3, xmm9
+c4 e2 7d 24 5c be 10 | vpmovsxwq ymm3, qword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 24 db | vpmovsxwq ymm3, xmm3
+c4 c2 7d 25 d9 | vpmovsxdq ymm3, xmm9
+c4 e2 7d 25 5c be 10 | vpmovsxdq ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 25 db | vpmovsxdq ymm3, xmm3
+c4 c2 7d 30 d9 | vpmovzxbw ymm3, xmm9
+c4 e2 7d 30 5c be 10 | vpmovzxbw ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 30 db | vpmovzxbw ymm3, xmm3
+c4 c2 7d 31 d9 | vpmovzxbd ymm3, xmm9
+c4 e2 7d 31 5c be 10 | vpmovzxbd ymm3, qword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 31 db | vpmovzxbd ymm3, xmm3
+c4 c2 7d 32 d9 | vpmovzxbq ymm3, xmm9
+c4 e2 7d 32 5c be 10 | vpmovzxbq ymm3, dword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 32 db | vpmovzxbq ymm3, xmm3
+c4 c2 7d 33 d9 | vpmovzxwd ymm3, xmm9
+c4 e2 7d 33 5c be 10 | vpmovzxwd ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 33 db | vpmovzxwd ymm3, xmm3
+c4 c2 7d 34 d9 | vpmovzxwq ymm3, xmm9
+c4 e2 7d 34 5c be 10 | vpmovzxwq ymm3, qword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 34 db | vpmovzxwq ymm3, xmm3
+c4 c2 7d 35 d9 | vpmovzxdq ymm3, xmm9
+c4 e2 7d 35 5c be 10 | vpmovzxdq ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 35 db | vpmovzxdq ymm3, xmm3
+c4 c3 35 0f da 00 | vpalignr ymm3, ymm9, ymm10, 0
+c4 e3 35 0f 5c be 10 00 | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 35 0f da 05 | vpalignr ymm3, ymm9, ymm10, 5
+c4 e3 35 0f 5c be 10 05 | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 5
+c4 c3 35 0f da 0f | vpalignr ymm3, ymm9, ymm10, 15
+c4 e3 35 0f 5c be 10 0f | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 15
+c4 c3 35 0f da 10 | vpalignr ymm3, ymm9, ymm10, 16
+c4 e3 35 0f 5c be 10 10 | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 16
+c4 c3 35 0f da 1f | vpalignr ymm3, ymm9, ymm10, 31
+c4 e3 35 0f 5c be 10 1f | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 31
+c4 c3 35 0f da 20 | vpalignr ymm3, ymm9, ymm10, 32
+c4 e3 35 0f 5c be 10 20 | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 32
+c4 c3 35 0f da ff | vpalignr ymm3, ymm9, ymm10, 255
+c4 e3 35 0f 5c be 10 ff | vpalignr ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 35 0e da 00 | vpblendw ymm3, ymm9, ymm10, 0
+c4 e3 35 0e 5c be 10 00 | vpblendw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 35 0e da a5 | vpblendw ymm3, ymm9, ymm10, 165
+c4 e3 35 0e 5c be 10 a5 | vpblendw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 165
+c4 c3 35 0e da ff | vpblendw ymm3, ymm9, ymm10, 255
+c4 e3 35 0e 5c be 10 ff | vpblendw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 35 42 da 00 | vmpsadbw ymm3, ymm9, ymm10, 0
+c4 e3 35 42 5c be 10 00 | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 35 42 da 07 | vmpsadbw ymm3, ymm9, ymm10, 7
+c4 e3 35 42 5c be 10 07 | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 7
+c4 c3 35 42 da 38 | vmpsadbw ymm3, ymm9, ymm10, 56
+c4 e3 35 42 5c be 10 38 | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 56
+c4 c3 35 42 da 15 | vmpsadbw ymm3, ymm9, ymm10, 21
+c4 e3 35 42 5c be 10 15 | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 21
+c4 c3 35 42 da 3f | vmpsadbw ymm3, ymm9, ymm10, 63
+c4 e3 35 42 5c be 10 3f | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 63
+c4 c3 35 42 da ff | vmpsadbw ymm3, ymm9, ymm10, 255
+c4 e3 35 42 5c be 10 ff | vmpsadbw ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c2 35 36 da | vpermd ymm3, ymm9, ymm10
+c4 e2 35 36 5c be 10 | vpermd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 6d 36 d2 | vpermd ymm2, ymm2, ymm2
+c4 e2 35 36 db | vpermd ymm3, ymm9, ymm3
+c4 c2 35 16 da | vpermps ymm3, ymm9, ymm10
+c4 e2 35 16 5c be 10 | vpermps ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 6d 16 d2 | vpermps ymm2, ymm2, ymm2
+c4 e2 35 16 db | vpermps ymm3, ymm9, ymm3
+c4 c3 fd 00 da 00 | vpermq ymm3, ymm10, 0
+c4 e3 fd 00 5c be 10 00 | vpermq ymm3, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 fd 00 da 1b | vpermq ymm3, ymm10, 27
+c4 e3 fd 00 5c be 10 1b | vpermq ymm3, ymmword ptr [rsi + 4*rdi + 16], 27
+c4 c3 fd 00 da 4e | vpermq ymm3, ymm10, 78
+c4 e3 fd 00 5c be 10 4e | vpermq ymm3, ymmword ptr [rsi + 4*rdi + 16], 78
+c4 c3 fd 00 da b1 | vpermq ymm3, ymm10, 177
+c4 e3 fd 00 5c be 10 b1 | vpermq ymm3, ymmword ptr [rsi + 4*rdi + 16], 177
+c4 c3 fd 00 da ff | vpermq ymm3, ymm10, 255
+c4 e3 fd 00 5c be 10 ff | vpermq ymm3, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 fd 01 da 00 | vpermpd ymm3, ymm10, 0
+c4 e3 fd 01 5c be 10 00 | vpermpd ymm3, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 fd 01 da 1b | vpermpd ymm3, ymm10, 27
+c4 e3 fd 01 5c be 10 1b | vpermpd ymm3, ymmword ptr [rsi + 4*rdi + 16], 27
+c4 c3 fd 01 da 4e | vpermpd ymm3, ymm10, 78
+c4 e3 fd 01 5c be 10 4e | vpermpd ymm3, ymmword ptr [rsi + 4*rdi + 16], 78
+c4 c3 fd 01 da b1 | vpermpd ymm3, ymm10, 177
+c4 e3 fd 01 5c be 10 b1 | vpermpd ymm3, ymmword ptr [rsi + 4*rdi + 16], 177
+c4 c3 fd 01 da ff | vpermpd ymm3, ymm10, 255
+c4 e3 fd 01 5c be 10 ff | vpermpd ymm3, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 35 46 da 00 | vperm2i128 ymm3, ymm9, ymm10, 0
+c4 e3 35 46 5c be 10 00 | vperm2i128 ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 35 46 da 31 | vperm2i128 ymm3, ymm9, ymm10, 49
+c4 e3 35 46 5c be 10 31 | vperm2i128 ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 49
+c4 c3 35 46 da 80 | vperm2i128 ymm3, ymm9, ymm10, 128
+c4 e3 35 46 5c be 10 80 | vperm2i128 ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 128
+c4 c3 35 46 da 88 | vperm2i128 ymm3, ymm9, ymm10, 136
+c4 e3 35 46 5c be 10 88 | vperm2i128 ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 136
+c4 c3 35 46 da ff | vperm2i128 ymm3, ymm9, ymm10, 255
+c4 e3 35 46 5c be 10 ff | vperm2i128 ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 35 38 da 00 | vinserti128 ymm3, ymm9, xmm10, 0
+c4 e3 35 38 5c be 10 00 | vinserti128 ymm3, ymm9, xmmword ptr [rsi + 4*rdi + 16], 0
+c4 63 7d 39 cb 00 | vextracti128 xmm3, ymm9, 0
+c4 63 7d 39 4c be 10 00 | vextracti128 xmmword ptr [rsi + 4*rdi + 16], ymm9, 0
+c4 c3 35 38 da 01 | vinserti128 ymm3, ymm9, xmm10, 1
+c4 e3 35 38 5c be 10 01 | vinserti128 ymm3, ymm9, xmmword ptr [rsi + 4*rdi + 16], 1
+c4 63 7d 39 cb 01 | vextracti128 xmm3, ymm9, 1
+c4 63 7d 39 4c be 10 01 | vextracti128 xmmword ptr [rsi + 4*rdi + 16], ymm9, 1
+c4 c3 35 38 da 80 | vinserti128 ymm3, ymm9, xmm10, 128
+c4 e3 35 38 5c be 10 80 | vinserti128 ymm3, ymm9, xmmword ptr [rsi + 4*rdi + 16], 128
+c4 63 7d 39 cb 80 | vextracti128 xmm3, ymm9, 128
+c4 63 7d 39 4c be 10 80 | vextracti128 xmmword ptr [rsi + 4*rdi + 16], ymm9, 128
+c4 c3 35 38 da ff | vinserti128 ymm3, ymm9, xmm10, 255
+c4 e3 35 38 5c be 10 ff | vinserti128 ymm3, ymm9, xmmword ptr [rsi + 4*rdi + 16], 255
+c4 63 7d 39 cb ff | vextracti128 xmm3, ymm9, 255
+c4 63 7d 39 4c be 10 ff | vextracti128 xmmword ptr [rsi + 4*rdi + 16], ymm9, 255
+c4 e2 79 78 5c be 10 | vpbroadcastb xmm3, byte ptr [rsi + 4*rdi + 16]
+c4 e2 7d 78 5c be 10 | vpbroadcastb ymm3, byte ptr [rsi + 4*rdi + 16]
+c4 c2 79 78 d9 | vpbroadcastb xmm3, xmm9
+c4 c2 7d 78 d9 | vpbroadcastb ymm3, xmm9
+c4 e2 79 79 5c be 10 | vpbroadcastw xmm3, word ptr [rsi + 4*rdi + 16]
+c4 e2 7d 79 5c be 10 | vpbroadcastw ymm3, word ptr [rsi + 4*rdi + 16]
+c4 c2 79 79 d9 | vpbroadcastw xmm3, xmm9
+c4 c2 7d 79 d9 | vpbroadcastw ymm3, xmm9
+c4 e2 79 58 5c be 10 | vpbroadcastd xmm3, dword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 58 5c be 10 | vpbroadcastd ymm3, dword ptr [rsi + 4*rdi + 16]
+c4 c2 79 58 d9 | vpbroadcastd xmm3, xmm9
+c4 c2 7d 58 d9 | vpbroadcastd ymm3, xmm9
+c4 e2 79 59 5c be 10 | vpbroadcastq xmm3, qword ptr [rsi + 4*rdi + 16]
+c4 e2 7d 59 5c be 10 | vpbroadcastq ymm3, qword ptr [rsi + 4*rdi + 16]
+c4 c2 79 59 d9 | vpbroadcastq xmm3, xmm9
+c4 c2 7d 59 d9 | vpbroadcastq ymm3, xmm9
+c4 e2 7d 5a 5c be 10 | vbroadcasti128 ymm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 c2 79 18 d9 | vbroadcastss xmm3, xmm9
+c4 c2 7d 18 d9 | vbroadcastss ymm3, xmm9
+c4 c2 7d 19 d9 | vbroadcastsd ymm3, xmm9
+c4 c3 31 02 da 00 | vpblendd xmm3, xmm9, xmm10, 0
+c4 e3 31 02 5c be 10 00 | vpblendd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 31 02 da 01 | vpblendd xmm3, xmm9, xmm10, 1
+c4 e3 31 02 5c be 10 01 | vpblendd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16], 1
+c4 c3 31 02 da 5a | vpblendd xmm3, xmm9, xmm10, 90
+c4 e3 31 02 5c be 10 5a | vpblendd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16], 90
+c4 c3 31 02 da ff | vpblendd xmm3, xmm9, xmm10, 255
+c4 e3 31 02 5c be 10 ff | vpblendd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16], 255
+c4 c3 35 02 da 00 | vpblendd ymm3, ymm9, ymm10, 0
+c4 e3 35 02 5c be 10 00 | vpblendd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 0
+c4 c3 35 02 da 01 | vpblendd ymm3, ymm9, ymm10, 1
+c4 e3 35 02 5c be 10 01 | vpblendd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 1
+c4 c3 35 02 da 5a | vpblendd ymm3, ymm9, ymm10, 90
+c4 e3 35 02 5c be 10 5a | vpblendd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 90
+c4 c3 35 02 da ff | vpblendd ymm3, ymm9, ymm10, 255
+c4 e3 35 02 5c be 10 ff | vpblendd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16], 255
+c4 c2 31 47 da | vpsllvd xmm3, xmm9, xmm10
+c4 e2 31 47 5c be 10 | vpsllvd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 69 47 d2 | vpsllvd xmm2, xmm2, xmm2
+c4 e2 31 47 db | vpsllvd xmm3, xmm9, xmm3
+c4 c2 35 47 da | vpsllvd ymm3, ymm9, ymm10
+c4 e2 35 47 5c be 10 | vpsllvd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 6d 47 d2 | vpsllvd ymm2, ymm2, ymm2
+c4 e2 35 47 db | vpsllvd ymm3, ymm9, ymm3
+c4 c2 b1 47 da | vpsllvq xmm3, xmm9, xmm10
+c4 e2 b1 47 5c be 10 | vpsllvq xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 e9 47 d2 | vpsllvq xmm2, xmm2, xmm2
+c4 e2 b1 47 db | vpsllvq xmm3, xmm9, xmm3
+c4 c2 b5 47 da | vpsllvq ymm3, ymm9, ymm10
+c4 e2 b5 47 5c be 10 | vpsllvq ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 ed 47 d2 | vpsllvq ymm2, ymm2, ymm2
+c4 e2 b5 47 db | vpsllvq ymm3, ymm9, ymm3
+c4 c2 31 45 da | vpsrlvd xmm3, xmm9, xmm10
+c4 e2 31 45 5c be 10 | vpsrlvd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 69 45 d2 | vpsrlvd xmm2, xmm2, xmm2
+c4 e2 31 45 db | vpsrlvd xmm3, xmm9, xmm3
+c4 c2 35 45 da | vpsrlvd ymm3, ymm9, ymm10
+c4 e2 35 45 5c be 10 | vpsrlvd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 6d 45 d2 | vpsrlvd ymm2, ymm2, ymm2
+c4 e2 35 45 db | vpsrlvd ymm3, ymm9, ymm3
+c4 c2 b1 45 da | vpsrlvq xmm3, xmm9, xmm10
+c4 e2 b1 45 5c be 10 | vpsrlvq xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 e9 45 d2 | vpsrlvq xmm2, xmm2, xmm2
+c4 e2 b1 45 db | vpsrlvq xmm3, xmm9, xmm3
+c4 c2 b5 45 da | vpsrlvq ymm3, ymm9, ymm10
+c4 e2 b5 45 5c be 10 | vpsrlvq ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 ed 45 d2 | vpsrlvq ymm2, ymm2, ymm2
+c4 e2 b5 45 db | vpsrlvq ymm3, ymm9, ymm3
+c4 c2 31 46 da | vpsravd xmm3, xmm9, xmm10
+c4 e2 31 46 5c be 10 | vpsravd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 69 46 d2 | vpsravd xmm2, xmm2, xmm2
+c4 e2 31 46 db | vpsravd xmm3, xmm9, xmm3
+c4 c2 35 46 da | vpsravd ymm3, ymm9, ymm10
+c4 e2 35 46 5c be 10 | vpsravd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 6d 46 d2 | vpsravd ymm2, ymm2, ymm2
+c4 e2 35 46 db | vpsravd ymm3, ymm9, ymm3
+c4 a2 29 90 1c 8e | vpgatherdd xmm3, dword ptr [rsi + xmm9*4], xmm10
+c4 a2 29 90 5c 4e 08 | vpgatherdd xmm3, dword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 29 90 1c cd 00 00 00 00 | vpgatherdd xmm3, dword ptr [xmm9*8], xmm10
+c4 a2 61 90 1c 8e | vpgatherdd xmm3, dword ptr [rsi + xmm9*4], xmm3
+c4 a2 2d 90 1c 8e | vpgatherdd ymm3, dword ptr [rsi + ymm9*4], ymm10
+c4 a2 2d 90 5c 4e 08 | vpgatherdd ymm3, dword ptr [rsi + ymm9*2 + 8], ymm10
+c4 a2 2d 90 1c cd 00 00 00 00 | vpgatherdd ymm3, dword ptr [ymm9*8], ymm10
+c4 a2 65 90 1c 8e | vpgatherdd ymm3, dword ptr [rsi + ymm9*4], ymm3
+c4 a2 a9 90 1c 8e | vpgatherdq xmm3, qword ptr [rsi + xmm9*4], xmm10
+c4 a2 a9 90 5c 4e 08 | vpgatherdq xmm3, qword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 a9 90 1c cd 00 00 00 00 | vpgatherdq xmm3, qword ptr [xmm9*8], xmm10
+c4 a2 e1 90 1c 8e | vpgatherdq xmm3, qword ptr [rsi + xmm9*4], xmm3
+c4 a2 29 91 1c 8e | vpgatherqd xmm3, dword ptr [rsi + xmm9*4], xmm10
+c4 a2 29 91 5c 4e 08 | vpgatherqd xmm3, dword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 29 91 1c cd 00 00 00 00 | vpgatherqd xmm3, dword ptr [xmm9*8], xmm10
+c4 a2 61 91 1c 8e | vpgatherqd xmm3, dword ptr [rsi + xmm9*4], xmm3
+c4 a2 2d 91 1c 8e | vpgatherqd xmm3, dword ptr [rsi + ymm9*4], xmm10
+c4 a2 2d 91 5c 4e 08 | vpgatherqd xmm3, dword ptr [rsi + ymm9*2 + 8], xmm10
+c4 a2 2d 91 1c cd 00 00 00 00 | vpgatherqd xmm3, dword ptr [ymm9*8], xmm10
+c4 a2 65 91 1c 8e | vpgatherqd xmm3, dword ptr [rsi + ymm9*4], xmm3
+c4 a2 a9 91 1c 8e | vpgatherqq xmm3, qword ptr [rsi + xmm9*4], xmm10
+c4 a2 a9 91 5c 4e 08 | vpgatherqq xmm3, qword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 a9 91 1c cd 00 00 00 00 | vpgatherqq xmm3, qword ptr [xmm9*8], xmm10
+c4 a2 e1 91 1c 8e | vpgatherqq xmm3, qword ptr [rsi + xmm9*4], xmm3
+c4 a2 ad 91 1c 8e | vpgatherqq ymm3, qword ptr [rsi + ymm9*4], ymm10
+c4 a2 ad 91 5c 4e 08 | vpgatherqq ymm3, qword ptr [rsi + ymm9*2 + 8], ymm10
+c4 a2 ad 91 1c cd 00 00 00 00 | vpgatherqq ymm3, qword ptr [ymm9*8], ymm10
+c4 a2 e5 91 1c 8e | vpgatherqq ymm3, qword ptr [rsi + ymm9*4], ymm3
+c4 a2 29 92 1c 8e | vgatherdps xmm3, dword ptr [rsi + xmm9*4], xmm10
+c4 a2 29 92 5c 4e 08 | vgatherdps xmm3, dword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 29 92 1c cd 00 00 00 00 | vgatherdps xmm3, dword ptr [xmm9*8], xmm10
+c4 a2 61 92 1c 8e | vgatherdps xmm3, dword ptr [rsi + xmm9*4], xmm3
+c4 a2 2d 92 1c 8e | vgatherdps ymm3, dword ptr [rsi + ymm9*4], ymm10
+c4 a2 2d 92 5c 4e 08 | vgatherdps ymm3, dword ptr [rsi + ymm9*2 + 8], ymm10
+c4 a2 2d 92 1c cd 00 00 00 00 | vgatherdps ymm3, dword ptr [ymm9*8], ymm10
+c4 a2 65 92 1c 8e | vgatherdps ymm3, dword ptr [rsi + ymm9*4], ymm3
+c4 a2 a9 92 1c 8e | vgatherdpd xmm3, qword ptr [rsi + xmm9*4], xmm10
+c4 a2 a9 92 5c 4e 08 | vgatherdpd xmm3, qword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 a9 92 1c cd 00 00 00 00 | vgatherdpd xmm3, qword ptr [xmm9*8], xmm10
+c4 a2 e1 92 1c 8e | vgatherdpd xmm3, qword ptr [rsi + xmm9*4], xmm3
+c4 a2 29 93 1c 8e | vgatherqps xmm3, dword ptr [rsi + xmm9*4], xmm10
+c4 a2 29 93 5c 4e 08 | vgatherqps xmm3, dword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 29 93 1c cd 00 00 00 00 | vgatherqps xmm3, dword ptr [xmm9*8], xmm10
+c4 a2 61 93 1c 8e | vgatherqps xmm3, dword ptr [rsi + xmm9*4], xmm3
+c4 a2 2d 93 1c 8e | vgatherqps xmm3, dword ptr [rsi + ymm9*4], xmm10
+c4 a2 2d 93 5c 4e 08 | vgatherqps xmm3, dword ptr [rsi + ymm9*2 + 8], xmm10
+c4 a2 2d 93 1c cd 00 00 00 00 | vgatherqps xmm3, dword ptr [ymm9*8], xmm10
+c4 a2 65 93 1c 8e | vgatherqps xmm3, dword ptr [rsi + ymm9*4], xmm3
+c4 a2 a9 93 1c 8e | vgatherqpd xmm3, qword ptr [rsi + xmm9*4], xmm10
+c4 a2 a9 93 5c 4e 08 | vgatherqpd xmm3, qword ptr [rsi + xmm9*2 + 8], xmm10
+c4 a2 a9 93 1c cd 00 00 00 00 | vgatherqpd xmm3, qword ptr [xmm9*8], xmm10
+c4 a2 e1 93 1c 8e | vgatherqpd xmm3, qword ptr [rsi + xmm9*4], xmm3
+c4 a2 ad 93 1c 8e | vgatherqpd ymm3, qword ptr [rsi + ymm9*4], ymm10
+c4 a2 ad 93 5c 4e 08 | vgatherqpd ymm3, qword ptr [rsi + ymm9*2 + 8], ymm10
+c4 a2 ad 93 1c cd 00 00 00 00 | vgatherqpd ymm3, qword ptr [ymm9*8], ymm10
+c4 a2 e5 93 1c 8e | vgatherqpd ymm3, qword ptr [rsi + ymm9*4], ymm3
+c4 a2 ad 90 1c 8e | vpgatherdq ymm3, qword ptr [rsi + xmm9*4], ymm10
+c4 a2 e5 90 1c 8e | vpgatherdq ymm3, qword ptr [rsi + xmm9*4], ymm3
+c4 a2 ad 92 1c 8e | vgatherdpd ymm3, qword ptr [rsi + xmm9*4], ymm10
+c4 a2 e5 92 1c 8e | vgatherdpd ymm3, qword ptr [rsi + xmm9*4], ymm3
+c4 e2 31 8c 5c be 10 | vpmaskmovd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 61 8c 5c be 10 | vpmaskmovd xmm3, xmm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 62 31 8e 54 be 10 | vpmaskmovd xmmword ptr [rsi + 4*rdi + 16], xmm9, xmm10
+c4 62 29 8e 54 be 10 | vpmaskmovd xmmword ptr [rsi + 4*rdi + 16], xmm10, xmm10
+c4 e2 35 8c 5c be 10 | vpmaskmovd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 65 8c 5c be 10 | vpmaskmovd ymm3, ymm3, ymmword ptr [rsi + 4*rdi + 16]
+c4 62 35 8e 54 be 10 | vpmaskmovd ymmword ptr [rsi + 4*rdi + 16], ymm9, ymm10
+c4 62 2d 8e 54 be 10 | vpmaskmovd ymmword ptr [rsi + 4*rdi + 16], ymm10, ymm10
+c4 e2 b1 8c 5c be 10 | vpmaskmovq xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 e1 8c 5c be 10 | vpmaskmovq xmm3, xmm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 62 b1 8e 54 be 10 | vpmaskmovq xmmword ptr [rsi + 4*rdi + 16], xmm9, xmm10
+c4 62 a9 8e 54 be 10 | vpmaskmovq xmmword ptr [rsi + 4*rdi + 16], xmm10, xmm10
+c4 e2 b5 8c 5c be 10 | vpmaskmovq ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 e5 8c 5c be 10 | vpmaskmovq ymm3, ymm3, ymmword ptr [rsi + 4*rdi + 16]
+c4 62 b5 8e 54 be 10 | vpmaskmovq ymmword ptr [rsi + 4*rdi + 16], ymm9, ymm10
+c4 62 ad 8e 54 be 10 | vpmaskmovq ymmword ptr [rsi + 4*rdi + 16], ymm10, ymm10
+c4 e2 31 2c 5c be 10 | vmaskmovps xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 61 2c 5c be 10 | vmaskmovps xmm3, xmm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 62 31 2e 54 be 10 | vmaskmovps xmmword ptr [rsi + 4*rdi + 16], xmm9, xmm10
+c4 62 29 2e 54 be 10 | vmaskmovps xmmword ptr [rsi + 4*rdi + 16], xmm10, xmm10
+c4 e2 35 2c 5c be 10 | vmaskmovps ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 65 2c 5c be 10 | vmaskmovps ymm3, ymm3, ymmword ptr [rsi + 4*rdi + 16]
+c4 62 35 2e 54 be 10 | vmaskmovps ymmword ptr [rsi + 4*rdi + 16], ymm9, ymm10
+c4 62 2d 2e 54 be 10 | vmaskmovps ymmword ptr [rsi + 4*rdi + 16], ymm10, ymm10
+c4 e2 31 2d 5c be 10 | vmaskmovpd xmm3, xmm9, xmmword ptr [rsi + 4*rdi + 16]
+c4 e2 61 2d 5c be 10 | vmaskmovpd xmm3, xmm3, xmmword ptr [rsi + 4*rdi + 16]
+c4 62 31 2f 54 be 10 | vmaskmovpd xmmword ptr [rsi + 4*rdi + 16], xmm9, xmm10
+c4 62 29 2f 54 be 10 | vmaskmovpd xmmword ptr [rsi + 4*rdi + 16], xmm10, xmm10
+c4 e2 35 2d 5c be 10 | vmaskmovpd ymm3, ymm9, ymmword ptr [rsi + 4*rdi + 16]
+c4 e2 65 2d 5c be 10 | vmaskmovpd ymm3, ymm3, ymmword ptr [rsi + 4*rdi + 16]
+c4 62 35 2f 54 be 10 | vmaskmovpd ymmword ptr [rsi + 4*rdi + 16], ymm9, ymm10
+c4 62 2d 2f 54 be 10 | vmaskmovpd ymmword ptr [rsi + 4*rdi + 16], ymm10, ymm10

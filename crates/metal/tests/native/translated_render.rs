@@ -39,6 +39,424 @@ fn translated_constant_pixel_shader() {
 }
 
 #[test]
+fn translated_half_precision_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-half-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-half-ps.bin"),
+    )
+    .expect("compile half-precision graphics fixture");
+    // Every vertex exports the same PARAM0, so the interpolated attribute is
+    // constant and the expected color is independent of the barycentrics.
+    // Vertex: f16(f16(0.3) * 0.5) = 0.1500244140625; pixel: f16(that * 2.0) =
+    // 0.300048828125, which the RGBA8 target rounds to 77. Alpha stays 1.0.
+    let colors = [[0.3, 0.3, 0.3, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated half-precision shader");
+    assert_eq!(actual, [77, 77, 77, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_floor_rpi_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-flr-rpi-ps.bin"),
+    )
+    .expect("compile VOP3 floor/RPI graphics fixture");
+    let gpu = context();
+    for (input, pixel) in [(0.25, [0, 0, 0, 255]), (0.75, [255, 0, 255, 255])] {
+        let colors = [[input, input, input, 1.0]; 3];
+        let actual = gpu
+            .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+            .expect("draw translated VOP3 floor/RPI shader");
+        assert_eq!(actual, pixel.repeat(16));
+    }
+}
+
+#[test]
+fn translated_vop3_rounding_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-round-ps.bin"),
+    )
+    .expect("compile VOP3 rounding graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 rounding shader");
+    assert_eq!(actual, [255, 0, 255, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_conversion_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-cvt-ps.bin"),
+    )
+    .expect("compile VOP3 conversion graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 conversion shader");
+    assert_eq!(actual, [64, 64, 64, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_unary_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-unary-ps.bin"),
+    )
+    .expect("compile VOP3 unary graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 unary shader");
+    assert_eq!(actual, [255, 0, 255, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_max_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-max-ps.bin"),
+    )
+    .expect("compile VOP3 f16 max graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 max shader");
+    assert_eq!(actual, [128, 255, 128, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_pack_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-pack-ps.bin"),
+    )
+    .expect("compile VOP3 f16 pack graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 pack shader");
+    assert_eq!(actual, [64, 128, 64, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_med3_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-med3-ps.bin"),
+    )
+    .expect("compile VOP3 f16 med3 graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 med3 shader");
+    assert_eq!(actual, [128, 128, 128, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_min3_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-min3-ps.bin"),
+    )
+    .expect("compile VOP3 f16 min3 graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 min3 shader");
+    assert_eq!(actual, [64, 64, 64, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_ldexp_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-ldexp-ps.bin"),
+    )
+    .expect("compile VOP3 f16 LDEXP graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 LDEXP shader");
+    assert_eq!(actual, [128, 128, 128, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_fma_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-fma-ps.bin"),
+    )
+    .expect("compile VOP3 f16 FMA graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 FMA shader");
+    assert_eq!(actual, [159, 159, 159, 255].repeat(16));
+}
+
+#[test]
+fn translated_vop3_f16_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-f16-ps.bin"),
+    )
+    .expect("compile VOP3 f16 graphics fixture");
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 f16 shader");
+    assert_eq!(actual, [159, 159, 159, 255].repeat(16));
+}
+
+#[test]
+fn translated_packed_selection_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-packed-sel-ps.bin"),
+    )
+    .expect("compile packed selection graphics fixture");
+    // With OP_SEL selecting the high halves of both constants, the low result
+    // half is binary16 1.0 * 0.5 = 0.5 and the widened export gives 128.
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated packed selection shader");
+    assert_eq!(actual, [128, 128, 128, 255].repeat(16));
+}
+
+#[test]
+fn translated_f16_alu_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-f16-alu-ps.bin"),
+    )
+    .expect("compile f16 ALU graphics fixture");
+    // The pixel stage rounds 0.25 to binary16, computes 0.25 * 0.5 + 0.5 =
+    // 0.625 with the fused accumulate form and widens the result.
+    let colors = [[0.25, 0.25, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated f16 ALU shader");
+    assert_eq!(actual, [159, 159, 159, 255].repeat(16));
+}
+
+#[test]
+fn translated_frexp_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-frexp-ps.bin"),
+    )
+    .expect("compile frexp graphics fixture");
+    // The pixel stage exports frexp_mant(0.3) = 0.6 for red, the free exponent
+    // of 0.5 (zero) for green, fract(0.25) = 0.25 for blue and alpha 1.0.
+    let colors = [[0.3, 0.5, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated frexp shader");
+    assert_eq!(actual, [153, 0, 64, 255].repeat(16));
+}
+
+#[test]
+fn translated_packed_integer_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-packed-ps.bin"),
+    )
+    .expect("compile packed graphics fixture");
+    // The packed integer add turns the binary16 0.5 pair into 0x3c00 (1.0) in
+    // both halves, and the dot product of the packed ones accumulates 2.0,
+    // which clamps to white on export.
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(
+            &compiled.msl,
+            ENTRIES,
+            &POSITIONS,
+            &[[0.0; 4]; 3],
+            [4, 4],
+            CLEAR,
+        )
+        .expect("draw translated packed shader");
+    assert_eq!(actual, [255, 255, 255, 255].repeat(16));
+}
+
+#[test]
+fn translated_mrt0_to_mrt2_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-mrt-ps.bin"),
+    )
+    .expect("compile MRT graphics fixture");
+    let targets = context()
+        .render_rgba8_mrt(
+            &compiled.msl,
+            ENTRIES,
+            &POSITIONS,
+            &[[0.0; 4]; 3],
+            [4, 4],
+            CLEAR,
+            3,
+        )
+        .expect("draw translated MRT pixel shader");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(targets[1], [0, 255, 0, 255].repeat(16));
+    assert_eq!(targets[2], [0, 0, 255, 255].repeat(16));
+
+    for count in [0, 5] {
+        let error = context()
+            .render_rgba8_mrt(
+                &compiled.msl,
+                ENTRIES,
+                &POSITIONS,
+                &[[0.0; 4]; 3],
+                [4, 4],
+                CLEAR,
+                count,
+            )
+            .expect_err("target count outside the bounded contract");
+        assert!(error.to_string().contains("1..=4"), "{error}");
+    }
+}
+
+#[test]
+fn translated_depth_export_pixel_shader() {
+    use xenora_metal::{
+        ConstantBufferBinding, DepthCompare, DepthState, GraphicsColorFormat, GraphicsColorTarget,
+        GraphicsPass, GraphicsPassDraw,
+    };
+
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-depth-ps.bin"),
+    )
+    .expect("compile depth graphics fixture");
+    let mut colors = Vec::new();
+    for value in [0.0f32; 12] {
+        colors.extend_from_slice(&value.to_le_bytes());
+    }
+    let output = context()
+        .render_graphics_pass(&GraphicsPass {
+            source: &compiled.msl,
+            entries: ENTRIES,
+            width: 4,
+            height: 4,
+            color_targets: &[GraphicsColorTarget {
+                format: GraphicsColorFormat::Rgba8Unorm,
+                clear: [0.0, 0.0, 0.0, 1.0],
+            }],
+            clear_depth: Some(0.0),
+            draws: &[GraphicsPassDraw {
+                positions: POSITIONS,
+                depth: DepthState {
+                    compare: DepthCompare::Always,
+                    write: true,
+                },
+            }],
+            vertex_constants: &[ConstantBufferBinding {
+                slot: 1,
+                bytes: &colors,
+            }],
+            fragment_constants: &[],
+        })
+        .expect("draw translated depth export shader");
+    assert_eq!(output.colors[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(output.depth.expect("depth readback"), [1.0f32; 16]);
+}
+
+#[test]
+fn translated_multivarying_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-ps.bin"),
+    )
+    .expect("compile multivarying graphics fixture");
+    let mut positions = POSITIONS;
+    positions[1] = positions[1].map(|component| 2.0 * component);
+    let colors = [
+        [0.0, 0.0, 0.0, 1.0],
+        [128.0 / 255.0, 0.0, 64.0 / 255.0, 1.0],
+        [0.0, 128.0 / 255.0, 64.0 / 255.0, 1.0],
+    ];
+    let actual = context()
+        .render_rgba8(&compiled.msl, ENTRIES, &positions, &colors, [4, 4], CLEAR)
+        .expect("draw translated multivarying pixel shader");
+
+    // Red/green are PARAM0 and match the single-varying proof. Blue and
+    // alpha come from PARAM1, whose vertex shader halves the source color;
+    // uniform alpha therefore becomes exactly one half.
+    let expected: Vec<u8> = (0..4)
+        .flat_map(|y| {
+            (0..4).flat_map(move |x| {
+                let u = 2 * x + 1;
+                let v = 2 * (7 - 2 * y);
+                let sum = 32 - u;
+                let byte = |value| ((value + sum / 2) / sum) as u8;
+                [byte(128 * u), byte(128 * v), byte(32 * (u + v)), 128]
+            })
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn translated_integer_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-int-ps.bin"),
+    )
+    .expect("compile integer graphics fixture");
+    // The pixel stage flips the red attribute's sign bit with XOR, so the
+    // exported -0.5 clamps to zero; the green channel converts the integer
+    // constant 1 to 1.0; blue keeps 0.25 and alpha keeps 1.0.
+    let colors = [[0.5, 0.5, 0.25, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated integer shader");
+    assert_eq!(actual, [0, 255, 64, 255].repeat(16));
+}
+
+#[test]
 fn translated_varying_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

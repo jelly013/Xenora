@@ -15,46 +15,19 @@
 //! the creating process. There are no windows, consoles or standard handles, so
 //! nothing acts on the startup information.
 
-use super::{KERNEL32, ServicesState};
+use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::fmt;
-use std::sync::{Arc, MutexGuard};
-
-/// The API sets Microsoft lists for `GetStartupInfo`, `GetStartupInfoA` and
-/// `GetStartupInfoW` together, without saying which holds which.
-const STARTUP_APIS: [&str; 17] = [
-    "api-ms-win-core-processthreads-l1-1-0.dll",
-    "api-ms-win-core-processthreads-l1-1-1.dll",
-    "api-ms-win-core-processthreads-l1-1-2.dll",
-    "api-ms-win-core-processthreads-l1-1-3.dll",
-    "api-ms-win-core-processthreads-l1-1-4.dll",
-    "api-ms-win-core-processthreads-l1-1-5.dll",
-    "api-ms-win-core-processthreads-l1-1-6.dll",
-    "api-ms-win-core-processthreads-l1-1-7.dll",
-    "api-ms-win-core-processthreads-l1-1-8.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-2.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-3.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-4.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-5.dll",
-    "api-ms-win-downlevel-kernel32-l1-1-0.dll",
-    "api-ms-win-downlevel-kernel32-l2-1-0.dll",
-];
-/// The same for `GetCommandLineA` and `GetCommandLineW`.
-const COMMAND_LINE_APIS: [&str; 3] = [
-    "api-ms-win-core-processenvironment-l1-1-0.dll",
-    "api-ms-win-core-processenvironment-l1-2-0.dll",
-    "api-ms-win-downlevel-kernel32-l1-1-0.dll",
-];
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::MutexGuard;
 
 /// Size of `STARTUPINFOA` and `STARTUPINFOW` on x64, by the field order and
 /// types in processthreadsapi.h and natural alignment.
 const STARTUP_INFO_SIZE: usize = 104;
-/// The longest desktop or title, with its terminator: the longest command line
-/// `CreateProcess` documents, applied here as a bound.
+/// The UTF-16 unit limit of the `CreateProcessW` command line, including the
+/// terminating NUL. Xenora also uses it for the desktop and title.
 const MAX_STRING_UNITS: usize = 32_767;
 const SW_SHOWDEFAULT: u16 = 10;
 
@@ -207,13 +180,19 @@ impl Encoding {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StoredCommandLine {
+    start: u64,
+    argument_tail: u64,
+}
+
 /// Guest addresses of the strings already handed out, per [`Encoding`].
 #[derive(Default)]
 pub(super) struct StartupState {
     info: ProcessStartupInfo,
     /// Desktop and title. Null for a string that was not given.
     strings: [Option<(u64, u64)>; 2],
-    command_line: [Option<u64>; 2],
+    command_line: [Option<StoredCommandLine>; 2],
 }
 
 fn store(memory: &mut GuestMemory, bytes: &[u8]) -> Result<u64, MemoryError> {
@@ -222,19 +201,32 @@ fn store(memory: &mut GuestMemory, bytes: &[u8]) -> Result<u64, MemoryError> {
     Ok(address)
 }
 
+/// Check the string the guest would receive, including escaping and its NUL.
+pub(super) fn command_line_fits(arguments: &[&str]) -> bool {
+    let (line, _) = command_line(arguments);
+    line.encode_utf16().count() < MAX_STRING_UNITS
+}
+
 /// The command line whose documented C parse is `arguments`. The program name
 /// takes no backslash or quote rules, so a quote in it cannot be represented
-/// and is left out; a file name cannot hold one.
-fn command_line(arguments: &[String]) -> String {
+/// and is left out; a file name cannot hold one. The returned byte offset
+/// marks the WinMain argument tail, or the end of the line when it is empty.
+fn command_line(arguments: &[impl AsRef<str>]) -> (String, usize) {
     let Some((program, rest)) = arguments.split_first() else {
-        return String::new();
+        return (String::new(), 0);
     };
     let blank = |text: &str| text.is_empty() || text.contains([' ', '\t']);
-    let mut line: String = program.chars().filter(|unit| *unit != '"').collect();
+    let mut line: String = program
+        .as_ref()
+        .chars()
+        .filter(|unit| *unit != '"')
+        .collect();
     if blank(&line) {
         line = format!("\"{line}\"");
     }
+    let arguments_offset = line.len() + usize::from(!rest.is_empty());
     for argument in rest {
+        let argument = argument.as_ref();
         line.push(' ');
         if !blank(argument) && !argument.contains('"') {
             line.push_str(argument);
@@ -254,7 +246,7 @@ fn command_line(arguments: &[String]) -> String {
         line.extend(std::iter::repeat_n('\\', backslashes));
         line.push('"');
     }
-    line
+    (line, arguments_offset)
 }
 
 impl ServicesState {
@@ -284,76 +276,192 @@ impl ServicesState {
         // Nothing is allocated for a structure that cannot be written.
         memory.check_write(output, STARTUP_INFO_SIZE)?;
         let mut startup = self.startup();
-        let (desktop, title) = match startup.strings[encoding as usize] {
-            Some(strings) => strings,
-            None => {
-                let mut place = |text: &Option<String>| match text {
-                    Some(text) => store(memory, &encoding.bytes(text)),
-                    None => Ok(0),
-                };
-                let strings = (place(&startup.info.desktop)?, place(&startup.info.title)?);
-                startup.strings[encoding as usize] = Some(strings);
-                strings
+        let index = encoding as usize;
+        if let Some((desktop, title)) = startup.strings[index] {
+            return memory.write_bytes(output, &startup.info.image(desktop, title));
+        }
+        let mut place = |text: &Option<String>| match text {
+            Some(text) => store(memory, &encoding.bytes(text)),
+            None => Ok(0),
+        };
+        let desktop = place(&startup.info.desktop)?;
+        let title = match place(&startup.info.title) {
+            Ok(title) => title,
+            Err(error) => {
+                if desktop != 0 {
+                    memory.release_heap_allocation(PROCESS_HEAP, desktop);
+                }
+                return Err(error);
             }
         };
-        memory.write_bytes(output, &startup.info.image(desktop, title))
+        // Adding the strings does not change the output range already checked.
+        memory.write_bytes(output, &startup.info.image(desktop, title))?;
+        startup.strings[index] = Some((desktop, title));
+        Ok(())
     }
 
     fn get_command_line(
         &self,
         memory: &mut GuestMemory,
         encoding: Encoding,
-    ) -> Result<u64, MemoryError> {
+    ) -> Result<StoredCommandLine, MemoryError> {
         let mut startup = self.startup();
-        if let Some(address) = startup.command_line[encoding as usize] {
-            return Ok(address);
+        if let Some(cached) = startup.command_line[encoding as usize] {
+            return Ok(cached);
         }
-        let line = command_line(&self.crt_arguments().for_command_line());
+        let (line, arguments_offset) = command_line(&self.crt_arguments().for_command_line());
+        let offset = match encoding {
+            Encoding::Narrow => arguments_offset,
+            Encoding::Wide => line[..arguments_offset].encode_utf16().count() * 2,
+        };
         let address = store(memory, &encoding.bytes(&line))?;
-        startup.command_line[encoding as usize] = Some(address);
-        Ok(address)
+        let stored = StoredCommandLine {
+            start: address,
+            argument_tail: address + offset as u64,
+        };
+        startup.command_line[encoding as usize] = Some(stored);
+        Ok(stored)
     }
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (symbol, encoding) in [
-        ("GetStartupInfoA", Encoding::Narrow),
-        ("GetStartupInfoW", Encoding::Wide),
-    ] {
-        // It returns nothing and documents no failure, so a structure that
-        // cannot be written stops the guest.
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, _, memory| {
-            s.get_startup_info(memory, args.rcx, encoding)
-                .map(|()| 0)
-                .map_err(ExitReason::MemoryFault)
-        });
-        for api_set in STARTUP_APIS {
-            registry.alias(api_set, KERNEL32, symbol);
-        }
-        // Partial: no window, console or handle follows from it.
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    for (symbol, encoding) in [
-        ("GetCommandLineA", Encoding::Narrow),
-        ("GetCommandLineW", Encoding::Wide),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |_, _, memory| {
-            s.get_command_line(memory, encoding)
-                .map_err(ExitReason::MemoryFault)
-        });
-        for api_set in COMMAND_LINE_APIS {
-            registry.alias(api_set, KERNEL32, symbol);
-        }
-        // Partial: the process code page is always UTF-8.
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
+use crate::runtime::ServiceContext;
+
+// Catalog handlers — every form delegates to the startup-information state
+// the services state already owns.
+
+/// GetStartupInfoA: the narrow startup structure. It returns nothing and
+/// documents no failure, so a structure that cannot be written stops the
+/// guest.
+pub fn get_startup_info_a(context: &mut ServiceContext<'_>, output: u64) -> Result<(), ExitReason> {
+    context
+        .state
+        .get_startup_info(context.memory, output, Encoding::Narrow)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetStartupInfoW: the wide form.
+pub fn get_startup_info_w(context: &mut ServiceContext<'_>, output: u64) -> Result<(), ExitReason> {
+    context
+        .state
+        .get_startup_info(context.memory, output, Encoding::Wide)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetCommandLineA: the narrow command line. The process code page is
+/// always UTF-8.
+pub fn get_command_line_a(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Narrow)
+        .map(|line| line.start)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetCommandLineW: the wide form.
+pub fn get_command_line_w(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Wide)
+        .map(|line| line.start)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _get_narrow_winmain_command_line: the argument tail of the narrow
+/// command line, as the CRT's winmain startup consumes it.
+pub fn get_narrow_winmain(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Narrow)
+        .map(|line| line.argument_tail)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _get_wide_winmain_command_line: the wide form.
+pub fn get_wide_winmain(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Wide)
+        .map(|line| line.argument_tail)
+        .map_err(ExitReason::MemoryFault)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_startup_info_string_allocation_leaves_no_partial_result() {
+        use crate::memory::{DYNAMIC_BUDGET, MemoryPermissions};
+        use crate::services::MockClock;
+
+        const OUTPUT: u64 = 0x1000;
+        const RETRY_OUTPUT: u64 = OUTPUT + STARTUP_INFO_SIZE as u64;
+        let variants: [(Encoding, &[u8], &[u8]); 2] = [
+            (Encoding::Narrow, b"Desk\0", b"Window\0"),
+            (
+                Encoding::Wide,
+                b"D\0e\0s\0k\0\0\0",
+                b"W\0i\0n\0d\0o\0w\0\0\0",
+            ),
+        ];
+        for (encoding, desktop, title) in variants {
+            let state = ServicesState::new(Arc::new(MockClock::new(0)));
+            state
+                .set_startup_info(ProcessStartupInfo {
+                    desktop: Some("Desk".into()),
+                    title: Some("Window".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut memory = GuestMemory::new();
+            let sentinel = [0xA5; 2 * STARTUP_INFO_SIZE];
+            memory
+                .map_region_with_data(
+                    OUTPUT,
+                    sentinel.len(),
+                    MemoryPermissions::READ_WRITE,
+                    &sentinel,
+                )
+                .unwrap();
+
+            // Leave enough heap space for one string's page, but not both.
+            // Heap commits are page granular, so each string costs one page
+            // whatever its byte length is.
+            let pressure = memory
+                .map_heap_allocation(PROCESS_HEAP, DYNAMIC_BUDGET as usize - 4096)
+                .unwrap();
+            assert_eq!(
+                state.get_startup_info(&mut memory, OUTPUT, encoding),
+                Err(MemoryError::AllocationFailed)
+            );
+            let mut unchanged = [0; 2 * STARTUP_INFO_SIZE];
+            memory.read_bytes(OUTPUT, &mut unchanged).unwrap();
+            assert_eq!(unchanged, sentinel);
+            assert_eq!(state.startup().strings, [None, None]);
+            let remaining = memory
+                .map_heap_allocation(PROCESS_HEAP, desktop.len())
+                .expect("the failed call must leave the original heap capacity available");
+            assert!(memory.release_heap_allocation(PROCESS_HEAP, remaining));
+            assert!(memory.release_heap_allocation(PROCESS_HEAP, pressure));
+
+            state
+                .get_startup_info(&mut memory, OUTPUT, encoding)
+                .unwrap();
+            assert_eq!(memory.read_u32(OUTPUT).unwrap(), STARTUP_INFO_SIZE as u32);
+            let desktop_address = memory.read_u64(OUTPUT + 16).unwrap();
+            let title_address = memory.read_u64(OUTPUT + 24).unwrap();
+            for (address, expected) in [(desktop_address, desktop), (title_address, title)] {
+                let mut contents = vec![0; expected.len()];
+                memory.read_bytes(address, &mut contents).unwrap();
+                assert_eq!(contents, expected);
+            }
+            state
+                .get_startup_info(&mut memory, RETRY_OUTPUT, encoding)
+                .unwrap();
+            assert_eq!(memory.read_u64(RETRY_OUTPUT + 16).unwrap(), desktop_address);
+            assert_eq!(memory.read_u64(RETRY_OUTPUT + 24).unwrap(), title_address);
+        }
+    }
 
     #[test]
     fn every_documented_startup_flag_is_known_and_no_other() {

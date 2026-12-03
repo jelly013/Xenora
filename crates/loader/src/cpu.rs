@@ -10,6 +10,12 @@ use crate::x86_decode::{DecodeError, decode};
 use crate::x86_exec;
 use std::fmt;
 
+pub mod capabilities;
+pub mod x87_arithmetic;
+pub mod x87_conversion;
+pub mod x87_stack;
+pub mod xstate;
+
 /// 64-bit General Purpose Register identifiers in x86-64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Register {
@@ -87,9 +93,7 @@ impl Default for Mxcsr {
 
 /// x87 FPU control, status and tag words.
 ///
-/// FNINIT is the only instruction that writes them and nothing reads them yet.
-/// The x87 data registers and every other x87 instruction are not modelled.
-/// The host's floating-point state is never involved.
+/// The guest state is independent of the host floating-point environment.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X87State {
@@ -132,6 +136,21 @@ pub struct CpuState {
     /// Starts as FNINIT leaves it. The value an operating system gives a new
     /// thread is not modelled.
     pub x87: X87State,
+    /// Bits 255:128 of YMM0-YMM15. Legacy SSE instructions never change them.
+    pub ymm_high: [u128; 16],
+    /// While a repeated CMPS or SCAS is part-way through, its address and the
+    /// status flags it began with. A fault on a later element restores those
+    /// flags (Intel SDM Vol. 2B, REP/REPE/REPZ/REPNE/REPNZ). Each element is a
+    /// step of its own, so this is not architectural state. It is kept here so
+    /// that where a step budget splits a repeat cannot change its result.
+    pub repeat_flags: Option<(u64, RFlags)>,
+    /// Physical x87/MMX register order R0–R7, as little-endian binary80.
+    pub x87_st: [[u8; 10]; 8],
+    pub x87_fip: u64,
+    pub x87_fdp: u64,
+    pub x87_fop: u16,
+    pub x87_fcs: u16,
+    pub x87_fds: u16,
 }
 
 impl CpuState {
@@ -148,7 +167,46 @@ impl CpuState {
             mxcsr: Mxcsr::default(),
             df: false,
             x87: X87State::INIT,
+            ymm_high: [0; 16],
+            repeat_flags: None,
+            x87_st: [[0; 10]; 8],
+            x87_fip: 0,
+            x87_fdp: 0,
+            x87_fop: 0,
+            x87_fcs: 0,
+            x87_fds: 0,
         }
+    }
+
+    /// Scratch image for the checked extended-state model. CpuState remains
+    /// the authoritative live register bank for both execution engines.
+    pub(crate) fn extended_state(&self) -> xstate::ExtendedState {
+        xstate::ExtendedState {
+            x87: self.x87,
+            st: self.x87_st,
+            fip: self.x87_fip,
+            fdp: self.x87_fdp,
+            fop: self.x87_fop,
+            fcs: self.x87_fcs,
+            fds: self.x87_fds,
+            xmm: self.xmm,
+            ymm_high: self.ymm_high,
+            mxcsr: self.mxcsr,
+        }
+    }
+
+    /// Commit a fully validated scratch image without touching integer state.
+    pub(crate) fn restore_extended_state(&mut self, state: xstate::ExtendedState) {
+        self.x87 = state.x87;
+        self.x87_st = state.st;
+        self.x87_fip = state.fip;
+        self.x87_fdp = state.fdp;
+        self.x87_fop = state.fop;
+        self.x87_fcs = state.fcs;
+        self.x87_fds = state.fds;
+        self.xmm = state.xmm;
+        self.ymm_high = state.ymm_high;
+        self.mxcsr = state.mxcsr;
     }
 
     pub fn get(&self, reg: Register) -> u64 {
@@ -160,35 +218,37 @@ impl CpuState {
     }
 }
 
+/// CPUID leaf 1, EDX: the time-stamp counter and RDTSC.
+pub const CPUID_TSC: u32 = 1 << 4;
+/// CPUID leaf 1, EDX: CMPXCHG8B.
+pub const CPUID_CX8: u32 = 1 << 8;
 /// CPUID leaf 1, EDX: CMOVcc.
 pub const CPUID_CMOV: u32 = 1 << 15;
+/// CPUID leaf 1, ECX: CMPXCHG16B.
+pub const CPUID_CMPXCHG16B: u32 = 1 << 13;
+/// CPUID leaf 1, ECX: MOVBE big-endian memory loads and stores.
+pub const CPUID_MOVBE: u32 = 1 << 22;
 /// CPUID leaf 1, ECX: POPCNT.
 pub const CPUID_POPCNT: u32 = 1 << 23;
+/// CPUID leaf 7, EBX: BMI1.
+pub const CPUID_BMI1: u32 = 1 << 3;
+/// CPUID leaf 7, EBX: BMI2.
+pub const CPUID_BMI2: u32 = 1 << 8;
 /// CPUID leaf 0x8000_0001, ECX: LAHF and SAHF in 64-bit mode.
 pub const CPUID_LAHF_SAHF: u32 = 1;
 /// CPUID leaf 0x8000_0001, ECX: LZCNT.
 pub const CPUID_LZCNT: u32 = 1 << 5;
+/// CPUID leaf 0x8000_0001, EDX: RDTSCP and its IA32_TSC_AUX result.
+pub const CPUID_RDTSCP: u32 = 1 << 27;
 /// CPUID leaf 0x8000_0001, EDX: 64-bit mode.
 pub const CPUID_LONG_MODE: u32 = 1 << 29;
 
 /// What the guest's CPUID returns in EAX, EBX, ECX and EDX.
 ///
-/// The table is fixed and never reads the host. It names a synthetic
-/// processor, not an Intel or AMD product, and sets a feature bit only when
-/// every instruction of that feature is implemented. A leaf that is not
-/// listed returns zeros.
-pub fn cpuid(leaf: u32, _subleaf: u32) -> [u32; 4] {
-    let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
-    match leaf {
-        // Highest basic leaf, then "Xenora guest" in EBX, EDX, ECX.
-        0 => [1, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-        // No family, model or stepping: this is no shipped processor.
-        1 => [0, 0, CPUID_POPCNT, CPUID_CMOV],
-        // Highest extended leaf.
-        0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [0, 0, CPUID_LAHF_SAHF | CPUID_LZCNT, CPUID_LONG_MODE],
-        _ => [0; 4],
-    }
+/// The fixed guest profile is independent of host CPU features. Instruction
+/// execution uses the baseline profile; optional profiles are not selected here.
+pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+    capabilities::GuestCapabilities::baseline().cpuid(leaf, subleaf)
 }
 
 /// Termination reason for guest execution.
@@ -198,6 +258,9 @@ pub enum ExitReason {
     Syscall(u64),
     StepLimitExceeded,
     JitCacheExhausted,
+    /// A persistent DBT cache entry failed identity, integrity, source or
+    /// portability validation. It is never retried as a cold translation.
+    PersistentCacheRejected,
     MemoryFault(MemoryError),
     IllegalInstruction(u8),
     StackUnderflow,
@@ -218,9 +281,9 @@ pub enum ExitReason {
     GuestYield,
     /// The running guest thread ended itself.
     GuestThreadExited,
-    /// A raised exception reached the end of the stack with no handler
-    /// accepting it. Holds the exception code.
-    UnhandledException(u32),
+    /// Guest code returned to the sentinel the host placed under a TLS
+    /// callback or a thread's start routine. RIP is left on the sentinel.
+    CallbackReturned,
     /// Exception dispatch or unwinding stopped: malformed or unknown unwind
     /// data, an invalid handler disposition, a target frame that is not on
     /// the stack, or a request the dispatcher does not model.
@@ -234,6 +297,7 @@ impl fmt::Display for ExitReason {
             Self::Syscall(nr) => write!(f, "guest executed SYSCALL ({nr})"),
             Self::StepLimitExceeded => write!(f, "execution step budget exhausted"),
             Self::JitCacheExhausted => write!(f, "native JIT code cache exhausted"),
+            Self::PersistentCacheRejected => write!(f, "persistent DBT cache entry rejected"),
             Self::MemoryFault(e) => write!(f, "memory fault: {e}"),
             Self::IllegalInstruction(op) => write!(f, "illegal or unsupported opcode: 0x{op:02x}"),
             Self::StackUnderflow => write!(f, "stack underflow"),
@@ -241,7 +305,7 @@ impl fmt::Display for ExitReason {
             Self::GeneralProtection => write!(f, "guest general-protection fault"),
             Self::SimdException => write!(f, "guest SIMD floating-point exception"),
             Self::ProcessExit(status) => write!(f, "guest process exited with status {status}"),
-            Self::UnhandledException(code) => write!(f, "unhandled guest exception 0x{code:08x}"),
+            Self::CallbackReturned => write!(f, "guest callback returned to the host"),
             Self::InvalidUnwind => write!(f, "guest exception dispatch or unwind failed"),
             Self::ServiceAbiViolation => {
                 write!(f, "host service changed a nonvolatile guest register")

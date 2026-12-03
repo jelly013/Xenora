@@ -12,10 +12,11 @@ use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::services::ServicesState;
+use std::sync::Arc;
 
 /// What a service may use.
 pub struct ServiceContext<'a> {
-    pub state: &'a ServicesState,
+    pub state: &'a Arc<ServicesState>,
     pub teb: u64,
     pub memory: &'a mut GuestMemory,
 }
@@ -25,6 +26,11 @@ pub struct ServiceContext<'a> {
 pub struct OutPtr<const N: usize>(pub u64);
 
 impl<const N: usize> OutPtr<N> {
+    /// Check the entire output span for writes without changing guest memory.
+    pub fn check_write(self, memory: &GuestMemory) -> Result<(), MemoryError> {
+        memory.check_write(self.0, N)
+    }
+
     /// Checked, all-or-nothing store.
     pub fn store(self, memory: &mut GuestMemory, bytes: [u8; N]) -> Result<(), MemoryError> {
         memory.write_bytes(self.0, &bytes)

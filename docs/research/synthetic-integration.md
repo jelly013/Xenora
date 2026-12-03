@@ -11,8 +11,6 @@ in this checkout uses original fixtures and public specifications.
 | Project and audited snapshot | Type and observed evidence | Claimed-only behavior or provenance risk | Xenora work and original acceptance fixture | Priority and owner |
 | --- | --- | --- | --- | --- |
 | [Xenora `3133d8e`](https://github.com/ranveersoni98/Xenora/tree/3133d8e) | Native Rust guest and shader research. X1–X4 fixtures and gfx1030 compiler in tree. | GPL-3.0-or-later. Console execution unsupported. | Re-run the guest and translated compute fixtures on ARM64. | Immediate, integration |
-| [Leonida `3faac55`](https://github.com/ItsNotRexed/Leonida/tree/3faac55) | Windows PE mapping, service shims and Vulkan proxy tests. | GPL-3 family and Xenora no-port rule. Commercial boot absent in audit. | Original PE startup and GPU resource contracts. | Later, CPU and Metal |
-| [Project ReCity `cb4840b`](https://github.com/pixl27/ProjectReCity/tree/cb4840b) | Windows/Vulkan implementation and PE tests. | GPL-3, Leonida-derived. Separate retail proof absent. | Same synthetic startup coverage as Leonida, no parallel benchmark. | Later, CPU |
 | [Xbox2Windows `6de5738`](https://github.com/R0Y00/Xbox2Windows/tree/6de5738) | Static recompilation tests for imports, CPU startup, TLS and GPU output. See `tests/cpu/startup_exe.cpp`. | MIT at repository level. Full title startup unverified. | Build a source-authored PE guest and test exact service results. | Immediate, CPU |
 | [americas-recomp `9bf220e`](https://github.com/realdody/americas-recomp/tree/9bf220e) | Audited main root had a license file. | GPL-2.0. Other branches uninspected. | No fixture justified by audited tree. | Deferred, research |
 | [6stars `480d9a4`](https://github.com/meetox80/6stars/tree/480d9a4) | Swift/Metal renderer and sampler mapping in `Sources/SixStars`. | No verified root license. Guest CPU execution unverified. | Original translated shader, validated resource range and known readback. | Immediate, Metal |
@@ -27,10 +25,6 @@ in this checkout uses original fixtures and public specifications.
 | [SixNG `28c0129`](https://github.com/holdmysocks/SixNG/tree/28c0129) | Archive and asset tools, including `crates/sixng-core/src/gfx10.rs`. | GPL-3. Format-fixture provenance unreviewed. | Test original synthetic mip and tile addressing with independent offsets. | Immediate, textures |
 | [bcpack-rs `c51ec52`](https://github.com/Ahmet-Dedeler/bcpack-rs/tree/c51ec52) | rANS and BC1 code with `tests/roundtrip.rs`. | MIT OR Apache-2.0 at repository level. Table provenance unreviewed. | Public BC1 palette and malformed-block tests using original bytes. | Immediate, textures |
 | [ttpf-viewer `bafe9af`](https://github.com/paryzius/ttpf-viewer/tree/bafe9af) | Rust texture and panorama tooling. | MIT at repository level. No guest execution evidence. | Test strict original texture metadata bounds before considering public container contracts. | Later, textures |
-| [rpf9 `3d8d4fb`](https://github.com/zeozeozeo/rpf9/tree/3d8d4fb) | Rust archive-header and scanning library. | Unlicense at repository level. No guest execution evidence. | No archive fixture required for the current resource slice. | Deferred, textures |
-| [6to5m `786d8cb`](https://github.com/DesignWithTommy/6to5m/tree/786d8cb) | Rust dispatch and FiveM asset conversion. | GPL-3. Vendored material requires provenance review. | No process startup fixture justified. | Deferred, research |
-| [awesome-gta6-reverse-engineering `3936443`](https://github.com/Ahmet-Dedeler/awesome-gta6-reverse-engineering/tree/3936443) | Curated links. | CC0 index. Linked code and data have separate terms. | Discovery only. | Deferred, research |
-| [RageForge `733580d`](https://github.com/zsy-miao/RageForge/tree/733580d) | Windows .NET archive and texture tool. | LGPL-3.0-only. File-level provenance unreviewed. | Exercise original mip metadata bounds. | Later, textures |
 | [PercyScarlett `5903e0b`](https://github.com/rpatty-dev/PercyScarlett/tree/5903e0b) | Rust shims and synthetic PE test in `tests/e2e_bringup.rs`. | Custom non-commercial license despite the audited project description. Synthetic execution reported in README. | Compile and inspect a distinct original import fixture. | Immediate, CPU |
 | [FEX `727948a`](https://github.com/FEX-Emu/FEX/tree/727948a) | Linux x86-64-to-ARM64 translation, intermediate representation and JIT. | MIT at repository level. Different host ABI and memory model. | Preserve interpreter known answers before evaluating any native translation. | Later, CPU |
 | [silicon-rans](https://github.com/microsoft/silicon-rans) | Hardware rANS example and documentation. Audit did not pin a SHA. | MIT at repository level. Relevance to console textures unverified. | No codec fixture required for BC1 block decoding. | Deferred, textures |
@@ -39,16 +33,16 @@ in this checkout uses original fixtures and public specifications.
 
 ## Commercial startup gap
 
-- The [guest experiments](../../experiments/x1/README.md) cover bounded
+- The retired [X1 prototype](../testing/x1-retirement.md) covered bounded
   synthetic CPU execution, fixed-base executable loading, service dispatch,
   native compute and an offscreen render. See the [baseline acceptance
-  record](../testing/phase-02-baseline.md#track-b--guest-execution) for X1–X4.
-- The X6 fixture reads and writes mapped guest regions, exercises function
-  calls and returns, and checks output and the number of retired
-  instructions. The [X7 fixtures](../../tests/compat_fixtures/README.md)
-  exercise named imports in an independent compiler output. The positive
-  guest invoked both services and returned 36. The unresolved-import guest
-  failed before entry.
+  record](../testing/phase-02-baseline.md#track-b--guest-execution) for the
+  historical X1–X4 results.
+- The retired X6 prototype read and wrote mapped guest regions, exercised
+  function calls and returns, and checked output and the number of retired
+  instructions. Its [retirement record](../testing/x1-retirement.md) preserves
+  the historical X7 report: the positive guest invoked both named services and
+  returned 36, while the unresolved-import guest failed before entry.
 - Apple M5 readback provides class A evidence for the synthetic guest compute
   import, partial Wave32 arithmetic, and native BC1 texture reads. The
   source-compiled PE guest submits a writable range and one-shot descriptor,
@@ -56,14 +50,15 @@ in this checkout uses original fixtures and public specifications.
   Wave32 check covers inactive-lane preservation across 67 invocations.
   The BC1 test checks 61 texels using authored Metal Shading Language
   and the synthetic tiled layout. The layout has no validated console
-  equivalent. See the [guest compute gate](../../tests/compat_fixtures/verify-compute.sh)
-  and [compute and texture interfaces](../interfaces.md).
+  equivalent. The historical prototype record is in
+  [X1 retirement](../testing/x1-retirement.md); the current contracts are in
+  [compute and texture interfaces](../interfaces.md).
 - AMD's published RDNA 2 ISA and the public PE format provide class B
   evidence for their documented contracts. Console loader behavior, guest
   services, hardware queues, formats and memory initialization need their
   own sources and tests. [Xbox GPU evidence](../research/xbox-gpu.md) ·
   [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
-- GTA VI startup and execution remain unsupported. No authorized retail
+- Commercial game startup and execution remain unsupported. No authorized retail
   executable was loaded. Actual title imports, startup ordering, resource
   bindings and pipeline behavior remain unverified. Relocation, thread-local
   storage, process and thread services, dynamic shader execution and
@@ -77,8 +72,8 @@ test host. The local checks do not change release acceptance.
 
 | Check | Result |
 | --- | --- |
-| `cargo run --locked --manifest-path experiments/x1/Cargo.toml --target aarch64-apple-darwin -- x6` | Exit 0. Stored 0, 2, 4, 6 and retired 12, 16, 20, 24 instructions. LLVM disassembly and a separate control-flow trace agreed. |
-| `tests/compat_fixtures/verify.sh` | The positive guest passed `[4, 10, 22]` through both services and returned 36. The unresolved-import case returned host exit 1 and produced no guest output. |
+| Historical X6 prototype run, preserved in [X1 retirement](../testing/x1-retirement.md) | Exit 0. Stored 0, 2, 4, 6 and retired 12, 16, 20, 24 instructions. LLVM disassembly and a separate control-flow trace agreed. |
+| Historical X7 prototype verification, preserved in [X1 retirement](../testing/x1-retirement.md) | The positive guest passed `[4, 10, 22]` through both services and returned 36. The unresolved-import case returned host exit 1 and produced no guest output. |
 | `scripts/test-gpu.sh` | Exit 0. Fourteen tests passed, including the translated XOR shader and nine invalid views checked in a single test. |
 | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-semantic-review wave32_masked_ashr_native_metal_known_answers -- --ignored --nocapture` | Exit 0. The translated Wave32 control-flow fixture matched native readback. |
 | `cargo test --locked --workspace` | Exit 0. Includes five CPU-only tiled texture and BC1 tests. |

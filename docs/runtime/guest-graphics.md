@@ -35,15 +35,24 @@ handle of a destroyed object never resolves to a new object that reuses its
 slot. Zero is not a valid handle. The guest passes a handle back exactly as it
 received it; a handle is never a host pointer.
 
+Creation exports that return an object handle require a non-null pointer to
+eight writable guest bytes. They return `E_INVALIDARG` for an invalid output
+before creating the object.
+
 | Export | Arguments (Win64 order) | Effect |
 | --- | --- | --- |
 | `XenoraCreateDevice` | `ppDevice` | Creates a device and writes its handle to `*ppDevice`. |
 | `XenoraCreateCommandQueue` | `device`, `listType`, `ppQueue` | Creates a command queue. `listType` must be `0` (direct). |
+| `XenoraCreateFence` | `device`, `initialValue`, `ppFence` | Creates a device-owned timeline fence at a `u64` value and writes its handle to `*ppFence`. |
+| `XenoraQueueSignal` | `queue`, `fence`, `value` | Signals the fence after earlier work and waits on that queue. |
+| `XenoraQueueWait` | `queue`, `fence`, `value` | Records a dependency for the next execute or signal on the queue. |
+| `XenoraGetFenceCompletedValue` | `fence`, `pValue` | Writes the completed `u64` value to eight writable guest bytes at `pValue`. |
+| `XenoraDestroyFence` | `fence` | Destroys a fence once all applicable queue waits have been consumed. |
 | `XenoraCreateCommandAllocator` | `device`, `listType`, `ppAllocator` | Creates a command allocator. `listType` must be `0`. |
 | `XenoraCreateCommandList` | `device`, `allocator`, `listType`, `ppList` | Creates a recording command list. `listType` must be `0`. |
 | `XenoraCreateBuffer` | `device`, `guestAddr`, `byteLength`, `ppResource` | Creates a buffer whose contents are the `byteLength` guest bytes at `guestAddr`. |
 | `XenoraCreateRenderTarget` | `device`, `width`, `height`, `ppResource` | Creates an `R8G8B8A8_UNORM` two-dimensional render target. |
-| `XenoraCreateTexture2D` | `device`, `width`, `height`, `format`, `guestAddr`, `ppResource` | Creates an `R8G8B8A8_UNORM` two-dimensional texture whose pixels are the guest bytes at `guestAddr`. `guestAddr` may be `0` for a texture with no guest backing. |
+| `XenoraCreateTexture2D` | `device`, `width`, `height`, `format`, `guestAddr`, `ppResource` | Creates a single-level 2D texture from tightly packed `R8G8B8A8_UNORM` texels (28) or `BC1_UNORM` blocks (71) at `guestAddr`. `guestAddr` may be `0` for a texture with no guest backing. |
 | `XenoraSetVertexBuffer` | `list`, `slot`, `resource`, `offset`, `stride` | Binds a vertex buffer at `slot`, which must be `0`. `stride` is the size of one vertex record in bytes and must be at least 16. |
 | `XenoraSetIndexBuffer` | `list`, `resource`, `offset`, `dxgiFormat` | Binds an index buffer. `dxgiFormat` is `57` (`R16_UINT`) or `42` (`R32_UINT`). |
 | `XenoraSetRenderTarget` | `list`, `resource`, `clearColor` | Binds the colour target and the clear colour. `resource` may be `0` for no target. `clearColor` is packed `R | G<<8 | B<<16 | A<<24`. |
@@ -52,12 +61,14 @@ received it; a handle is never a host pointer.
 | `XenoraDrawIndexed` | `list`, `indexCount`, `instanceCount`, `startIndexBase` | Records an indexed draw. `startIndexBase` packs `startIndex` in the low 32 bits and a sign-extended 16-bit `baseVertex` in the high 32 bits. |
 | `XenoraCloseCommandList` | `list` | Ends recording so the list can be executed. |
 | `XenoraExecuteCommandLists` | `queue`, `list` | Executes a closed list. The rendered pixels are written into the bound render target. |
-| `XenoraReadbackResource` | `resource`, `guestAddr`, `byteLength` | Copies `byteLength` bytes of a resource into guest memory at `guestAddr`. |
+| `XenoraReadbackResource` | `resource`, `guestAddr`, `byteLength` | Copies exactly `byteLength` bytes from the start of a resource into guest memory at `guestAddr`. A zero length, a length beyond the resource, or an unwritable output span returns `E_INVALIDARG` without writing bytes. |
 | `XenoraGetLastFrameInfo` | `ppInfo` | Writes four `u32`s: backend, width, height, draw count. |
 | `XenoraCreateDescriptorHeap` | `device`, `heapType`, `numDescriptors`, `ppHeap` | Creates a descriptor heap. `heapType` is `0` (`CBV_SRV_UAV`) or `1` (`SAMPLER`). |
 | `XenoraCreateShaderResourceView` | `device`, `heap`, `slot`, `resource`, `format` | Writes a shader resource view over `resource` into the heap slot. The format must equal the resource's. |
-| `XenoraCreateSampler` | `device`, `heap`, `slot`, `filter`, `addressU`, `addressV`, `addressW` | Writes a sampler into the heap slot. The filter must be `0` (point) and every address mode must be the clamp mode. |
+| `XenoraCreateSampler` | `device`, `heap`, `slot`, `filter`, `addressU`, `addressV`, `addressW` | Writes a sampler into the heap slot. The filter must be `0` (point). U and V each accept clamp (`1` or `3`), mirror (`2`), or mirror-once (`5`); W must be clamp. |
+| `XenoraCreateSamplerFromDesc` | `device`, `heap`, `slot`, `guestDesc` | Reads one aligned 52-byte `D3D12_SAMPLER_DESC` from guest memory. Unlike the legacy call, U/V value `1` means wrap; border (`4`) uses the supplied colour. |
 | `XenoraCreateRootSignature` | `device`, `srvParameter`, `samplerParameter`, `ppRootSignature` | Creates a root signature with exactly two pixel-stage descriptor tables: one for the shader resource view at root parameter index `srvParameter` and one for the sampler at `samplerParameter`. The two indices must differ. |
+| `XenoraCreateRootSignatureRts0` | `device`, `payloadAddress`, `payloadBytes`, `ppRootSignature` | Creates a root signature by decoding a standalone RTS0 payload from guest memory. The payload address must be 4-byte aligned and the length must be a nonzero whole-DWORD length of at most 64 KiB. The runtime requires an unambiguous pixel-visible SRV binding for `t0` and sampler binding for `s0` in register space 0. Descriptor tables may use bounded multi-descriptor SRV or sampler ranges, explicit offsets or `APPEND`, and unused tables for other stages; every range must fit the 64-descriptor heap bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags are rejected rather than ignored. |
 | `XenoraSetDescriptorHeaps` | `list`, `srvHeap`, `samplerHeap` | Binds at most one heap of each type. A heap of `0` means no heap of that type. |
 | `XenoraSetGraphicsRootSignature` | `list`, `rootSignature` | Binds the root signature. |
 | `XenoraSetGraphicsRootDescriptorTable` | `list`, `rootParameterIndex`, `heap`, `slot` | Binds the descriptor table for one root parameter. |
@@ -71,6 +82,21 @@ received it; a handle is never a host pointer.
 `0` for the deterministic software reference rasteriser and `1` for native
 Metal. A guest that reports the wrong backend has not run on the GPU, and the
 integration test checks this value rather than assuming it.
+
+## Timeline fences
+
+The queue and fence must belong to the same device. `XenoraQueueWait` records
+the dependency and returns immediately. The next execute or signal applies it.
+If its producer has yet to submit a sufficient signal, that operation returns
+`HRESULT_FROM_WIN32(ERROR_TIMEOUT)` (`0x800705B4`). The queue retains the wait so
+the guest can submit the producer signal and retry. Signals can repeat their
+current value or increase it. Decreasing signals and `UINT64_MAX` are invalid.
+The runtime allows 16 live fences and eight distinct pending fences per queue.
+
+A native graphics context uses its configured Metal shared-event factory. The
+software reference applies the same ordering with an in-memory timeline.
+A device with a live fence, or a fence with a pending queue wait, cannot be
+destroyed. Those refusals return `E_ACCESSDENIED`.
 
 ## Resource lifetime
 
@@ -90,10 +116,11 @@ Each refusal is an explicit error, not a silent success and not a use-after-free
 
 ## Vertex layout
 
-A vertex record is `stride` bytes. A flat draw reads three consecutive `float4`
-positions from the bound offset and ignores the stride, so a flat guest may
-bind 16-byte records. A textured draw reads a `float4` texture coordinate after
-each position and therefore needs a stride of at least 32 bytes.
+A vertex record is `stride` bytes. A flat draw is a triangle list: it starts at
+the start vertex, reads a `float4` position per vertex at the bound stride and
+draws every complete triangle, so a flat guest may bind 16-byte records. A
+textured draw reads a `float4` texture coordinate after each position and
+therefore needs a stride of at least 32 bytes.
 
 ## Textured draws
 
@@ -104,8 +131,9 @@ A guest that wants a sampled texture binds it in the usual order:
 2. Create a `CBV_SRV_UAV` descriptor heap and a `SAMPLER` descriptor heap.
 3. Create a shader resource view over the texture in a slot of the first heap,
    and a sampler in a slot of the second.
-4. Create a root signature whose two descriptor tables hold the view and the
-   sampler.
+4. Create a root signature whose descriptor tables can resolve the view at
+   `t0` and the sampler at `s0`; the legacy positional helper creates exactly
+   those two tables, while RTS0 may add bounded ranges and unused tables.
 5. Record `XenoraSetDescriptorHeaps`, `XenoraSetGraphicsRootSignature` and one
    `XenoraSetGraphicsRootDescriptorTable` per root parameter, then the
    viewport, the render target, the vertex buffer and the draw.
@@ -137,17 +165,24 @@ reference rasteriser remains the default on hosts without a GPU.
 
 ## Limits
 
-- One triangle per draw, one instance, no primitive restart.
+- No primitive restart. A flat draw is a triangle list with a discarded
+  trailing partial triangle. Any positive instance count draws the image of
+  one instance, and zero instances draw nothing. The guest service uses start
+  instance zero. Textured non-indexed and indexed draws accept one
+  instance of a triangle list, discarding a trailing partial triangle.
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
-- Render targets and textures are `R8G8B8A8_UNORM`, at most 64 by 64.
-- The sampler is point filtering with clamp addressing; that is the only
-  supported state.
+- Render targets remain `R8G8B8A8_UNORM`. Sampled textures can also use `BC1_UNORM`, with both dimensions divisible by four. Both targets and textures are limited to 64 by 64 texels.
+- The 2D point sampler supports clamp, mirror and mirror-once. Value `1` retains its legacy guest meaning of clamp, not wrap. The descriptor entry point additionally supports wrap and border on U/V; W remains clamp. It requires point filtering, zero bias and minimum LOD, finite nonnegative maximum LOD, anisotropy 1 and comparison NEVER. Border colours are transparent black, opaque black and opaque white.
 - Descriptor heaps, shader resource views, samplers and root signatures are
-  reachable, but constant buffers, upload or readback heaps, render target
-  views and depth views are not.
-- Execution is synchronous. There is no guest-visible fence or queue
-  overlap yet.
+  reachable. Root signatures can be built either through the legacy positional
+  helper or a validated standalone RTS0 payload. The executable contract still
+  samples only pixel-stage `t0` and `s0`, but RTS0 tables may contain bounded
+  multi-descriptor SRV/sampler ranges, offsets and unused tables. Root
+  constants, root CBVs, CBV/UAV ranges, upload or readback heaps, render
+  target views and depth views are not reachable.
+- Draw execution and readback are synchronous. Fences order work across guest
+  queues.
 - The `x86_64` guest architecture is decoded by Xenora; the guest is not an
   Xbox title and no console behaviour is established here.
 
@@ -176,4 +211,10 @@ and exercised by
 cargo test --locked -p xenora-loader --test guest_textured_path -- --nocapture
 ```
 
-The native Metal variants need a GPU and are run by `scripts/test-gpu.sh`.
+`scripts/test-gpu.sh` runs the native Metal variants of the geometry and texture tests.
+
+The two-queue fence workload is
+[`fixtures/pe/guest-fence.c`](../../fixtures/pe/guest-fence.c). Rebuild or compare
+the checked-in PE with `fixtures/pe/build-guest-fence.sh --check`. Run the software
+reference test with `cargo test --locked -p xenora-loader --test guest_graphics_fences`.
+Add `--features gpu-tests` for the native shared-event test on Apple Silicon.

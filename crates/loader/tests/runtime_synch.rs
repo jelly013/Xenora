@@ -15,12 +15,14 @@ mod support;
 
 use support::*;
 use xenora_loader::cpu::ExitReason;
+use xenora_loader::memory::MemoryPermissions;
 
 const KERNEL32: &str = "kernel32.dll";
 const SYNCH: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
 const SLIST: &str = "api-ms-win-core-interlocked-l1-1-0.dll";
 const THREADS: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
+const THREADS_8: &str = "api-ms-win-core-processthreads-l1-1-8.dll";
 const FIBERS: &str = "api-ms-win-core-fibers-l1-1-0.dll";
 
 const IMPORTS: &[(&str, &str)] = &[
@@ -652,6 +654,59 @@ fn slists_push_and_pop_in_lifo_order_using_the_x64_header_layout() {
 }
 
 #[test]
+fn tls_get_value2_preserves_each_threads_last_error() {
+    const fn imports(module: &'static str) -> [(&'static str, &'static str); 7] {
+        [
+            (module, "TlsGetValue2"),
+            (KERNEL32, "TlsAlloc"),
+            (KERNEL32, "TlsSetValue"),
+            (KERNEL32, "TlsFree"),
+            (KERNEL32, "TlsGetValue"),
+            (KERNEL32, "SetLastError"),
+            (KERNEL32, "GetLastError"),
+        ]
+    }
+    const TABLES: [&[(&str, &str)]; 2] = [&imports(KERNEL32), &imports(THREADS_8)];
+
+    for imports in TABLES {
+        let mut guest = Guest::new(imports, &[]);
+        let index = guest.call("TlsAlloc", &[]);
+        assert!(index < 1088);
+        guest.on(THREAD_A).call("SetLastError", &[17]);
+        guest.on(THREAD_B).call("SetLastError", &[29]);
+
+        assert_eq!(guest.on(THREAD_B).call("TlsGetValue2", &[index]), 0);
+        assert_eq!(guest.error(), 29);
+        assert_eq!(guest.on(THREAD_A).call("TlsSetValue", &[index, 0xABC0]), 1);
+        assert_eq!(guest.on(THREAD_B).call("TlsSetValue", &[index, 0xDEF0]), 1);
+        assert_eq!(guest.on(THREAD_A).call("TlsGetValue2", &[index]), 0xABC0);
+        assert_eq!(guest.error(), 17);
+        assert_eq!(guest.on(THREAD_B).call("TlsGetValue2", &[index]), 0xDEF0);
+        assert_eq!(guest.error(), 29);
+
+        for missing in [index + 1, 1088, u64::from(u32::MAX)] {
+            assert_eq!(guest.call("TlsGetValue2", &[missing]), 0);
+            assert_eq!(guest.error(), 29);
+        }
+        assert_eq!(guest.call("TlsSetValue", &[index, 0]), 1);
+        assert_eq!(guest.call("TlsGetValue2", &[index]), 0);
+        assert_eq!(guest.error(), 29);
+        assert_eq!(guest.call("TlsFree", &[index]), 1);
+        assert_eq!(guest.on(THREAD_A).call("TlsGetValue2", &[index]), 0);
+        assert_eq!(guest.error(), 17);
+
+        assert_eq!(guest.call("TlsAlloc", &[]), index);
+        assert_eq!(guest.on(THREAD_A).call("TlsGetValue2", &[index]), 0);
+        assert_eq!(guest.error(), 17);
+        assert_eq!(guest.on(THREAD_B).call("TlsGetValue2", &[index]), 0);
+        assert_eq!(guest.error(), 29);
+        assert_eq!(guest.call("TlsGetValue", &[index]), 0);
+        assert_eq!(guest.error(), 0);
+        assert_eq!(guest.on(THREAD_A).error(), 17);
+    }
+}
+
+#[test]
 fn tls_and_fls_values_are_per_thread_and_cleared_on_reallocation() {
     let mut guest = new_guest();
     let index = guest.call("TlsAlloc", &[]);
@@ -781,6 +836,41 @@ fn qsort_orders_elements_with_a_guest_comparator() {
         ExitReason::MemoryFault(_)
     ));
     assert_eq!(guest.fails("qsort", &[array, 4, 4, 0]), RUNTIME_LIMIT);
+}
+
+#[test]
+fn qsort_merges_reversed_runs_with_bounded_comparisons_and_stable_ties() {
+    const RECORDS: usize = 1024;
+    const ARRAY: u64 = 0x4000_0000;
+    let mut guest = new_guest();
+    guest
+        .memory
+        .map_region(ARRAY, RECORDS * 8, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    // Two reverse-ordered key groups. Tags distinguish every record, so
+    // preserving the order inside each group is independently observable.
+    for tag in 0..RECORDS {
+        let key = i32::from(tag < RECORDS / 2);
+        write_i32s(&mut guest, ARRAY + 8 * tag as u64, &[key, tag as i32]);
+    }
+
+    guest.call(
+        "qsort_s",
+        &[ARRAY, RECORDS as u64, 8, routine(COMPARE_COUNTING), COUNTER],
+    );
+
+    let sorted = read_i32s(&guest, ARRAY, RECORDS * 2);
+    let (records, remainder) = sorted.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for (index, record) in records.iter().enumerate() {
+        let key = i32::from(index >= RECORDS / 2);
+        let original_tag = (index + RECORDS / 2) % RECORDS;
+        assert_eq!(*record, [key, original_tag as i32]);
+    }
+    // Each pair of runs here exhausts one run in exactly half as many
+    // comparisons as there are records. There are ten merge passes.
+    let calls = guest.u64_at(COUNTER);
+    assert!(calls <= 5 * RECORDS as u64, "{calls} comparisons");
 }
 
 #[test]

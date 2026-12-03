@@ -4,12 +4,13 @@
 // drives the D3D12-style guest graphics command path with a texture bound.
 //
 // It creates a device, a command queue, a command allocator and a command
-// list, uploads a 2 by 2 R8G8B8A8 texture and a vertex buffer out of guest
+// list, uploads a 2 by 2 R8G8B8A8 texture (one 4 by 4 block for BC1) and a vertex buffer out of guest
 // memory, creates a shader-resource-view heap, a sampler heap, a shader
 // resource view, a sampler and a root signature, records a textured draw,
 // executes it, reads the rendered framebuffer back into guest memory, asks
 // the runtime which backend produced the frame, and destroys everything in
-// the reverse order of creation.
+// the reverse order of creation. In the indexed variants it binds a guest
+// index buffer and selects a nonsequential triangle with a different sample.
 //
 // Every outside function is imported by name from xenora_graphics.dll or
 // kernel32.dll; the prototypes below follow the public interface described in
@@ -31,6 +32,8 @@
 // Exit status:
 //   0   every check passed
 //   1..6  the number of the check that failed
+//   7   the CLI variant could not export its guest framebuffer
+//   8   an invalid sampler descriptor did not return E_INVALIDARG
 //
 // Build with tests/compat_fixtures/build-guest-textured.sh.
 
@@ -38,6 +41,28 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 
 #define IMPORT __declspec(dllimport)
+
+#ifdef GATE_BC1_EXPORT
+#define GATE_BC1
+#define FRAME_EXPORT_PATH "C:\\bc1-frame.rgba"
+#elif defined(GATE_DESC_EXPORT)
+#define FRAME_EXPORT_PATH "C:\\desc-frame.rgba"
+#elif defined(GATE_MIRROR_EXPORT)
+#define FRAME_EXPORT_PATH "C:\\mirror-frame.rgba"
+#endif
+
+#ifdef FRAME_EXPORT_PATH
+IMPORT u64 CreateFileA(const char *, u32, u32, void *, u32, u32, u64);
+IMPORT int WriteFile(u64, const void *, u32, u32 *, void *);
+IMPORT int CloseHandle(u64);
+#endif
+
+#ifdef GATE_DESC_EXPORT
+// Win64 D3D12_SAMPLER_DESC field order: POINT, WRAP/BORDER/CLAMP,
+// zero bias, anisotropy 1, NEVER, white border and mip range [0,1].
+static const u32 sampler_desc[13] = {0,1,4,3,0,1,1,0x3f800000,0x3f800000,0x3f800000,0x3f800000,0,0x3f800000};
+IMPORT int XenoraCreateSamplerFromDesc(u64 device,u64 heap,u32 slot,const u32 *desc);
+#endif
 
 // xenora_graphics.dll. Every export returns an HRESULT: 0 is S_OK.
 IMPORT int XenoraCreateDevice(u64 *ppDevice);
@@ -62,6 +87,8 @@ IMPORT int XenoraSetVertexBuffer(u64 list, u32 slot, u64 resource, u64 offset, u
 IMPORT int XenoraSetRenderTarget(u64 list, u64 resource, u32 clearColor);
 IMPORT int XenoraSetViewport(u64 list, u32 width, u32 height);
 IMPORT int XenoraDraw(u64 list, u32 vertexCount, u32 instanceCount, u32 startVertex);
+IMPORT int XenoraSetIndexBuffer(u64 list, u64 resource, u64 offset, u32 format);
+IMPORT int XenoraDrawIndexed(u64 list, u32 indexCount, u32 instanceCount, u64 startIndexBase);
 IMPORT int XenoraCloseCommandList(u64 list);
 IMPORT int XenoraExecuteCommandLists(u64 queue, u64 list);
 IMPORT int XenoraReadbackResource(u64 resource, u64 guestAddr, u64 byteLength);
@@ -91,16 +118,21 @@ IMPORT void XenoraNoSuchService(void);
 #define FRAME_HEIGHT 8
 #define FRAME_BYTES (FRAME_WIDTH * FRAME_HEIGHT * 4)
 
-// The texture: 2 by 2 R8G8B8A8, row major.
 // The stride of one vertex record: a float4 position followed by a float4
 // texture coordinate.
 #define VERTEX_STRIDE_TEXTURED 32
+#ifdef GATE_BC1
+#define TEXTURE_WIDTH 4
+#define TEXTURE_HEIGHT 4
+#define TEXTURE_BYTES 8
+#define TEXTURE_FORMAT 71 /* DXGI_FORMAT_BC1_UNORM */
+#else
 #define TEXTURE_WIDTH 2
 #define TEXTURE_HEIGHT 2
 #define TEXTURE_BYTES (TEXTURE_WIDTH * TEXTURE_HEIGHT * 4)
 
-// The texture format the service calls R8G8B8A8_UNORM.
 #define TEXTURE_FORMAT 28
+#endif
 
 // The descriptor heap types: one heap for shader resource views, one for
 // samplers. Each holds a single descriptor.
@@ -110,9 +142,16 @@ IMPORT void XenoraNoSuchService(void);
 // The sampler filter and address modes. Point sampling keeps the sampled
 // colour exactly one of the two texture columns. The filter is
 // D3D12_FILTER_MIN_MAG_MIP_POINT and the address mode is
-// D3D12_TEXTURE_ADDRESS_MODE_CLAMP, the only pair the runtime accepts.
+// D3D12_TEXTURE_ADDRESS_MODE_CLAMP except in the mirror export variant.
 #define SAMPLER_FILTER_POINT 0
 #define SAMPLER_ADDRESS_CLAMP 3
+#ifdef GATE_MIRROR_EXPORT
+#define SAMPLE_U 2 /* MIRROR */
+#define SAMPLE_V 5 /* MIRROR_ONCE */
+#else
+#define SAMPLE_U SAMPLER_ADDRESS_CLAMP
+#define SAMPLE_V SAMPLER_ADDRESS_CLAMP
+#endif
 
 // The root parameter indices of the two descriptor tables.
 #define ROOT_SRV 0
@@ -122,7 +161,6 @@ IMPORT void XenoraNoSuchService(void);
 // the vertex stride is 32 bytes.
 #define VERTEX_COUNT 3
 #define VERTEX_FLOATS 8
-#define VERTEX_BYTES (VERTEX_COUNT * VERTEX_FLOATS * 4)
 
 // The compiler refers to this when a program uses floating point. The vertex
 // and texture data are the only floats in the program and they are plain data.
@@ -154,6 +192,14 @@ struct guest_textured_result {
 __declspec(allocate(".gate")) struct guest_textured_result guest_textured_result = {
     0x67727478u, 0, 0, 0, 0, 0, 0, 0};
 
+#ifdef GATE_BC1
+// One little-endian BC1 block. Endpoints are red and green. Only texel
+// (1,2), sampled at UV (0.25,0.5), selects the green endpoint.
+static unsigned char texture_pixels[TEXTURE_BYTES] = {0x00,0xf8,0xe0,0x07,0,0,4,0};
+#elif defined(GATE_MIRROR_EXPORT) || defined(GATE_DESC_EXPORT)
+// Distinct red bytes identify both row and column after addressing.
+static unsigned char texture_pixels[TEXTURE_BYTES] = {10,0,0,255, 20,0,0,255, 30,0,0,255, 40,0,0,255};
+#else
 // The texture pixels: column 0 is red, column 1 is blue, and both rows of a
 // column hold the same colour so that the sampled result does not depend on
 // which row the sampler picks.
@@ -163,14 +209,49 @@ static unsigned char texture_pixels[TEXTURE_BYTES] = {
     255, 0, 0, 255,   /* row 1, column 0: red */
     0, 0, 255, 255,   /* row 1, column 1: blue */
 };
+#endif
 
-// The full-screen triangle. Every vertex carries the same texture coordinate,
-// so every pixel samples column 0 of the texture, which is red.
-static float scene[3][VERTEX_FLOATS] = {
+// Sequential draws use a red full-screen triangle. In the indexed variants
+// those first three records form a degenerate triangle, so even an indexed
+// UV fetch cannot produce a blue frame when positions are fetched in order.
+static float scene[][VERTEX_FLOATS] = {
+#if defined(GATE_DESC_EXPORT)
+    // U spans 2..4; V runs from -0.5 at the top to 1.5 at the bottom.
+    {-1.0f,-1.0f,0.5f,1.0f, 2.0f,1.5f,0.0f,0.0f},
+    { 3.0f,-1.0f,0.5f,1.0f, 6.0f,1.5f,0.0f,0.0f},
+    {-1.0f, 3.0f,0.5f,1.0f, 2.0f,-2.5f,0.0f,0.0f},
+#elif defined(GATE_MIRROR_EXPORT)
+    // Across the viewport U runs 2..4; from top to bottom V runs -2..0.
+    {-1.0f,-1.0f,0.5f,1.0f, 2.0f,0.0f,0.0f,0.0f},
+    { 3.0f,-1.0f,0.5f,1.0f, 6.0f,0.0f,0.0f,0.0f},
+    {-1.0f, 3.0f,0.5f,1.0f, 2.0f,-4.0f,0.0f,0.0f},
+#elif defined(GATE_INDEX16) || defined(GATE_INDEX32)
+    {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+    {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+    {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+    // The resolved indices 7, 3, 5 cover the screen and sample column 1.
+    {-1.0f, -1.0f, 0.5f, 1.0f, 0.75f, 0.5f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+    {3.0f, -1.0f, 0.5f, 1.0f, 0.75f, 0.5f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+    {-1.0f, 3.0f, 0.5f, 1.0f, 0.75f, 0.5f, 0.0f, 0.0f},
+#else
     {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
     {3.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
     {-1.0f, 3.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
+#endif
 };
+
+// A byte offset skips the first index and start index 1 skips the second.
+#if defined(GATE_INDEX16)
+static unsigned short indices[] = {0, 0, 8, 4, 6};
+#define INDEX_FORMAT 57
+#define BASE_VERTEX (-1)
+#elif defined(GATE_INDEX32)
+static u32 indices[] = {0, 0, 6, 2, 4};
+#define INDEX_FORMAT 42
+#define BASE_VERTEX 1
+#endif
 
 // The raw frame bytes, read back from the render target.
 static unsigned char frame_bytes[FRAME_BYTES];
@@ -246,7 +327,12 @@ static u32 run(void) {
         XenoraCreateTexture2D(device_handle, TEXTURE_WIDTH, TEXTURE_HEIGHT, TEXTURE_FORMAT,
                               (u64)texture_pixels, &outcome.texture);
     outcome.create_buffer =
-        XenoraCreateBuffer(device_handle, (u64)&scene[0][0], VERTEX_BYTES, &outcome.vertex_buffer);
+        XenoraCreateBuffer(device_handle, (u64)scene, sizeof scene, &outcome.vertex_buffer);
+#if defined(INDEX_FORMAT)
+    u64 index_buffer = 0;
+    int create_index_buffer =
+        XenoraCreateBuffer(device_handle, (u64)indices, sizeof indices, &index_buffer);
+#endif
     outcome.create_render_target =
         XenoraCreateRenderTarget(device_handle, FRAME_WIDTH, FRAME_HEIGHT, &outcome.render_target);
 
@@ -259,9 +345,19 @@ static u32 run(void) {
     outcome.create_srv =
         XenoraCreateShaderResourceView(device_handle, outcome.srv_heap, 0, outcome.texture,
                                        TEXTURE_FORMAT);
+#ifdef GATE_DESC_EXPORT
+    outcome.create_sampler = XenoraCreateSamplerFromDesc(device_handle, outcome.sampler_heap, 0,
+                                                        sampler_desc);
+    // A refused replacement may not erase the sampler that the draw will use.
+    static const u32 unsupported_filter[13] = {0x15,3,3,3,0,1,1,0,0,0,0,0,0};
+    if ((u32)XenoraCreateSamplerFromDesc(device_handle, outcome.sampler_heap, 0,
+                                        unsupported_filter) != 0x80070057u)
+        return 8;
+#else
     outcome.create_sampler =
         XenoraCreateSampler(device_handle, outcome.sampler_heap, 0, SAMPLER_FILTER_POINT,
-                            SAMPLER_ADDRESS_CLAMP, SAMPLER_ADDRESS_CLAMP, SAMPLER_ADDRESS_CLAMP);
+                            SAMPLE_U, SAMPLE_V, SAMPLER_ADDRESS_CLAMP);
+#endif
     outcome.create_root_signature =
         XenoraCreateRootSignature(device_handle, ROOT_SRV, ROOT_SAMPLER, &outcome.root_signature);
 
@@ -279,7 +375,14 @@ static u32 run(void) {
     outcome.set_viewport = XenoraSetViewport(outcome.list, FRAME_WIDTH, FRAME_HEIGHT);
     outcome.set_vertex_buffer = XenoraSetVertexBuffer(outcome.list, 0, outcome.vertex_buffer, 0,
                                                       VERTEX_STRIDE_TEXTURED);
+#if defined(INDEX_FORMAT)
+    int set_index_buffer =
+        XenoraSetIndexBuffer(outcome.list, index_buffer, sizeof indices[0], INDEX_FORMAT);
+    u64 start_index_base = ((u64)(u32)BASE_VERTEX << 32) | 1u;
+    outcome.draw = XenoraDrawIndexed(outcome.list, VERTEX_COUNT, 1, start_index_base);
+#else
     outcome.draw = XenoraDraw(outcome.list, VERTEX_COUNT, 1, 0);
+#endif
     outcome.close_list = XenoraCloseCommandList(outcome.list);
     outcome.execute = XenoraExecuteCommandLists(outcome.queue, outcome.list);
     outcome.readback =
@@ -293,6 +396,9 @@ static u32 run(void) {
     XenoraDestroyResource(outcome.render_target);
     XenoraDestroyResource(outcome.texture);
     XenoraDestroyResource(outcome.vertex_buffer);
+#if defined(INDEX_FORMAT)
+    XenoraDestroyResource(index_buffer);
+#endif
     XenoraDestroyCommandList(outcome.list);
     XenoraDestroyCommandAllocator(outcome.allocator);
     XenoraDestroyCommandQueue(outcome.queue);
@@ -325,6 +431,11 @@ static u32 run(void) {
                     outcome.set_vertex_buffer == S_OK && outcome.draw == S_OK &&
                     outcome.close_list == S_OK && outcome.execute == S_OK;
 
+#if defined(INDEX_FORMAT)
+    handles = handles && index_buffer != 0;
+    succeeded = succeeded && create_index_buffer == S_OK && set_index_buffer == S_OK;
+#endif
+
     // 3: the readback succeeded.
     u32 readback = outcome.readback == S_OK;
 
@@ -342,6 +453,16 @@ static u32 run(void) {
     guest_textured_result.checks = failed ? failed - 1u : 6u;
     if (failed)
         return failed;
+#ifdef FRAME_EXPORT_PATH
+    // Copy the bytes actually read by the guest, not a reference image.
+    u64 file = CreateFileA(FRAME_EXPORT_PATH, 0x40000000u, 0, 0, 2, 0x80, 0);
+    if (file == ~(u64)0)
+        return 7;
+    u32 written = 0;
+    int wrote = WriteFile(file, frame_bytes, FRAME_BYTES, &written, 0);
+    if (!CloseHandle(file) || !wrote || written != FRAME_BYTES)
+        return 7;
+#endif
     return 0;
 }
 

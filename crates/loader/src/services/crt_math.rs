@@ -7,29 +7,123 @@
 //!
 //! - Functions whose result IEC 60559 fixes exactly (rounding to an integer,
 //!   `copysign`, `fmod`, `remainder`, `fmax`, `fmin`, `fdim`, `frexp`, `modf`,
-//!   `lround`, `llround`) are computed here on exact operations, so the result
+//!   `lround`, `llround`, `nextafterf`) are computed here on exact operations, so the result
 //!   is the one any conforming C library returns.
 //! - The others (trigonometric, hyperbolic, exponential, logarithmic, `pow`,
 //!   `cbrt`, `hypot`, `erf`, `tgamma`) return the host math library's result.
 //!   The C standard does not fix them to the last place, so they can differ
 //!   from the Universal CRT's by one unit in the last place.
 //!
-//! What none of them models: `errno` is never set, no floating-point exception
-//! flag is raised, and the guest MXCSR is not visible to a service, so
+//! `ldexp`, `nextafterf`, and `nexttowardf` set guest `errno` to `ERANGE` on overflow.
+//! These services do not raise guest floating-point exception flags. The guest MXCSR is not visible to a service, so
 //! `rint` and `nearbyint` round to nearest, ties to even. A NaN result keeps the
 //! first NaN argument, quieted, as SSE does; a NaN produced from non-NaN
 //! arguments is the x86 default NaN, which is negative.
 
+use std::num::FpCategory;
+
+use super::{crt::set_errno, crt_files::ERANGE};
 use crate::cpu::ExitReason;
+use crate::memory::GuestMemory;
 use crate::runtime::{Float32, Float64, OutPtr, ServiceContext};
 
 type Outcome<T> = Result<T, ExitReason>;
 
 const DEFAULT_NAN64: u64 = 0xFFF8_0000_0000_0000;
 const DEFAULT_NAN32: u32 = 0xFFC0_0000;
+const EDOM: u32 = 33;
 const QUIET64: u64 = 1 << 51;
 const QUIET32: u32 = 1 << 22;
 const SIGN64: u64 = 1 << 63;
+
+// UCRT math.h classification constants. The test functions return a Win64
+// short, so only the low 16 bits of RAX carry the result.
+fn classification(category: FpCategory) -> u64 {
+    let code: i16 = match category {
+        FpCategory::Subnormal => -2,
+        FpCategory::Normal => -1,
+        FpCategory::Zero => 0,
+        FpCategory::Infinite => 1,
+        FpCategory::Nan => 2,
+    };
+    u64::from(code as u16)
+}
+
+pub fn fdsign(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<u64> {
+    Ok(u64::from((x.0 >> 16) & 0x8000))
+}
+
+/// `_fdtest` classifies the single-precision value stored at the pointer, as
+/// the Win64 short answer in the low bits.
+pub fn fdtest(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    let bits = context
+        .memory
+        .read_u32(input)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(classification(f32::from_bits(bits).classify()))
+}
+
+/// `_dtest` classifies the double-precision value stored at the pointer.
+pub fn dtest(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    let bits = context
+        .memory
+        .read_u64(input)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(classification(f64::from_bits(bits).classify()))
+}
+
+macro_rules! unary_host32 {
+    ($($name:ident => $function:expr),+ $(,)?) => {
+        $(
+            pub fn $name(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+                let function: fn(f32) -> f32 = $function;
+                Ok(result32(&[x], function(value32(x))))
+            }
+        )+
+    };
+}
+
+// The host-result forms: the C standard does not fix these to the last
+// place, so they can differ from the Universal CRT's by one unit in the
+// last place, exactly as the module documentation says.
+unary_host32!(
+    atanf => f32::atan,
+    cbrtf => f32::cbrt,
+    exp2f => f32::exp2,
+    log10f => f32::log10,
+    log2f => f32::log2,
+    sinhf => f32::sinh,
+);
+
+pub fn erff(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+    Ok(result32(&[x], host::erf(f64::from(value32(x))) as f32))
+}
+
+macro_rules! unary_domain32 {
+    ($($name:ident => $function:expr),+ $(,)?) => {
+        $(
+            pub fn $name(context: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+                let function: fn(f32) -> f32 = $function;
+                // Quiet input NaNs without comparing or evaluating a signaling
+                // operand in the host floating-point environment.
+                let magnitude_bits = x.0 & 0x7fff_ffff;
+                if magnitude_bits > f32::INFINITY.to_bits() {
+                    return Ok(Float32(x.0 | QUIET32));
+                }
+                if magnitude_bits > 1.0_f32.to_bits() {
+                    set_errno(context.memory, context.teb, EDOM)?;
+                    return Ok(Float32(DEFAULT_NAN32));
+                }
+                Ok(result32(&[x], function(value32(x))))
+            }
+        )+
+    };
+}
+
+unary_domain32!(
+    acosf => f32::acos,
+    asinf => f32::asin,
+);
 
 /// Host functions the Rust standard library does not offer on a stable
 /// toolchain. On macOS they come from libSystem, which is native ARM64.
@@ -37,6 +131,7 @@ mod host {
     unsafe extern "C" {
         pub safe fn erf(x: f64) -> f64;
         pub safe fn tgamma(x: f64) -> f64;
+        pub safe fn scalbn(x: f64, n: i32) -> f64;
     }
 }
 
@@ -63,6 +158,58 @@ fn result32(arguments: &[Float32], result: f32) -> Float32 {
     }
     let first_nan = arguments.iter().find(|x| value32(**x).is_nan());
     Float32(first_nan.map_or(DEFAULT_NAN32, |x| x.0 | QUIET32))
+}
+
+/// Three-dimensional norm of the MSVCP140_2 `__std_smf_hypot3` exports.
+/// Scaling by the maximum magnitude avoids the intermediate overflow and
+/// underflow of the naive sum of squares; an infinity overrides even a NaN
+/// input exactly as ISO C Annex F requires, and a NaN input propagates
+/// quietened. The last-place rounding follows the host square root.
+fn hypot3_scaled(ax: f64, ay: f64, az: f64) -> f64 {
+    let maximum = ax.max(ay).max(az);
+    if maximum == 0.0 {
+        return 0.0;
+    }
+    let sx = ax / maximum;
+    let sy = ay / maximum;
+    let sz = az / maximum;
+    maximum * (sx * sx + sy * sy + sz * sz).sqrt()
+}
+
+pub fn hypot3(_: &mut ServiceContext<'_>, x: Float64, y: Float64, z: Float64) -> Outcome<Float64> {
+    let (x, y, z) = (value64(x), value64(y), value64(z));
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    if ax.is_infinite() || ay.is_infinite() || az.is_infinite() {
+        return Ok(Float64(f64::INFINITY.to_bits()));
+    }
+    let arguments = [
+        Float64(x.to_bits()),
+        Float64(y.to_bits()),
+        Float64(z.to_bits()),
+    ];
+    if x.is_nan() || y.is_nan() || z.is_nan() {
+        return Ok(result64(&arguments, f64::NAN));
+    }
+    Ok(result64(&arguments, hypot3_scaled(ax, ay, az)))
+}
+
+pub fn hypot3f(_: &mut ServiceContext<'_>, x: Float32, y: Float32, z: Float32) -> Outcome<Float32> {
+    let (x, y, z) = (value32(x), value32(y), value32(z));
+    if x.abs().is_infinite() || y.abs().is_infinite() || z.abs().is_infinite() {
+        return Ok(Float32(f32::INFINITY.to_bits()));
+    }
+    let arguments = [
+        Float32(x.to_bits()),
+        Float32(y.to_bits()),
+        Float32(z.to_bits()),
+    ];
+    if x.is_nan() || y.is_nan() || z.is_nan() {
+        return Ok(result32(&arguments, f32::NAN));
+    }
+    // The single-precision export evaluates in double precision, which is at
+    // least as accurate as the float evaluation and keeps the scaling exact.
+    let result = hypot3_scaled(f64::from(x.abs()), f64::from(y.abs()), f64::from(z.abs())) as f32;
+    Ok(result32(&arguments, result))
 }
 
 macro_rules! unary {
@@ -104,7 +251,62 @@ unary!(Float32, value32, result32, f32:
 
 // Exact: the remainder of a truncating division is representable.
 binary!(Float64, value64, result64, f64: fmod => |x, y| x % y, remainder => remainder_exact, fdim => difference);
-binary!(Float32, value32, result32, f32: fmodf => |x, y| x % y);
+binary!(Float32, value32, result32, f32:
+    fmodf => |x, y| x % y,
+    remainderf => remainder_exact32,
+);
+
+fn remainder_exact32(x: f32, y: f32) -> f32 {
+    // Both operands widen exactly and the IEEE remainder is representable
+    // in the original precision. No quotient rounding is involved.
+    remainder_exact(f64::from(x), f64::from(y)) as f32
+}
+
+fn next_after32(memory: &mut GuestMemory, teb: u64, x: f32, y: f64) -> Outcome<f32> {
+    let next = if x.is_nan() || y.is_nan() {
+        f32::NAN
+    } else if f64::from(x) == y {
+        // Equality includes opposite signed zeros. The target supplies the sign.
+        y as f32
+    } else if f64::from(x) < y {
+        x.next_up()
+    } else {
+        x.next_down()
+    };
+    if x.is_finite() && next.is_infinite() {
+        set_errno(memory, teb, ERANGE)?;
+    }
+    Ok(next)
+}
+
+pub fn nextafterf(context: &mut ServiceContext<'_>, x: Float32, y: Float32) -> Outcome<Float32> {
+    let next = next_after32(
+        context.memory,
+        context.teb,
+        value32(x),
+        f64::from(value32(y)),
+    )?;
+    Ok(result32(&[x, y], next))
+}
+
+/// `nexttowardf`: the binary32 neighbour toward the binary64 direction.
+/// Microsoft x64 represents long double as binary64. Narrowing the direction
+/// before the comparison can turn a real step into equality, so the step is
+/// taken against the wide value; a direction that itself is not representable
+/// quiets into the answer exactly as the manual implementation documented.
+pub fn nexttowardf(
+    context: &mut ServiceContext<'_>,
+    from: Float32,
+    toward: Float64,
+) -> Outcome<Float32> {
+    let toward = value64(toward);
+    let next = next_after32(context.memory, context.teb, value32(from), toward)?;
+    Ok(if next.is_nan() && !value32(from).is_nan() {
+        Float32((toward as f32).to_bits() | QUIET32)
+    } else {
+        result32(&[from], next)
+    })
+}
 
 // Host library: correct to within an ulp or so, not to the last place.
 unary!(Float64, value64, result64, f64:
@@ -245,6 +447,16 @@ fn split_exponent(bits: u64) -> (u64, i32) {
     (fraction, field - 1022 - bias)
 }
 
+/// Scales by a power of two using the host `scalbn` and reports finite overflow to the guest.
+pub fn ldexp(context: &mut ServiceContext<'_>, x: Float64, exponent: i32) -> Outcome<Float64> {
+    let value = value64(x);
+    let scaled = host::scalbn(value, exponent);
+    if value.is_finite() && scaled.is_infinite() {
+        set_errno(context.memory, context.teb, ERANGE)?;
+    }
+    Ok(result64(&[x], scaled))
+}
+
 /// Splits `x` into integral and fractional parts, both with the sign of `x`.
 pub fn modf(context: &mut ServiceContext<'_>, x: Float64, integral: OutPtr<8>) -> Outcome<Float64> {
     let value = value64(x);
@@ -266,13 +478,39 @@ pub fn modf(context: &mut ServiceContext<'_>, x: Float64, integral: OutPtr<8>) -
     Ok(result64(&[x], fraction))
 }
 
-/// `long` is 32 bits on Windows. A NaN or a rounded value outside the range
-/// returns `LONG_MIN`, the value of x86 integer conversion; ISO C leaves it
-/// unspecified and the Universal CRT's choice is not verified.
+pub fn modff(
+    context: &mut ServiceContext<'_>,
+    x: Float32,
+    integral: OutPtr<4>,
+) -> Outcome<Float32> {
+    let value = value32(x);
+    let whole = value.trunc();
+    integral
+        .store(context.memory, result32(&[x], whole).0.to_le_bytes())
+        .map_err(ExitReason::MemoryFault)?;
+    let fraction = if value.is_infinite() {
+        0.0
+    } else {
+        value - whole
+    };
+    Ok(result32(&[x], fraction.copysign(value)))
+}
+
 pub fn lround(_: &mut ServiceContext<'_>, x: Float64) -> Outcome<i32> {
-    let rounded = value64(x).round();
+    Ok(round_windows_long(value64(x)))
+}
+
+pub fn lroundf(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<i32> {
+    Ok(round_windows_long(f64::from(value32(x))))
+}
+
+/// `long` is 32 bits on Windows. A NaN or a rounded value outside the range
+/// returns `LONG_MIN`, the value of x86 integer conversion. ISO C leaves that
+/// result unspecified.
+fn round_windows_long(value: f64) -> i32 {
+    let rounded = value.round();
     let inside = (-2_147_483_648.0..2_147_483_648.0).contains(&rounded);
-    Ok(if inside { rounded as i32 } else { i32::MIN })
+    if inside { rounded as i32 } else { i32::MIN }
 }
 
 /// As `lround`, for `long long`; returns the two's-complement bits.

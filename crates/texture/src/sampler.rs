@@ -12,6 +12,8 @@ use std::fmt;
 pub enum FilterMode {
     /// Nearest-neighbor point sampling.
     Nearest,
+    /// Linear interpolation: bilinear within a level, or between two mips.
+    Linear,
 }
 
 /// Address/wrap mode for texture sampling along a coordinate axis.
@@ -19,6 +21,32 @@ pub enum FilterMode {
 pub enum AddressMode {
     /// Clamp coordinates to the edge of the texture (`[0.0, 1.0]`).
     ClampToEdge,
+    /// Wrap coordinates around the texture: the texel index repeats with the
+    /// period of the texture size.
+    Wrap,
+    /// Mirror coordinates around the texture edges: the texel index repeats
+    /// with the period of twice the texture size, reflected at the edges.
+    Mirror,
+    /// Mirror coordinates once around zero and then clamp: the absolute value
+    /// of the coordinate selects the texel, and coordinates past the far edge
+    /// clamp to the last texel.
+    MirrorOnce,
+    /// Read the border colour for coordinates outside the texture.
+    ClampToBorder,
+}
+
+/// Border colour for a sampler whose address mode reads outside the texture.
+///
+/// The three colours are the ones a native Metal sampler can hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BorderColor {
+    /// Transparent black: red, green, blue and alpha are all zero.
+    #[default]
+    TransparentBlack,
+    /// Opaque black: red, green and blue are zero and alpha is one.
+    OpaqueBlack,
+    /// Opaque white: red, green, blue and alpha are all one.
+    OpaqueWhite,
 }
 
 /// Errors returned when constructing or validating a sampler descriptor.
@@ -63,21 +91,27 @@ pub struct TextureMetadata {
 
 impl TextureMetadata {
     pub fn new(width: usize, height: usize, mips: u32) -> Result<Self, SamplerError> {
-        if width == 0 || height == 0 {
-            return Err(SamplerError::InvalidTextureDimensions);
-        }
-        if mips == 0 {
-            return Err(SamplerError::InvalidTextureMipCount);
-        }
-        let max_mips = usize::BITS - width.max(height).leading_zeros();
-        if mips > max_mips {
-            return Err(SamplerError::MipOutOfBounds);
-        }
-        Ok(Self {
+        let metadata = Self {
             width,
             height,
             mips,
-        })
+        };
+        metadata.validate()?;
+        Ok(metadata)
+    }
+
+    fn validate(&self) -> Result<(), SamplerError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(SamplerError::InvalidTextureDimensions);
+        }
+        if self.mips == 0 {
+            return Err(SamplerError::InvalidTextureMipCount);
+        }
+        let max_mips = usize::BITS - self.width.max(self.height).leading_zeros();
+        if self.mips > max_mips {
+            return Err(SamplerError::MipOutOfBounds);
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +126,9 @@ pub struct SamplerDesc {
     pub min_lod: f32,
     pub max_lod: f32,
     pub explicit_mip: Option<u32>,
+    /// The colour read outside the texture when an address mode reads the
+    /// border.
+    pub border_color: BorderColor,
 }
 
 impl Default for SamplerDesc {
@@ -112,6 +149,7 @@ impl SamplerDesc {
             min_lod: 0.0,
             max_lod: f32::MAX,
             explicit_mip: None,
+            border_color: BorderColor::TransparentBlack,
         }
     }
 
@@ -143,13 +181,7 @@ impl SamplerDesc {
     /// Validates the sampler descriptor against specific texture metadata.
     pub fn validate_against_texture(&self, texture: &TextureMetadata) -> Result<(), SamplerError> {
         self.validate()?;
-
-        if texture.width == 0 || texture.height == 0 {
-            return Err(SamplerError::InvalidTextureDimensions);
-        }
-        if texture.mips == 0 {
-            return Err(SamplerError::InvalidTextureMipCount);
-        }
+        texture.validate()?;
 
         if let Some(explicit_mip) = self.explicit_mip
             && explicit_mip >= texture.mips
@@ -204,6 +236,23 @@ mod tests {
         let sampler_large = SamplerDesc::nearest_clamp().with_explicit_mip(100);
         assert_eq!(
             sampler_large.validate_against_texture(&meta),
+            Err(SamplerError::MipOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn test_sampler_rejects_impossible_mip_count_in_metadata_literal() {
+        let sampler = SamplerDesc::nearest_clamp().with_explicit_mip(1);
+        let mut metadata = TextureMetadata {
+            width: 1,
+            height: 3,
+            mips: 2,
+        };
+        assert_eq!(sampler.validate_against_texture(&metadata), Ok(()));
+
+        metadata.height = 1;
+        assert_eq!(
+            sampler.validate_against_texture(&metadata),
             Err(SamplerError::MipOutOfBounds)
         );
     }

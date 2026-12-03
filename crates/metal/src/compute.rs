@@ -3,7 +3,10 @@ use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of_val;
 use std::ptr::{NonNull, copy_nonoverlapping};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Instant;
 
 use objc2::Message;
@@ -12,20 +15,27 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLGPUFamily, MTLLibrary,
     MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
-    Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload, TiledBc1,
+    AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
+    BptcFormat, BptcUpload, FilterMode, TiledBc1,
 };
 
+#[path = "graphics_pass.rs"]
+mod graphics_pass;
 #[path = "render.rs"]
 mod render;
 
+pub use graphics_pass::{
+    ConstantBufferBinding, GraphicsColorFormat, GraphicsColorTarget, GraphicsPass,
+    GraphicsPassDraw, GraphicsPassOutput,
+};
 pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
@@ -37,6 +47,8 @@ const MAX_GROUPS: usize = 64;
 const MAX_GRID_WORDS: usize = MAX_GROUPS * MAX_THREADS_PER_GROUP;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
+/// Upper bound on dispatches packed into one command buffer.
+const MAX_BATCH_COMMANDS: usize = 8;
 const MAX_CACHED_PIPELINES: usize = 16;
 const MAX_POOLED_BUFFERS: usize = MAX_IN_FLIGHT * 2;
 const MAX_POOLED_BUFFER_BYTES: usize = 1024 * 1024;
@@ -147,22 +159,73 @@ kernel void read_bc_snorm(texture2d<float, access::read> image [[texture(0)]],
 }
 ";
 
+// BC6H decodes to half floats. Each texel returns its four channels as
+// binary32 bit patterns, so a value between two half floats stays visible
+// instead of being rounded to one of them.
+const BC_FLOAT_READBACK: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+kernel void read_bc_float(texture2d<float, access::read> image [[texture(0)]],
+                          device uint *output [[buffer(1)]],
+                          uint index [[thread_position_in_grid]]) {
+    uint width = image.get_width();
+    uint texel = index / 4u;
+    float4 value = image.read(uint2(texel % width, texel / width));
+    output[index] = as_type<uint>(value[index % 4u]);
+}
+";
+
+/// Output words of each BC6H texel from [`NativeCompute::read_bptc_upload`].
+const BC_FLOAT_WORDS: usize = 4;
+
 enum ComputeInput<'a> {
     Words(&'a [u32]),
+    /// Word input whose output buffer implements a zero-initialized memory contract.
+    WordsZeroed(&'a [u32]),
+    /// Flat-memory contract input: the output aperture is four times the
+    /// dispatch width and starts zeroed, matching the CPU references.
+    FlatWords(&'a [u32]),
     Texture(&'a ProtocolObject<dyn MTLTexture>, usize),
     SampledTexture {
         texture: &'a ProtocolObject<dyn MTLTexture>,
         sampler: &'a ProtocolObject<dyn MTLSamplerState>,
         coords: &'a [u32],
     },
+    /// A translated gfx1030 kernel that typed-reads a bound texture: input
+    /// words go to `[[buffer(0)]]`, output to `[[buffer(1)]]`, and the texture
+    /// to `[[texture(0)]]`. There is no sampler or fault word.
+    WordsImage {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+    },
+    /// A translated gfx1030 kernel that typed-writes a bound texture and uses
+    /// the one-word typed-store fault flag at `[[buffer(2)]]`.
+    WordsImageStore {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+        fault: &'a ProtocolObject<dyn MTLBuffer>,
+    },
+    /// A translated gfx1030 kernel that samples a bound texture: the input
+    /// words go to `[[buffer(0)]]`, output to `[[buffer(1)]]`, and the texture
+    /// and sampler to `[[texture(0)]]` and `[[sampler(0)]]`, and the one-word
+    /// sample-domain fault flag to `[[buffer(2)]]`.
+    WordsSampled {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+        sampler: &'a ProtocolObject<dyn MTLSamplerState>,
+        fault: &'a ProtocolObject<dyn MTLBuffer>,
+    },
 }
 
 impl ComputeInput<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Words(words) => words.len(),
+            Self::Words(words) | Self::WordsZeroed(words) | Self::FlatWords(words) => words.len(),
             Self::Texture(_, pixels) => *pixels,
             Self::SampledTexture { coords, .. } => coords.len() / 2,
+            Self::WordsImage { words, .. }
+            | Self::WordsImageStore { words, .. }
+            | Self::WordsSampled { words, .. } => words.len(),
         }
     }
 }
@@ -201,11 +264,18 @@ impl MetalError {
     /// compression, which is a hardware capability, not an implementation fault.
     pub const BC_UNAVAILABLE: &'static str = "supportsBCTextureCompression";
 
+    /// Operation name when the Metal device or runtime lacks placement heaps or
+    /// `MTLResidencySet` support.
+    pub const RESIDENCY_UNAVAILABLE: &'static str = "residencySetUnsupported";
+
     /// Whether the device lacks a required capability, as opposed to a failure
     /// in Xenora's validation or Metal execution.
     #[must_use]
     pub fn is_capability_unavailable(&self) -> bool {
-        self.operation == Self::BC_UNAVAILABLE
+        matches!(
+            self.operation,
+            Self::BC_UNAVAILABLE | Self::RESIDENCY_UNAVAILABLE
+        )
     }
 
     pub(crate) fn new(operation: &'static str, detail: impl Into<String>) -> Self {
@@ -252,6 +322,14 @@ pub struct RunProfile {
     pub output: Vec<u32>,
 }
 
+/// Internal view of one `(source, entry, input, output_slot)` batch tuple.
+struct BatchCommandSpec<'a> {
+    source: &'a str,
+    entry: &'a str,
+    input: &'a [u32],
+    output_slot: usize,
+}
+
 /// A native Metal device and its command queue for the fixture ABI.
 pub struct NativeCompute {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -261,6 +339,10 @@ pub struct NativeCompute {
     buffer_pool: Mutex<BufferPool>,
     // Least recently used first. In-flight submissions retain their own reference.
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Optional persistent MTLBinaryArchive cache synchronized after compute_pipelines.
+    binary_archive: Mutex<Option<crate::archive::PipelineBinaryArchive>>,
+    // Number of buffer barriers encoded by the most recent successful batch.
+    batch_barriers: AtomicUsize,
 }
 
 /// A submitted dispatch whose result can be collected by its issuing context.
@@ -314,6 +396,14 @@ impl SubmissionTable {
             .count()
     }
 
+    fn queued_commands(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.resources.is_some())
+            .map(|entry| entry.command_count)
+            .sum()
+    }
+
     fn check_capacity(&self) -> Result<(), MetalError> {
         if self.in_flight() >= MAX_IN_FLIGHT {
             return Err(MetalError::new(
@@ -323,32 +413,62 @@ impl SubmissionTable {
         }
         Ok(())
     }
+
+    fn check_batch_capacity(&self, commands: usize) -> Result<(), MetalError> {
+        self.check_capacity()?;
+        let limit = MAX_IN_FLIGHT * MAX_BATCH_COMMANDS;
+        if self.queued_commands().saturating_add(commands) > limit {
+            return Err(MetalError::new(
+                "queue depth",
+                format!("at most {limit} queued compute commands are allowed"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct SubmissionEntry {
     resources: Option<InFlightResources>,
-    result: Result<RunProfile, MetalError>,
+    result: Result<SubmissionResult, MetalError>,
     host_start: Instant,
+    command_count: usize,
     abandoned: bool,
     waiting: bool,
 }
 
+struct BatchProfile {
+    commands: Vec<RunProfile>,
+    gpu_seconds: f64,
+    host_seconds: f64,
+    encode_seconds: f64,
+    commit_seconds: f64,
+    wait_seconds: f64,
+    readback_seconds: f64,
+}
+
+enum SubmissionResult {
+    Single(RunProfile),
+    Batch(BatchProfile),
+}
+
 struct RetiredBuffers {
-    input: Option<SharedBuffer>,
-    output: SharedBuffer,
+    inputs: Vec<Option<SharedBuffer>>,
+    outputs: Vec<SharedBuffer>,
 }
 
 /// Owns every resource referenced by the unretained command buffer until
 /// Metal reports Completed or Error.
 struct InFlightResources {
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    _pipeline: ComputePipeline,
-    _input: Option<SharedBuffer>,
-    output: SharedBuffer,
+    _pipelines: Vec<ComputePipeline>,
+    _inputs: Vec<Option<SharedBuffer>>,
+    outputs: Vec<SharedBuffer>,
     _texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     _sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    _fault: Option<SharedBuffer>,
     gate: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
-    word_count: usize,
+    word_counts: Vec<usize>,
+    output_slots: Vec<usize>,
 }
 
 // SAFETY: Metal permits command buffers to move between threads with exclusive
@@ -366,31 +486,73 @@ impl SubmissionEntry {
         if let Err(error) = check_command_status(&resources.command, status) {
             self.result = Err(error);
             return Some(RetiredBuffers {
-                input: resources._input,
-                output: resources.output,
+                inputs: resources._inputs,
+                outputs: resources.outputs,
             });
         }
-        if let Ok(profile) = &mut self.result {
-            profile.gpu_seconds = resources.command.GPUEndTime() - resources.command.GPUStartTime();
-            profile.host_seconds = self.host_start.elapsed().as_secs_f64();
+        if let Ok(result) = &mut self.result {
+            let gpu_seconds = resources.command.GPUEndTime() - resources.command.GPUStartTime();
+            let host_seconds = self.host_start.elapsed().as_secs_f64();
             let readback_start = Instant::now();
-            let byte_len = resources.word_count * size_of::<u32>();
-            // SAFETY: The initialized shared output is distinct from the host
-            // vector and the GPU has finished writing to it. Both ranges hold
-            // byte_len bytes and all u32 bit patterns are valid.
-            unsafe {
-                copy_nonoverlapping(
-                    resources.output.contents().cast::<u8>().as_ptr(),
-                    profile.output.as_mut_ptr().cast::<u8>(),
-                    byte_len,
-                );
+            match result {
+                SubmissionResult::Single(profile) => {
+                    copy_slot_output(
+                        &resources.outputs,
+                        &resources.word_counts,
+                        0,
+                        &mut profile.output,
+                    );
+                    profile.gpu_seconds = gpu_seconds;
+                    profile.host_seconds = host_seconds;
+                    profile.readback_seconds = readback_start.elapsed().as_secs_f64();
+                }
+                SubmissionResult::Batch(batch) => {
+                    for (command, slot) in batch.commands.iter_mut().zip(&resources.output_slots) {
+                        copy_slot_output(
+                            &resources.outputs,
+                            &resources.word_counts,
+                            *slot,
+                            &mut command.output,
+                        );
+                    }
+                    batch.gpu_seconds = gpu_seconds;
+                    batch.host_seconds = host_seconds;
+                    batch.readback_seconds = readback_start.elapsed().as_secs_f64();
+                }
             }
-            profile.readback_seconds = readback_start.elapsed().as_secs_f64();
         }
         Some(RetiredBuffers {
-            input: resources._input,
-            output: resources.output,
+            inputs: resources._inputs,
+            outputs: resources.outputs,
         })
+    }
+}
+
+/// Copy one completed shared output slot into its already initialized host vector.
+fn copy_slot_output(
+    outputs: &[SharedBuffer],
+    word_counts: &[usize],
+    slot: usize,
+    destination: &mut [u32],
+) {
+    let buffer = outputs
+        .get(slot)
+        .unwrap_or_else(|| panic!("output slot {slot} has no buffer"));
+    let word_count = word_counts
+        .get(slot)
+        .copied()
+        .unwrap_or_else(|| panic!("output slot {slot} has no word count"));
+    debug_assert_eq!(destination.len(), word_count);
+    let byte_len = word_count * size_of::<u32>();
+    // SAFETY: The initialized shared output is distinct from the host vector
+    // and the GPU has finished writing to it. Both ranges hold byte_len bytes
+    // and all u32 bit patterns are valid.
+    unsafe {
+        copy_nonoverlapping(
+            buffer.contents().cast::<u8>().as_ptr(),
+            destination.as_mut_ptr().cast::<u8>(),
+            byte_len,
+        );
     }
 }
 
@@ -450,6 +612,8 @@ impl NativeCompute {
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
+                binary_archive: Mutex::default(),
+                batch_barriers: AtomicUsize::new(0),
             })
         })
     }
@@ -486,10 +650,12 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for buffers in retired {
-            if let Some(input) = buffers.input {
+            for input in buffers.inputs.into_iter().flatten() {
                 pool.release(input);
             }
-            pool.release(buffers.output);
+            for output in buffers.outputs {
+                pool.release(output);
+            }
         }
     }
 
@@ -502,6 +668,16 @@ impl NativeCompute {
     #[doc(hidden)]
     pub fn in_flight(&self) -> usize {
         self.submissions().in_flight()
+    }
+
+    #[doc(hidden)]
+    pub fn queued_commands(&self) -> usize {
+        self.submissions().queued_commands()
+    }
+
+    #[doc(hidden)]
+    pub fn last_batch_barriers(&self) -> usize {
+        self.batch_barriers.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -547,8 +723,153 @@ impl NativeCompute {
 
     /// Access the underlying native Metal command queue protocol object.
     #[inline]
+    /// Returns the Metal command queue used by this context.
     pub fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
         &self.queue
+    }
+
+    /// Allocates a bounded 16 KiB page-aligned zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_buffer(
+        &self,
+        min_bytes: usize,
+    ) -> Result<crate::uma::UmaSharedBuffer, MetalError> {
+        crate::uma::UmaSharedBuffer::allocate_aligned(&self.device, min_bytes)
+    }
+
+    /// Allocates an exact page-multiple zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_exact_pages(
+        &self,
+        byte_len: usize,
+    ) -> Result<crate::uma::UmaSharedBuffer, MetalError> {
+        crate::uma::UmaSharedBuffer::allocate_exact_pages(&self.device, byte_len)
+    }
+
+    /// Executes a synchronous compute dispatch reading `input` (`buffer(0)`) and
+    /// writing `output` (`buffer(1)`) directly in zero-copy UMA memory.
+    pub fn dispatch_uma_words(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &crate::uma::UmaSharedBuffer,
+        output: &mut crate::uma::UmaSharedBuffer,
+        word_count: usize,
+    ) -> Result<crate::uma::UmaRunTiming, MetalError> {
+        let required_bytes = word_count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::new("dispatch_uma_words", "word count overflows bytes"))?;
+        if word_count == 0
+            || required_bytes > input.logical_bytes()
+            || required_bytes > output.logical_bytes()
+        {
+            return Err(MetalError::new(
+                "dispatch_uma_words",
+                "dispatch word count exceeds UMA buffer bounds",
+            ));
+        }
+        autoreleasepool(|_| {
+            let start = Instant::now();
+            let (pipeline, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline(source, entry)?;
+            let limit = self.pipeline_group_width_limit(&pipeline);
+            let width = MAX_THREADS_PER_GROUP.min(word_count).min(limit);
+            if width == 0 || word_count.div_ceil(width) > MAX_GROUPS {
+                return Err(MetalError::new(
+                    "dispatch_uma_words",
+                    "device or pipeline would require too many threadgroups",
+                ));
+            }
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "compute encoder creation failed")
+            })?;
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Both `input` and `&mut output` are exclusively borrowed for
+            // this synchronous call and backed by live page-aligned `MTLBuffer`s;
+            // `complete_command` waits until GPU completion before returning.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input.metal_buffer()), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output.metal_buffer()), 0, 1);
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(width));
+            encoder.endEncoding();
+            complete_command(&command)?;
+            Ok(crate::uma::UmaRunTiming {
+                library_seconds,
+                pipeline_seconds,
+                gpu_seconds: command.GPUEndTime() - command.GPUStartTime(),
+                host_seconds: start.elapsed().as_secs_f64(),
+            })
+        })
+    }
+
+    /// Creates an empty archive or opens an existing serialized `MTLBinaryArchive`
+    /// after leaf symlink, regular-file, and bounded-size validation.
+    pub fn create_binary_archive(
+        &self,
+        path: Option<&std::path::Path>,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open_or_create(&self.device, path)
+    }
+
+    /// Opens an existing serialized `MTLBinaryArchive` at `path`.
+    pub fn open_binary_archive(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open(&self.device, path)
+    }
+
+    /// Attaches a persistent binary archive whose validation mode matches the
+    /// active `MTL_SHADER_VALIDATION` configuration.
+    pub fn attach_binary_archive(
+        &self,
+        archive: crate::archive::PipelineBinaryArchive,
+    ) -> Result<(), MetalError> {
+        let validation = crate::archive::current_shader_validation();
+        if archive.shader_validation() != validation {
+            return Err(MetalError::new(
+                "attach_binary_archive",
+                "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
+            ));
+        }
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(archive);
+        Ok(())
+    }
+
+    /// Detaches and returns the attached binary archive, if any.
+    pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Atomically saves the attached binary archive to `path`, returning `Ok(None)`
+    /// if no archive is attached.
+    pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_mut()
+            .map(|archive| archive.save_to_path(path))
+            .transpose()
+    }
+
+    /// Returns telemetry for the currently attached binary archive, if any.
+    pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(crate::archive::PipelineBinaryArchive::stats)
     }
 
     /// Read an original synthetic BC1 subresource with a native Metal texture.
@@ -744,23 +1065,84 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         )
     }
 
+    /// Read a selected subresource from a validated pitched BC6H or BC7 upload.
+    ///
+    /// The original 16-byte blocks go to a native `BC7_RGBAUnorm`,
+    /// `BC6H_RGBUfloat` or `BC6H_RGBFloat` texture. BC7 output has the layout
+    /// of [`Self::read_bc1_upload`], one word per texel. BC6H output has four
+    /// words per texel, row-major: the red, green, blue and alpha channels as
+    /// the GPU reads them, each as a binary32 bit pattern. Metal fills BC6H
+    /// alpha with 1.0. A BC6H level therefore holds at most 1024 texels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid layer or mip, out-of-policy size,
+    /// unavailable BC compression (operation `supportsBCTextureCompression`),
+    /// or Metal setup or execution failure.
+    pub fn read_bptc_upload(
+        &self,
+        upload: &BptcUpload<'_>,
+        layer: usize,
+        mip: u32,
+    ) -> Result<Vec<u32>, MetalError> {
+        let level = upload
+            .subresource(layer, mip)
+            .map_err(|error| MetalError::new("texture subresource", format!("{error:?}")))?;
+        let (format, words_per_texel, name) = match upload.format() {
+            BptcFormat::Bc6hUfloat => (
+                MTLPixelFormat::BC6H_RGBUfloat,
+                BC_FLOAT_WORDS,
+                "BC6H UFLOAT",
+            ),
+            BptcFormat::Bc6hSfloat => {
+                (MTLPixelFormat::BC6H_RGBFloat, BC_FLOAT_WORDS, "BC6H SFLOAT")
+            }
+            BptcFormat::Bc7Unorm => (MTLPixelFormat::BC7_RGBAUnorm, 1, "BC7 UNORM"),
+        };
+        let words = self.validate_bc_words(level.width, level.height, words_per_texel, name)?;
+        self.read_bc_blocks(
+            format,
+            level.bytes,
+            level.row_pitch,
+            level.width,
+            level.height,
+            words,
+        )
+    }
+
+    /// [`Self::validate_bc_words`] for formats read back as one word per texel.
     fn validate_bc_extent(
         &self,
         width: usize,
         height: usize,
         name: &str,
     ) -> Result<usize, MetalError> {
+        self.validate_bc_words(width, height, 1, name)
+    }
+
+    /// Checks the level's size against the dispatch limit and the device's
+    /// BC support, and returns the number of output words.
+    fn validate_bc_words(
+        &self,
+        width: usize,
+        height: usize,
+        words_per_texel: usize,
+        name: &str,
+    ) -> Result<usize, MetalError> {
+        let limit = MAX_GRID_WORDS / words_per_texel;
         let pixels = width
             .checked_mul(height)
-            .filter(|pixels| (1..=MAX_GRID_WORDS).contains(pixels))
-            .ok_or_else(|| MetalError::new("texture bounds", "expected 1..=4096 texels"))?;
+            .filter(|pixels| (1..=limit).contains(pixels))
+            .ok_or_else(|| {
+                MetalError::new("texture bounds", format!("expected 1..={limit} texels"))
+            })?;
         if !self.device.supportsBCTextureCompression() {
             return Err(MetalError::new(
                 MetalError::BC_UNAVAILABLE,
                 format!("{name} is unavailable"),
             ));
         }
-        Ok(pixels)
+        Ok(pixels * words_per_texel)
     }
 
     fn read_bc_blocks(
@@ -770,7 +1152,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         row_pitch: usize,
         width: usize,
         height: usize,
-        pixels: usize,
+        words: usize,
     ) -> Result<Vec<u32>, MetalError> {
         autoreleasepool(|_| {
             // SAFETY: The positive bounded dimensions and supported BC format
@@ -813,10 +1195,14 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             let (source, entry) =
                 if format == MTLPixelFormat::BC4_RSnorm || format == MTLPixelFormat::BC5_RGSnorm {
                     (BC_SNORM_READBACK, "read_bc_snorm")
+                } else if format == MTLPixelFormat::BC6H_RGBUfloat
+                    || format == MTLPixelFormat::BC6H_RGBFloat
+                {
+                    (BC_FLOAT_READBACK, "read_bc_float")
                 } else {
                     (BC_READBACK, "read_bc")
                 };
-            self.run(source, entry, ComputeInput::Texture(&texture, pixels))
+            self.run(source, entry, ComputeInput::Texture(&texture, words))
                 .map(|profile| profile.output)
         })
     }
@@ -840,6 +1226,171 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
     ) -> Result<Vec<u32>, MetalError> {
         self.run_words_profiled(source, entry, input)
             .map(|profile| profile.output)
+    }
+
+    /// Run trusted MSL under the flat memory contract: the output aperture is
+    /// four times the dispatch width, zero-initialized before the dispatch,
+    /// matching `xenora_ref`'s flat memory model. The bounds, completion and
+    /// trusted-kernel requirements of [`Self::run_words`] apply.
+    ///
+    /// # Errors
+    ///
+    /// Same error policy as [`Self::run_words`].
+    pub fn run_words_flat(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        autoreleasepool(|_| {
+            self.run_sized(source, entry, ComputeInput::FlatWords(input), None)
+                .map(|profile| profile.output)
+        })
+    }
+
+    /// Run trusted MSL with the output buffer zero-initialized instead of the
+    /// diagnostic poison fill used by [`Self::run_words`].
+    ///
+    /// This entry point is for trusted kernels whose documented memory model
+    /// includes readable or atomically updated output memory with a defined
+    /// initial value. It has the same bounds and completion requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::run_words`].
+    pub fn run_words_zeroed(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        autoreleasepool(|_| {
+            self.run_sized(source, entry, ComputeInput::WordsZeroed(input), None)
+                .map(|profile| profile.output)
+        })
+    }
+
+    /// Run a compiled gfx1030 kernel that performs integer-coordinate typed
+    /// reads from a bound RGBA8 texture. The input's T# is validated against
+    /// the texture; unlike sampling there is no sampler or runtime fault word.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a descriptor/binding mismatch,
+    /// compilation, resource setup, dispatch or completion failure.
+    pub fn run_words_typed_image(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_resource_binding(input, texture)?;
+        autoreleasepool(|_| {
+            self.run_sized(
+                source,
+                entry,
+                ComputeInput::WordsImage {
+                    words: input,
+                    texture: texture.raw(),
+                },
+                None,
+            )
+            .map(|result| result.output)
+        })
+    }
+
+    /// Run a compiled gfx1030 kernel that performs integer-coordinate typed
+    /// writes to a bound RGBA8 texture. The input's T# is validated against the
+    /// texture. The kernel takes a zeroed fault word at `[[buffer(2)]]`; a
+    /// nonzero word after completion means an active lane stored outside the
+    /// bounded resource or used non-finite data, and the output is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a descriptor/binding mismatch,
+    /// compilation, resource setup, dispatch or completion failure, or a
+    /// typed-store domain fault.
+    pub fn run_words_typed_image_store(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_resource_binding(input, texture)?;
+        autoreleasepool(|_| {
+            let fault = self.new_buffer(&[0])?;
+            let output = self
+                .run_sized(
+                    source,
+                    entry,
+                    ComputeInput::WordsImageStore {
+                        words: input,
+                        texture: texture.raw(),
+                        fault: &fault,
+                    },
+                    None,
+                )?
+                .output;
+            // SAFETY: run_sized returned after the command buffer completed, so
+            // the GPU no longer writes the live, one-word shared buffer.
+            let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            image_store_domain_result(flags)?;
+            Ok(output)
+        })
+    }
+
+    /// Run trusted MSL that also samples a bound RGBA8 texture and sampler.
+    ///
+    /// The input words reach `[[buffer(0)]]`, the output `[[buffer(1)]]`, and
+    /// the validated texture and sampler `[[texture(0)]]` and `[[sampler(0)]]`.
+    /// The bounds, completion and trusted-kernel requirements of
+    /// [`Self::run_words`] apply. The kernel also takes a zeroed fault word at
+    /// `[[buffer(2)]]`; a nonzero word after completion means an active lane
+    /// sampled outside the supported domain, and the output is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-policy input sizes, compilation, resource
+    /// setup, dispatch or completion failure, and when an active lane's
+    /// explicit LOD is not a whole mip level or a coordinate is NaN or
+    /// infinite (the cases the CPU reference refuses).
+    pub fn run_words_sampled(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+        sampler: &crate::sampler::MetalSampler,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_binding(input, texture, sampler)?;
+        autoreleasepool(|_| {
+            let fault = self.new_buffer(&[0])?;
+            let output = self
+                .run_sized(
+                    source,
+                    entry,
+                    ComputeInput::WordsSampled {
+                        words: input,
+                        texture: texture.raw(),
+                        sampler: sampler.raw(),
+                        fault: &fault,
+                    },
+                    None,
+                )?
+                .output;
+            // SAFETY: run_sized returned after the command buffer completed, so
+            // the GPU no longer writes the live, one-word shared buffer.
+            let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            sample_domain_result(flags)?;
+            Ok(output)
+        })
     }
 
     /// Resolve a synthetic guest input view and run the trusted fixture kernel.
@@ -968,12 +1519,308 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         })
     }
 
+    /// Submit independent or intentionally ordered compute commands in one command buffer.
+    ///
+    /// Each tuple is `(source, entry, input, output_slot)`. Distinct slots are
+    /// independent and receive their own output buffers; a reused slot shares
+    /// one output buffer. A buffer-scope barrier is encoded between consecutive
+    /// dispatches, including across shared slots, so a later dispatch can read
+    /// an earlier write. Slots must be below the batch length. The trusted-kernel
+    /// requirements of [`Self::submit_words`] apply to every command. Use
+    /// [`Self::wait_batch`] with the returned token to collect every output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty or oversized batch, an invalid output
+    /// slot, a per-command validation failure, resource or encoding failure, or
+    /// a full in-flight or queued-command table.
+    pub fn submit_words_batch(
+        &self,
+        commands: &[(&str, &str, &[u32], usize)],
+    ) -> Result<Submission<'_>, MetalError> {
+        autoreleasepool(|_| {
+            let specs: Vec<BatchCommandSpec<'_>> = commands
+                .iter()
+                .map(|&(source, entry, input, output_slot)| BatchCommandSpec {
+                    source,
+                    entry,
+                    input,
+                    output_slot,
+                })
+                .collect();
+            self.submit_words_batch_inner(&specs, None)
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn submit_words_batch_gated(
+        &self,
+        commands: &[(&str, &str, &[u32], usize)],
+    ) -> Result<(Submission<'_>, SubmissionGate), MetalError> {
+        autoreleasepool(|_| {
+            let specs: Vec<BatchCommandSpec<'_>> = commands
+                .iter()
+                .map(|&(source, entry, input, output_slot)| BatchCommandSpec {
+                    source,
+                    entry,
+                    input,
+                    output_slot,
+                })
+                .collect();
+            let event = self
+                .device
+                .newSharedEvent()
+                .ok_or_else(|| MetalError::new("newSharedEvent", "gate creation failed"))?;
+            let submission = self.submit_words_batch_inner(&specs, Some(&event))?;
+            Ok((submission, SubmissionGate { event }))
+        })
+    }
+
+    fn submit_words_batch_inner(
+        &self,
+        commands: &[BatchCommandSpec<'_>],
+        gate: Option<&ProtocolObject<dyn MTLSharedEvent>>,
+    ) -> Result<Submission<'_>, MetalError> {
+        let host_start = self.begin_submission();
+        if commands.is_empty() || commands.len() > MAX_BATCH_COMMANDS {
+            return Err(MetalError::new(
+                "batch bounds",
+                format!("expected 1..={MAX_BATCH_COMMANDS} commands"),
+            ));
+        }
+        for (index, command) in commands.iter().enumerate() {
+            validate_words(command.source, command.entry, command.input)?;
+            if command.output_slot >= commands.len() {
+                return Err(MetalError::new(
+                    "batch output slot",
+                    format!(
+                        "command {index} names slot {}, outside 0..{}",
+                        command.output_slot,
+                        commands.len()
+                    ),
+                ));
+            }
+        }
+        self.submissions().check_batch_capacity(commands.len())?;
+
+        let mut pipelines = Vec::with_capacity(commands.len());
+        let mut widths = Vec::with_capacity(commands.len());
+        let mut build_times = Vec::with_capacity(commands.len());
+        for command in commands {
+            let (pipeline, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline(command.source, command.entry)?;
+            let limit = self.pipeline_group_width_limit(&pipeline);
+            let width = MAX_THREADS_PER_GROUP.min(command.input.len()).min(limit);
+            if width == 0 || command.input.len().div_ceil(width) > MAX_GROUPS {
+                return Err(MetalError::new(
+                    "dispatch bounds",
+                    "device or pipeline would require too many groups",
+                ));
+            }
+            pipelines.push(pipeline);
+            widths.push(width);
+            build_times.push((library_seconds, pipeline_seconds));
+        }
+
+        let slot_count = commands
+            .iter()
+            .map(|command| command.output_slot)
+            .max()
+            .expect("a nonempty batch has a maximum slot")
+            + 1;
+        let mut slot_words = vec![0_usize; slot_count];
+        for command in commands {
+            let words = &mut slot_words[command.output_slot];
+            *words = (*words).max(command.input.len());
+        }
+        for &words in &slot_words {
+            let byte_len = words.checked_mul(size_of::<u32>()).ok_or_else(|| {
+                MetalError::new("buffer bounds", "batch output byte count overflowed")
+            })?;
+            if byte_len > self.device.maxBufferLength() {
+                return Err(MetalError::new(
+                    "buffer bounds",
+                    "batch output exceeds device buffer limit",
+                ));
+            }
+        }
+
+        let alloc_start = Instant::now();
+        let mut pool = self
+            .buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut inputs = Vec::with_capacity(commands.len());
+        for command in commands {
+            match pool.acquire(&self.device, command.input) {
+                Ok(buffer) => inputs.push(Some(buffer)),
+                Err(error) => {
+                    for input in inputs.into_iter().flatten() {
+                        pool.release(input);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let poison: Vec<Vec<u32>> = slot_words
+            .iter()
+            .map(|&words| vec![0xA5A5_A5A5; words])
+            .collect();
+        let mut outputs = Vec::with_capacity(slot_count);
+        for words in &poison {
+            match pool.acquire(&self.device, words) {
+                Ok(buffer) => outputs.push(buffer),
+                Err(error) => {
+                    for input in inputs.into_iter().flatten() {
+                        pool.release(input);
+                    }
+                    for output in outputs {
+                        pool.release(output);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let alloc_seconds = alloc_start.elapsed().as_secs_f64();
+        drop(pool);
+
+        let mut table = self.submissions();
+        if let Err(error) = table.check_batch_capacity(commands.len()) {
+            drop(table);
+            self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+            return Err(error);
+        }
+        let id = table.next_id;
+        table.next_id = match id.checked_add(1) {
+            Some(next) => next,
+            None => {
+                drop(table);
+                self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+                return Err(MetalError::new("submission", "submission ids exhausted"));
+            }
+        };
+        let command = match self.queue.commandBufferWithUnretainedReferences() {
+            Some(command) => command,
+            None => {
+                drop(table);
+                self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+                return Err(MetalError::new(
+                    "commandBuffer",
+                    "command buffer creation failed",
+                ));
+            }
+        };
+        if let Some(gate) = gate {
+            command.encodeWaitForEvent_value(gate.as_ref(), 1);
+        }
+
+        let encode_start = Instant::now();
+        let encoder = match command.computeCommandEncoder() {
+            Some(encoder) => encoder,
+            None => {
+                drop(table);
+                self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+                return Err(MetalError::new(
+                    "computeCommandEncoder",
+                    "compute encoder creation failed",
+                ));
+            }
+        };
+        for (index, fixture) in commands.iter().enumerate() {
+            encoder.setComputePipelineState(&pipelines[index]);
+            // SAFETY: Every input and output slot is live, initialized and
+            // allocated by this device. Each kernel reads buffer zero and
+            // writes buffer one at offset zero; the barrier does not release
+            // ownership of either buffer.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(inputs[index].as_deref(), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(&outputs[fixture.output_slot]), 0, 1);
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(fixture.input.len()),
+                size(widths[index]),
+            );
+            if index + 1 < commands.len() {
+                if !encoder.respondsToSelector(sel!(memoryBarrierWithScope:)) {
+                    drop(table);
+                    self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+                    return Err(MetalError::new(
+                        "memoryBarrierWithScope",
+                        "this Metal runtime lacks compute buffer barriers",
+                    ));
+                }
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+        }
+        encoder.endEncoding();
+        let encode_seconds = encode_start.elapsed().as_secs_f64();
+        self.batch_barriers
+            .store(commands.len() - 1, Ordering::Relaxed);
+
+        let resources = InFlightResources {
+            command,
+            _pipelines: pipelines,
+            _inputs: inputs,
+            outputs,
+            _texture: None,
+            _sampler: None,
+            _fault: None,
+            gate: gate.map(Message::retain),
+            word_counts: slot_words,
+            output_slots: commands.iter().map(|c| c.output_slot).collect(),
+        };
+        let profiles = commands
+            .iter()
+            .zip(&resources.output_slots)
+            .zip(&build_times)
+            .map(
+                |((_fixture, slot), (library_seconds, pipeline_seconds))| RunProfile {
+                    library_seconds: *library_seconds,
+                    pipeline_seconds: *pipeline_seconds,
+                    gpu_seconds: 0.0,
+                    host_seconds: 0.0,
+                    alloc_seconds,
+                    encode_seconds: 0.0,
+                    commit_seconds: 0.0,
+                    wait_seconds: 0.0,
+                    readback_seconds: 0.0,
+                    output: vec![0; resources.word_counts[*slot]],
+                },
+            )
+            .collect();
+        let mut batch = BatchProfile {
+            commands: profiles,
+            gpu_seconds: 0.0,
+            host_seconds: 0.0,
+            encode_seconds,
+            commit_seconds: 0.0,
+            wait_seconds: 0.0,
+            readback_seconds: 0.0,
+        };
+        let commit_start = Instant::now();
+        resources.command.commit();
+        let commit_seconds = commit_start.elapsed().as_secs_f64();
+        batch.commit_seconds = commit_seconds;
+        table.entries.insert(
+            id,
+            SubmissionEntry {
+                resources: Some(resources),
+                result: Ok(SubmissionResult::Batch(batch)),
+                host_start,
+                command_count: commands.len(),
+                abandoned: false,
+                waiting: false,
+            },
+        );
+        Ok(Submission { context: self, id })
+    }
+
     /// Wait for this context's submission and return its readback and timings.
     ///
     /// # Errors
     ///
-    /// Returns an error for a token from another context, an unknown submission,
-    /// or a Metal completion failure.
+    /// Returns an error for a token from another context, a batch token, an
+    /// unknown submission, or a Metal completion failure.
     pub fn wait(&self, submission: Submission<'_>) -> Result<RunProfile, MetalError> {
         if !std::ptr::eq(self, submission.context) {
             return Err(MetalError::new(
@@ -984,13 +1831,73 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         autoreleasepool(|_| {
             let id = submission.id;
             std::mem::forget(submission);
-            let result = self.take_result(id);
+            let (result, host_seconds) = self.take_result(id)?;
             self.retire_completed();
-            result
+            let SubmissionResult::Single(mut profile) = result else {
+                return Err(MetalError::new("submission", "token belongs to a batch"));
+            };
+            if let Some(host_seconds) = host_seconds {
+                profile.host_seconds = host_seconds;
+            }
+            Ok(profile)
         })
     }
 
-    fn take_result(&self, id: u64) -> Result<RunProfile, MetalError> {
+    /// Wait for this context's batch and return one profile per command.
+    ///
+    /// The returned profiles are in submission order. Because one command
+    /// buffer carries the batch, its whole-buffer timings are repeated in each
+    /// profile's `gpu_seconds`, `host_seconds`, `encode_seconds`,
+    /// `commit_seconds`, `wait_seconds` and `readback_seconds` fields. The
+    /// `output` field is read from that command's output slot after the whole
+    /// batch completes, so commands sharing a slot see its final contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a token from another context, a single-submission
+    /// token, an unknown batch, or a Metal completion failure.
+    pub fn wait_batch(&self, submission: Submission<'_>) -> Result<Vec<RunProfile>, MetalError> {
+        if !std::ptr::eq(self, submission.context) {
+            return Err(MetalError::new(
+                "submission",
+                "token belongs to another context",
+            ));
+        }
+        autoreleasepool(|_| {
+            let id = submission.id;
+            std::mem::forget(submission);
+            let (result, host_seconds) = self.take_result(id)?;
+            self.retire_completed();
+            let SubmissionResult::Batch(batch) = result else {
+                return Err(MetalError::new(
+                    "submission",
+                    "token belongs to a single dispatch",
+                ));
+            };
+            let BatchProfile {
+                mut commands,
+                gpu_seconds,
+                host_seconds: batch_host_seconds,
+                encode_seconds,
+                commit_seconds,
+                wait_seconds,
+                readback_seconds,
+                ..
+            } = batch;
+            let host_seconds = host_seconds.unwrap_or(batch_host_seconds);
+            for profile in &mut commands {
+                profile.gpu_seconds = gpu_seconds;
+                profile.host_seconds = host_seconds;
+                profile.encode_seconds = encode_seconds;
+                profile.commit_seconds = commit_seconds;
+                profile.wait_seconds = wait_seconds;
+                profile.readback_seconds = readback_seconds;
+            }
+            Ok(commands)
+        })
+    }
+
+    fn take_result(&self, id: u64) -> Result<(SubmissionResult, Option<f64>), MetalError> {
         let unknown = || MetalError::new("submission", "unknown submission id");
         let command = {
             let mut table = self.submissions();
@@ -1007,7 +1914,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             start.elapsed().as_secs_f64()
         });
 
-        let (result, host_seconds, retired) = {
+        let (mut result, host_seconds, retired) = {
             let mut table = self.submissions();
             let entry = table.entries.get_mut(&id).ok_or_else(unknown)?;
             entry.waiting = false;
@@ -1029,12 +1936,12 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         if let Some(buffers) = retired {
             self.recycle_buffers(vec![buffers]);
         }
-        let mut profile = result?;
-        profile.wait_seconds = wait_seconds;
-        if let Some(host_seconds) = host_seconds {
-            profile.host_seconds = host_seconds;
+        match &mut result {
+            Ok(SubmissionResult::Single(profile)) => profile.wait_seconds = wait_seconds,
+            Ok(SubmissionResult::Batch(batch)) => batch.wait_seconds = wait_seconds,
+            Err(..) => {}
         }
-        Ok(profile)
+        Ok((result?, host_seconds))
     }
 
     /// Run trusted MSL with an explicit one-dimensional threadgroup width.
@@ -1137,7 +2044,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             ));
         }
 
-        let byte_len = input.len() * size_of::<u32>();
+        let flat = matches!(input, ComputeInput::FlatWords(_));
+        let output_word_count = input.len() * if flat { 4 } else { 1 };
+        let byte_len = output_word_count * size_of::<u32>();
         if byte_len > self.device.maxBufferLength() {
             return Err(MetalError::new(
                 "buffer bounds",
@@ -1150,13 +2059,22 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut input_buffer = match input {
-            ComputeInput::Words(words) => Some(pool.acquire(&self.device, words)?),
+            ComputeInput::Words(words)
+            | ComputeInput::WordsZeroed(words)
+            | ComputeInput::FlatWords(words) => Some(pool.acquire(&self.device, words)?),
             ComputeInput::SampledTexture { coords, .. } => {
                 Some(pool.acquire(&self.device, coords)?)
             }
+            ComputeInput::WordsImage { words, .. }
+            | ComputeInput::WordsImageStore { words, .. }
+            | ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
-        let words = vec![0xA5A5_A5A5; input.len()];
+        let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
+            vec![0; output_word_count]
+        } else {
+            vec![0xA5A5_A5A5; input.len()]
+        };
         let output_buffer = match pool.acquire(&self.device, &words) {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -1172,8 +2090,8 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         if let Err(error) = table.check_capacity() {
             drop(table);
             self.recycle_buffers(vec![RetiredBuffers {
-                input: input_buffer,
-                output: output_buffer,
+                inputs: vec![input_buffer],
+                outputs: vec![output_buffer],
             }]);
             return Err(error);
         }
@@ -1183,8 +2101,8 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             None => {
                 drop(table);
                 self.recycle_buffers(vec![RetiredBuffers {
-                    input: input_buffer,
-                    output: output_buffer,
+                    inputs: vec![input_buffer],
+                    outputs: vec![output_buffer],
                 }]);
                 return Err(MetalError::new("submission", "submission ids exhausted"));
             }
@@ -1195,8 +2113,8 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             None => {
                 drop(table);
                 self.recycle_buffers(vec![RetiredBuffers {
-                    input: input_buffer,
-                    output: output_buffer,
+                    inputs: vec![input_buffer],
+                    outputs: vec![output_buffer],
                 }]);
                 return Err(MetalError::new(
                     "commandBuffer",
@@ -1212,8 +2130,8 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             None => {
                 drop(table);
                 self.recycle_buffers(vec![RetiredBuffers {
-                    input: input_buffer,
-                    output: output_buffer,
+                    inputs: vec![input_buffer],
+                    outputs: vec![output_buffer],
                 }]);
                 return Err(MetalError::new(
                     "computeCommandEncoder",
@@ -1236,7 +2154,26 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                     encoder.setTexture_atIndex(Some(texture), 0);
                     encoder.setSamplerState_atIndex(Some(sampler), 0);
                 }
-                ComputeInput::Words(..) => {}
+                ComputeInput::WordsImage { texture, .. } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                }
+                ComputeInput::WordsImageStore { texture, fault, .. } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                    encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
+                }
+                ComputeInput::WordsSampled {
+                    texture,
+                    sampler,
+                    fault,
+                    ..
+                } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                    encoder.setSamplerState_atIndex(Some(sampler), 0);
+                    encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
+                }
+                ComputeInput::Words(..)
+                | ComputeInput::WordsZeroed(..)
+                | ComputeInput::FlatWords(..) => {}
             }
             if let Some(buffer) = input_buffer.as_deref() {
                 encoder.setBuffer_offset_atIndex(Some(buffer), 0, 0);
@@ -1246,22 +2183,39 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         encoder.dispatchThreads_threadsPerThreadgroup(size(input.len()), size(width));
         encoder.endEncoding();
         let encode_seconds = encode_start.elapsed().as_secs_f64();
-        let (texture, sampler) = match input {
-            ComputeInput::Texture(texture, _) => (Some(texture.retain()), None),
+        let (texture, sampler, fault) = match input {
+            ComputeInput::FlatWords(_) => (None, None, None),
+            ComputeInput::Texture(texture, _) => (Some(texture.retain()), None, None),
             ComputeInput::SampledTexture {
                 texture, sampler, ..
-            } => (Some(texture.retain()), Some(sampler.retain())),
-            ComputeInput::Words(_) => (None, None),
+            } => (Some(texture.retain()), Some(sampler.retain()), None),
+            ComputeInput::WordsImage { texture, .. } => (Some(texture.retain()), None, None),
+            ComputeInput::WordsImageStore { texture, fault, .. } => {
+                (Some(texture.retain()), None, Some(fault.retain()))
+            }
+            ComputeInput::WordsSampled {
+                texture,
+                sampler,
+                fault,
+                ..
+            } => (
+                Some(texture.retain()),
+                Some(sampler.retain()),
+                Some(fault.retain()),
+            ),
+            ComputeInput::Words(_) | ComputeInput::WordsZeroed(_) => (None, None, None),
         };
         let resources = InFlightResources {
             command,
-            _pipeline: pipeline,
-            _input: input_buffer,
-            output: output_buffer,
+            _pipelines: vec![pipeline],
+            _inputs: vec![input_buffer],
+            outputs: vec![output_buffer],
             _texture: texture,
             _sampler: sampler,
+            _fault: fault,
             gate: gate.map(Message::retain),
-            word_count: input.len(),
+            word_counts: vec![output_word_count],
+            output_slots: Vec::new(),
         };
         let commit_start = Instant::now();
         resources.command.commit();
@@ -1270,7 +2224,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             id,
             SubmissionEntry {
                 resources: Some(resources),
-                result: Ok(RunProfile {
+                result: Ok(SubmissionResult::Single(RunProfile {
                     library_seconds,
                     pipeline_seconds,
                     gpu_seconds: 0.0,
@@ -1281,8 +2235,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                     wait_seconds: 0.0,
                     readback_seconds: 0.0,
                     output: words,
-                }),
+                })),
                 host_start,
+                command_count: 1,
                 abandoned: false,
                 waiting: false,
             },
@@ -1338,15 +2293,32 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         let library_seconds = library_start.elapsed().as_secs_f64();
         let function = find_function(&library, entry)?;
         let pipeline_start = Instant::now();
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|error| {
-                MetalError::new(
-                    "newComputePipelineStateWithFunction",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
+        let pipeline = {
+            let mut archive_guard = self
+                .binary_archive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(archive) = archive_guard.as_mut() {
+                if archive.shader_validation() != shader_validation {
+                    return Err(MetalError::new(
+                        "prepare_compute_pipeline",
+                        "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                    ));
+                }
+                let built = archive.compile_compute_pipeline(&self.device, &function)?;
+                archive.add_compute_function(&function)?;
+                built
+            } else {
+                self.device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|error| {
+                        MetalError::new(
+                            "newComputePipelineStateWithFunction",
+                            error.localizedDescription().to_string(),
+                        )
+                    })?
+            }
+        };
         let pipeline_seconds = pipeline_start.elapsed().as_secs_f64();
         if shader_validation {
             verify_shader_validation(&pipeline)?;
@@ -1378,6 +2350,68 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .min(pipeline.maxTotalThreadsPerThreadgroup())
     }
 
+    pub(crate) fn run_resident_words(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &ProtocolObject<dyn MTLBuffer>,
+        output: &ProtocolObject<dyn MTLBuffer>,
+        word_count: usize,
+        residency_set: &ProtocolObject<dyn MTLResidencySet>,
+    ) -> Result<(), MetalError> {
+        if word_count == 0 || word_count > MAX_GRID_WORDS {
+            return Err(MetalError::new(
+                "grid bounds",
+                format!("expected 1 to {MAX_GRID_WORDS} resident compute words"),
+            ));
+        }
+        validate_source(source, &[entry])?;
+        let required_bytes = word_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| MetalError::new("buffer bounds", "word count byte size overflow"))?;
+        if input.length() < required_bytes || output.length() < required_bytes {
+            return Err(MetalError::new(
+                "buffer bounds",
+                "resident input or output buffer is smaller than the dispatched word count",
+            ));
+        }
+        let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
+        let width_limit = self.pipeline_group_width_limit(&pipeline);
+        let group_width = word_count
+            .min(MAX_THREADS_PER_GROUP)
+            .min(width_limit)
+            .max(1);
+
+        autoreleasepool(|_| {
+            let command = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("commandBuffer", "failed to create buffer"))?;
+            if !command.respondsToSelector(sel!(useResidencySet:)) {
+                return Err(MetalError::new(
+                    MetalError::RESIDENCY_UNAVAILABLE,
+                    "MTLCommandBuffer lacks useResidencySet:",
+                ));
+            }
+            command.useResidencySet(residency_set);
+
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "failed to create compute encoder")
+            })?;
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Input and output buffers stay retained on this thread until
+            // complete_command waits for GPU completion; indices 0 and 1 match the
+            // trusted MSL fixture ABI and neither slice aliases.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(group_width));
+            encoder.endEncoding();
+            complete_command(&command)
+        })
+    }
+
     fn new_buffer(
         &self,
         words: &[u32],
@@ -1394,6 +2428,128 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         }
         .ok_or_else(|| MetalError::new("newBufferWithBytes", "shared buffer allocation failed"))
     }
+}
+
+/// The guard bits a translated sample kernel sets in its fault word. They are
+/// `xenora_shader::SAMPLE_FAULT_LOD` and `SAMPLE_FAULT_COORDINATES`; the metal
+/// crate does not depend on the shader crate, so the values are repeated here
+/// and pinned by the native sample tests.
+const SAMPLE_FAULT_LOD: u32 = 1;
+const SAMPLE_FAULT_COORDINATES: u32 = 2;
+
+/// Refuse a dispatch whose fault word reports an out-of-domain active lane.
+fn sample_domain_result(flags: u32) -> Result<(), MetalError> {
+    if flags == 0 {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if flags & SAMPLE_FAULT_LOD != 0 {
+        reasons.push("an active lane's explicit LOD is not a whole mip level");
+    }
+    if flags & SAMPLE_FAULT_COORDINATES != 0 {
+        reasons.push("an active lane's texture coordinate is NaN or infinite");
+    }
+    if flags & !(SAMPLE_FAULT_LOD | SAMPLE_FAULT_COORDINATES) != 0 {
+        reasons.push("the kernel set an unknown fault bit");
+    }
+    Err(MetalError::new("image sample domain", reasons.join("; ")))
+}
+
+/// Refuse a dispatch whose fault word reports an out-of-domain typed store.
+/// Bits 1 and 2 are pinned to `xenora_shader`'s typed-store bounds/data bits.
+fn image_store_domain_result(flags: u32) -> Result<(), MetalError> {
+    if flags == 0 {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if flags & 1 != 0 {
+        reasons.push("an active lane's typed image store is outside the resource");
+    }
+    if flags & 2 != 0 {
+        reasons.push("an active lane's typed image store data is NaN or infinite");
+    }
+    if flags & !3 != 0 {
+        reasons.push("the kernel set an unknown fault bit");
+    }
+    Err(MetalError::new("image store domain", reasons.join("; ")))
+}
+
+/// Validate the T# the synthetic input carries against a bound RGBA8 texture.
+/// Returns the descriptor's last mip level for sampler validation by callers
+/// that have one.
+fn validate_image_resource_binding(
+    input: &[u32],
+    texture: &crate::texture_pipeline::MetalRgba8Texture,
+) -> Result<u32, MetalError> {
+    use xenora_ref::texture_sampling;
+
+    let resource: [u32; 8] = input
+        .get(0..8)
+        .ok_or_else(|| {
+            MetalError::new(
+                "image resource descriptor",
+                "input has fewer than eight descriptor words",
+            )
+        })?
+        .try_into()
+        .expect("a slice of length eight");
+    let (desc, _base) = texture_sampling::parse_resource_descriptor(resource)
+        .map_err(|error| MetalError::new("image resource descriptor", error.to_string()))?;
+    let bound = texture.desc();
+    if (desc.width, desc.height, desc.mips) != (bound.width, bound.height, bound.mips) {
+        return Err(MetalError::new(
+            "image resource descriptor",
+            "descriptor disagrees with the bound texture width, height or mip count",
+        ));
+    }
+    Ok(desc.mips - 1)
+}
+
+/// Validate the T# and S# the synthetic input carries against the bound texture
+/// and sampler state before a translated sample runs.
+///
+/// The descriptor words are parsed with the `xenora-ref` reference functions so
+/// the GPU path and the CPU oracle agree on what a valid descriptor is. The
+/// crate graph permits the dependency (the reference crate has no dependencies
+/// of its own); the shared copy alternative was not needed.
+fn validate_image_binding(
+    input: &[u32],
+    texture: &crate::texture_pipeline::MetalRgba8Texture,
+    sampler: &crate::sampler::MetalSampler,
+) -> Result<(), MetalError> {
+    use xenora_ref::texture_sampling;
+
+    let last_level = validate_image_resource_binding(input, texture)?;
+    let sampler_words: [u32; 4] = input
+        .get(8..12)
+        .ok_or_else(|| {
+            MetalError::new(
+                "image sampler descriptor",
+                "input has fewer than twelve descriptor words",
+            )
+        })?
+        .try_into()
+        .expect("a slice of length four");
+    texture_sampling::validate_sampler_descriptor(sampler_words, last_level)
+        .map_err(|error| MetalError::new("image sampler descriptor", error.to_string()))?;
+
+    let state = sampler.desc();
+    let nearest = |filter: FilterMode| matches!(filter, FilterMode::Nearest);
+    let clamp = |mode: AddressMode| matches!(mode, AddressMode::ClampToEdge);
+    if !nearest(state.min_filter)
+        || !nearest(state.mag_filter)
+        || !nearest(state.mip_filter)
+        || !clamp(state.address_u)
+        || !clamp(state.address_v)
+        || state.min_lod != 0.0
+        || state.max_lod < last_level as f32
+    {
+        return Err(MetalError::new(
+            "image sampler descriptor",
+            "descriptor disagrees with the bound sampler state",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_words(source: &str, entry: &str, input: &[u32]) -> Result<(), MetalError> {
@@ -1443,7 +2599,9 @@ fn find_function(
         .ok_or_else(|| MetalError::new("newFunctionWithName", format!("missing entry {entry}")))
 }
 
-fn complete_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
+pub(crate) fn complete_command(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), MetalError> {
     command.commit();
     wait_command(command)
 }
@@ -1454,14 +2612,14 @@ fn wait_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Me
     check_command_status(command, command.status())
 }
 
-fn is_terminal(status: MTLCommandBufferStatus) -> bool {
+pub(crate) fn is_terminal(status: MTLCommandBufferStatus) -> bool {
     matches!(
         status,
         MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
     )
 }
 
-fn check_command_status(
+pub(crate) fn check_command_status(
     command: &ProtocolObject<dyn MTLCommandBuffer>,
     status: MTLCommandBufferStatus,
 ) -> Result<(), MetalError> {

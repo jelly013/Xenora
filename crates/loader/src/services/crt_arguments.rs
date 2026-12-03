@@ -15,8 +15,10 @@
 //! Xenora's choice, because nothing public describes it: what
 //! `_configure_narrow_argv` and `_initialize_narrow_environment` do. The
 //! arguments come from the host, as bytes with no code page; wildcards are not
-//! expanded; and the environment table is empty.
+//! expanded; and the environment initialization snapshots the process
+//! environment block into the CRT's own copy, as the CRT does at startup.
 
+use super::startup_info::command_line_fits;
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::fmt;
@@ -27,9 +29,8 @@ const EINVAL: i32 = 22;
 const NO_ARGUMENTS: i32 = 0;
 const UNEXPANDED_ARGUMENTS: i32 = 1;
 const EXPANDED_ARGUMENTS: i32 = 2;
-/// Windows limits a command line to 32,767 characters including its
-/// terminator (`CreateProcess`). The same bound is applied here to the
-/// arguments with their terminators.
+/// Xenora's separate byte budget for raw UTF-8 arguments, including their
+/// terminators. The quoted command line has a UTF-16 limit of its own.
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 32_767;
 
 /// Why [`super::ServicesState::set_program_arguments`] refused its input.
@@ -37,8 +38,9 @@ pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 32_767;
 pub enum ProgramArgumentsError {
     /// An argument holds a NUL byte, which would end it early in the guest.
     ContainsNul,
-    /// The arguments and their terminators exceed
-    /// [`MAX_PROGRAM_ARGUMENT_BYTES`].
+    /// The raw arguments and their terminators exceed
+    /// [`MAX_PROGRAM_ARGUMENT_BYTES`], or the quoted command line exceeds
+    /// 32,767 UTF-16 units including the terminator.
     TooLong,
     /// The guest has already built `__argv` or read its command line; it would
     /// not see a change.
@@ -49,7 +51,9 @@ impl fmt::Display for ProgramArgumentsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ContainsNul => "a program argument contains a NUL byte",
-            Self::TooLong => "the program arguments exceed 32,767 bytes",
+            Self::TooLong => {
+                "program arguments exceed 32,767 UTF-8 bytes or the quoted command line exceeds 32,767 UTF-16 units (including terminators)"
+            }
             Self::AlreadyConfigured => "the guest has already configured its arguments",
         })
     }
@@ -89,8 +93,11 @@ impl CrtArguments {
         if arguments.iter().any(|argument| argument.contains('\0')) {
             return Err(ProgramArgumentsError::ContainsNul);
         }
-        let bytes: usize = arguments.iter().map(|argument| argument.len() + 1).sum();
-        if bytes > MAX_PROGRAM_ARGUMENT_BYTES {
+        let bytes = arguments
+            .iter()
+            .map(|argument| argument.len() + 1)
+            .fold(0, usize::saturating_add);
+        if bytes > MAX_PROGRAM_ARGUMENT_BYTES || !command_line_fits(arguments) {
             return Err(ProgramArgumentsError::TooLong);
         }
         self.supplied = Some(
@@ -179,18 +186,66 @@ impl CrtArguments {
         Ok(0)
     }
 
-    /// `_initialize_narrow_environment`. Points `_environ` at an empty table,
-    /// one null pointer, once.
+    /// `_initialize_narrow_environment`. Seeds the CRT's own environment
+    /// from the process environment block once, as the CRT snapshots it at
+    /// startup, then points `_environ` at the table over the CRT-owned
+    /// strings.
     pub(super) fn initialize_environment(
         &mut self,
         memory: &mut GuestMemory,
+        entries: &[(String, String)],
+        crt_environment: &mut Vec<(String, u64)>,
     ) -> Result<i32, ExitReason> {
         if !self.environment_initialized {
-            let table = memory.map_heap_allocation(PROCESS_HEAP, 8).map_err(fault)?;
-            let environ = self.address(memory, Variable::Environ)?;
-            memory.write_u64(environ, table).map_err(fault)?;
+            // The CRT copies the process block into its own environment at
+            // startup: every variable becomes a CRT-owned `NAME=value`
+            // string the logical copy carries. A variable the program
+            // already inserted through `_putenv` keeps its CRT-owned form,
+            // as the CRT's own copy wins over the block it started from.
+            for (name, value) in entries {
+                if crt_environment
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                let bytes = format!("{name}={value}").into_bytes();
+                let allocation = memory
+                    .map_heap_allocation(PROCESS_HEAP, bytes.len() + 1)
+                    .map_err(fault)?;
+                memory.write_bytes(allocation, &bytes).map_err(fault)?;
+                memory
+                    .write_u8(allocation + bytes.len() as u64, 0)
+                    .map_err(fault)?;
+                crt_environment.push((name.clone(), allocation));
+            }
+            self.rebuild_environment_table(memory, crt_environment)?;
             self.environment_initialized = true;
         }
         Ok(0)
+    }
+
+    /// The `_environ` table over the CRT environment's strings, rebuilt as
+    /// the CRT rebuilds it when the environment changes: one pointer per
+    /// CRT-owned `NAME=value` string, in the copy's order, then the null
+    /// terminator. Only the table is new; the strings are the CRT-owned
+    /// allocations the copy already names, and the retired tables leak the
+    /// way the CRT's own reallocation leaves the old ones unreachable.
+    pub(super) fn rebuild_environment_table(
+        &mut self,
+        memory: &mut GuestMemory,
+        crt_environment: &[(String, u64)],
+    ) -> Result<(), ExitReason> {
+        let table = memory
+            .map_heap_allocation(PROCESS_HEAP, 8 * (crt_environment.len() + 1))
+            .map_err(fault)?;
+        for (index, (_, pointer)) in crt_environment.iter().enumerate() {
+            memory
+                .write_u64(table + 8 * index as u64, *pointer)
+                .map_err(fault)?;
+        }
+        let environ = self.address(memory, Variable::Environ)?;
+        memory.write_u64(environ, table).map_err(fault)?;
+        Ok(())
     }
 }

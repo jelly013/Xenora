@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Semantic primitives for the SSE to SSE4.1 moves and packed integer forms.
+//! Semantic primitives for the SSE to SSE4.2 moves and packed integer forms.
 //!
 //! Lane 0 is the least significant. Every instruction is all-or-nothing and only
-//! PTEST changes RFLAGS. Floating-point arithmetic is in [`crate::x86_float`].
+//! PTEST changes RFLAGS here. Floating-point arithmetic is in
+//! [`crate::x86_float`], the string compares are in [`crate::x86_strings`].
 
 use crate::cpu::{CpuState, ExitReason, Mxcsr, RFlags};
 use crate::memory::GuestMemory;
+use crate::x86_avx;
 use crate::x86_decode::{Encoding, Insn, RegOperand, RmOperand};
 use crate::x86_exec::{
     address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
 };
 use crate::x86_float;
-use crate::x86_table::{FORMS, Op};
+use crate::x86_strings;
+use crate::x86_table::{FORMS, LaneBinaryKind, LaneBinaryRule, Op, lane_binary_rule};
 
 fn lane_mask(bits: u32) -> u128 {
     (1 << bits) - 1
@@ -158,6 +161,14 @@ fn widen(value: u128, from: u32, to: u32, sign: bool) -> u128 {
     })
 }
 
+/// Widen consecutive source lanes into the low and high destination halves.
+pub(crate) fn widen_pair(value: u128, from: u32, to: u32, sign: bool) -> [u128; 2] {
+    [
+        widen(value, from, to, sign),
+        widen(value >> (128 / to * from), from, to, sign),
+    ]
+}
+
 /// Eight sums of four byte differences. A block of `b` chosen by the two low bits
 /// of `imm` is compared with `a` from byte 0 or, by bit 2, byte 4 onwards.
 fn sums_of_differences(a: u128, b: u128, imm: u64) -> u128 {
@@ -173,6 +184,20 @@ fn sums_of_differences(a: u128, b: u128, imm: u64) -> u128 {
 fn blend(old: u128, source: u128, bits: u32, imm: u64) -> u128 {
     build(bits, |index| {
         let chosen = imm >> index & 1 != 0;
+        lane(if chosen { source } else { old }, bits, index)
+    })
+}
+
+/// Lanes of `source` where the sign bit of the same lane of `control` is set, else
+/// of `old`, for the blends by a register.
+pub(crate) fn select(op: Op, old: u128, source: u128, control: u128) -> u128 {
+    let bits = match op {
+        Op::Pblendvb => 8,
+        Op::Blendvps => 32,
+        _ => 64,
+    };
+    build(bits, |index| {
+        let chosen = lane(control, bits, index) >> (bits - 1) != 0;
         lane(if chosen { source } else { old }, bits, index)
     })
 }
@@ -198,42 +223,46 @@ fn smallest_word(value: u128) -> u128 {
     })
 }
 
+/// Execute one generated lane-wise packed integer rule.
+fn execute_lane_binary(rule: LaneBinaryRule, a: u128, b: u128) -> u128 {
+    let bits = u32::from(rule.bits);
+    match rule.kind {
+        LaneBinaryKind::BitAnd => a & b,
+        LaneBinaryKind::BitAndNot => !a & b,
+        LaneBinaryKind::BitOr => a | b,
+        LaneBinaryKind::BitXor => a ^ b,
+        LaneBinaryKind::AddWrap => map(a, b, bits, u64::wrapping_add),
+        LaneBinaryKind::SubWrap => map(a, b, bits, u64::wrapping_sub),
+        LaneBinaryKind::AddSaturateSigned => {
+            map_signed(a, b, bits, |x, y| saturate(x.saturating_add(y), bits))
+        }
+        LaneBinaryKind::SubSaturateSigned => {
+            map_signed(a, b, bits, |x, y| saturate(x.saturating_sub(y), bits))
+        }
+        LaneBinaryKind::AddSaturateUnsigned => map(a, b, bits, |x, y| {
+            let max = lane_mask(bits) as u64;
+            if x > max - y { max } else { x + y }
+        }),
+        LaneBinaryKind::SubSaturateUnsigned => map(a, b, bits, u64::saturating_sub),
+        LaneBinaryKind::Equal => map(a, b, bits, |x, y| all_ones(x == y)),
+        LaneBinaryKind::GreaterSigned => map_signed(a, b, bits, |x, y| all_ones(x > y) as i64),
+        LaneBinaryKind::MinUnsigned => map(a, b, bits, u64::min),
+        LaneBinaryKind::MaxUnsigned => map(a, b, bits, u64::max),
+        LaneBinaryKind::MinSigned => map_signed(a, b, bits, i64::min),
+        LaneBinaryKind::MaxSigned => map_signed(a, b, bits, i64::max),
+        LaneBinaryKind::AverageUnsigned => {
+            map(a, b, bits, |x, y| (x >> 1) + (y >> 1) + ((x | y) & 1))
+        }
+        LaneBinaryKind::MultiplyLow => map(a, b, bits, u64::wrapping_mul),
+    }
+}
+
 /// Result of a two-source packed operation.
-fn packed(op: Op, a: u128, b: u128) -> u128 {
+pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
+    if let Some(rule) = lane_binary_rule(op) {
+        return execute_lane_binary(rule, a, b);
+    }
     match op {
-        Op::Pand => a & b,
-        Op::Pandn => !a & b,
-        Op::Por => a | b,
-        Op::Pxor => a ^ b,
-        Op::Paddb => map(a, b, 8, u64::wrapping_add),
-        Op::Paddw => map(a, b, 16, u64::wrapping_add),
-        Op::Paddd => map(a, b, 32, u64::wrapping_add),
-        Op::Paddq => map(a, b, 64, u64::wrapping_add),
-        Op::Psubb => map(a, b, 8, u64::wrapping_sub),
-        Op::Psubw => map(a, b, 16, u64::wrapping_sub),
-        Op::Psubd => map(a, b, 32, u64::wrapping_sub),
-        Op::Psubq => map(a, b, 64, u64::wrapping_sub),
-        Op::Paddsb => map_signed(a, b, 8, |x, y| saturate(x + y, 8)),
-        Op::Paddsw => map_signed(a, b, 16, |x, y| saturate(x + y, 16)),
-        Op::Psubsb => map_signed(a, b, 8, |x, y| saturate(x - y, 8)),
-        Op::Psubsw => map_signed(a, b, 16, |x, y| saturate(x - y, 16)),
-        Op::Paddusb => map(a, b, 8, |x, y| (x + y).min(0xFF)),
-        Op::Paddusw => map(a, b, 16, |x, y| (x + y).min(0xFFFF)),
-        Op::Psubusb => map(a, b, 8, u64::saturating_sub),
-        Op::Psubusw => map(a, b, 16, u64::saturating_sub),
-        Op::Pcmpeqb => map(a, b, 8, |x, y| all_ones(x == y)),
-        Op::Pcmpeqw => map(a, b, 16, |x, y| all_ones(x == y)),
-        Op::Pcmpeqd => map(a, b, 32, |x, y| all_ones(x == y)),
-        Op::Pcmpgtb => map_signed(a, b, 8, |x, y| all_ones(x > y) as i64),
-        Op::Pcmpgtw => map_signed(a, b, 16, |x, y| all_ones(x > y) as i64),
-        Op::Pcmpgtd => map_signed(a, b, 32, |x, y| all_ones(x > y) as i64),
-        Op::Pminub => map(a, b, 8, u64::min),
-        Op::Pmaxub => map(a, b, 8, u64::max),
-        Op::Pminsw => map_signed(a, b, 16, i64::min),
-        Op::Pmaxsw => map_signed(a, b, 16, i64::max),
-        Op::Pavgb => map(a, b, 8, |x, y| (x + y + 1) >> 1),
-        Op::Pavgw => map(a, b, 16, |x, y| (x + y + 1) >> 1),
-        Op::Pmullw => map(a, b, 16, u64::wrapping_mul),
         Op::Pmulhw => map_signed(a, b, 16, |x, y| (x * y) >> 16),
         Op::Pmulhuw => map(a, b, 16, |x, y| (x * y) >> 16),
         Op::Pmuludq => map(a, b, 64, |x, y| (x & 0xFFFF_FFFF) * (y & 0xFFFF_FFFF)),
@@ -268,17 +297,7 @@ fn packed(op: Op, a: u128, b: u128) -> u128 {
             let low = |value| signed(lane(value, 32, 2 * index), 32);
             (low(a) * low(b)) as u64
         }),
-        Op::Pmulld => map(a, b, 32, u64::wrapping_mul),
-        Op::Pcmpeqq => map(a, b, 64, |x, y| all_ones(x == y)),
         Op::Packusdw => pack(a, b, 32, saturate_unsigned),
-        Op::Pminsb => map_signed(a, b, 8, i64::min),
-        Op::Pmaxsb => map_signed(a, b, 8, i64::max),
-        Op::Pminsd => map_signed(a, b, 32, i64::min),
-        Op::Pmaxsd => map_signed(a, b, 32, i64::max),
-        Op::Pminuw => map(a, b, 16, u64::min),
-        Op::Pmaxuw => map(a, b, 16, u64::max),
-        Op::Pminud => map(a, b, 32, u64::min),
-        Op::Pmaxud => map(a, b, 32, u64::max),
         Op::Phminposuw => smallest_word(b),
         Op::Pmovsxbw => widen(b, 8, 16, true),
         Op::Pmovsxbd => widen(b, 8, 32, true),
@@ -311,6 +330,226 @@ fn packed(op: Op, a: u128, b: u128) -> u128 {
         // Vector counts are the low 64 bits of the source.
         _ => shift(op, a, b as u64),
     }
+}
+
+/// AES field multiplication in GF(2^8), with the AES polynomial x^8+x^4+x^3+x+1.
+fn aes_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        b >>= 1;
+        a = (a << 1) ^ (if a & 0x80 != 0 { 0x1B } else { 0 });
+    }
+    product
+}
+
+/// Carry-less product of two qwords, computed bit by bit as the SDM operation
+/// section describes. The product of two 64-bit operands fits in 128 bits.
+pub(crate) fn carryless_product(a: u64, b: u64) -> u128 {
+    let mut product = 0u128;
+    for index in 0..64 {
+        if b >> index & 1 != 0 {
+            product ^= u128::from(a) << index;
+        }
+    }
+    product
+}
+
+/// SDM Vol. 2, Table 4-13: imm8[0] selects a qword of the first source and
+/// imm8[4] selects one of the second. Every other immediate bit is ignored.
+pub(crate) fn carryless_multiply_selected(first: u128, source: u128, imm: u64) -> u128 {
+    let a = if imm & 0x01 != 0 {
+        (first >> 64) as u64
+    } else {
+        first as u64
+    };
+    let b = if imm & 0x10 != 0 {
+        (source >> 64) as u64
+    } else {
+        source as u64
+    };
+    carryless_product(a, b)
+}
+
+/// Multiplicative inverse in the AES field. Zero maps to zero, as FIPS 197's
+/// S-box definition does.
+fn aes_inverse(value: u8) -> u8 {
+    if value == 0 {
+        return 0;
+    }
+    let mut result = 1;
+    let mut base = value;
+    let mut exponent = 254;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = aes_mul(result, base);
+        }
+        base = aes_mul(base, base);
+        exponent >>= 1;
+    }
+    result
+}
+
+/// FIPS 197 SubBytes transformation: invert in GF(2^8), then apply the affine
+/// transform. The inverse table is derived by search, never copied in.
+fn aes_sbox(value: u8) -> u8 {
+    let inverse = aes_inverse(value);
+    inverse
+        ^ inverse.rotate_left(1)
+        ^ inverse.rotate_left(2)
+        ^ inverse.rotate_left(3)
+        ^ inverse.rotate_left(4)
+        ^ 0x63
+}
+
+fn aes_inverse_sbox(value: u8) -> u8 {
+    (0..=u8::MAX)
+        .find(|&candidate| aes_sbox(candidate) == value)
+        .expect("every AES byte has an S-box preimage")
+}
+
+/// The 16 bytes are a column-major 4x4 state. Row r moves r columns left on
+/// ShiftRows and right on InvShiftRows.
+fn aes_shift_rows(state: [u8; 16], inverse: bool) -> [u8; 16] {
+    let mut out = [0; 16];
+    for row in 0..4 {
+        for column in 0..4 {
+            let from = (column + if inverse { 4 - row } else { row }) % 4;
+            out[row + 4 * column] = state[row + 4 * from];
+        }
+    }
+    out
+}
+
+fn aes_sub_bytes(state: [u8; 16], inverse: bool) -> [u8; 16] {
+    let mut out = state;
+    for byte in &mut out {
+        *byte = if inverse {
+            aes_inverse_sbox(*byte)
+        } else {
+            aes_sbox(*byte)
+        };
+    }
+    out
+}
+
+fn aes_mix_columns(state: [u8; 16], inverse: bool) -> [u8; 16] {
+    // Rows of the forward and inverse column matrices, where 1, 2 and 3 are
+    // field elements and 9, 11, 13 and 14 come from the inverse polynomial.
+    const FORWARD: [[u8; 4]; 4] = [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]];
+    const INVERSE: [[u8; 4]; 4] = [
+        [14, 11, 13, 9],
+        [9, 14, 11, 13],
+        [13, 9, 14, 11],
+        [11, 13, 9, 14],
+    ];
+    let matrix = if inverse { INVERSE } else { FORWARD };
+    let mut out = [0; 16];
+    for column in 0..4 {
+        for row in 0..4 {
+            let mut value = 0;
+            for index in 0..4 {
+                value ^= aes_mul(matrix[row][index], state[4 * column + index]);
+            }
+            out[4 * column + row] = value;
+        }
+    }
+    out
+}
+
+/// AESENC and AESDEC and their last-round forms, in the SDM's operation order.
+fn aes_round(op: Op, state: u128, round_key: u128) -> u128 {
+    let inverse = matches!(op, Op::Aesdec | Op::Aesdeclast);
+    let mut bytes = aes_shift_rows(state.to_le_bytes(), inverse);
+    bytes = aes_sub_bytes(bytes, inverse);
+    if matches!(op, Op::Aesenc | Op::Aesdec) {
+        bytes = aes_mix_columns(bytes, inverse);
+    }
+    let key = round_key.to_le_bytes();
+    for (byte, key_byte) in bytes.iter_mut().zip(&key) {
+        *byte ^= key_byte;
+    }
+    u128::from_le_bytes(bytes)
+}
+
+/// AESKEYGENASSIST takes X1 and X3 from the source, as the SDM names them.
+fn aes_keygen_assist(source: u128, imm: u64) -> u128 {
+    let source = source.to_le_bytes();
+    let x1: [u8; 4] = source[4..8].try_into().expect("four bytes");
+    let x3: [u8; 4] = source[12..16].try_into().expect("four bytes");
+    let sub_word = |word: [u8; 4]| word.map(aes_sbox);
+    let rot_word = |word: [u8; 4]| [word[1], word[2], word[3], word[0]];
+    let rcon = [imm as u8, 0, 0, 0];
+    let mut out = [0; 16];
+    out[..4].copy_from_slice(&sub_word(x1));
+    for (at, (value, constant)) in rot_word(sub_word(x1)).iter().zip(&rcon).enumerate() {
+        out[4 + at] = value ^ constant;
+    }
+    out[8..12].copy_from_slice(&sub_word(x3));
+    for (at, (value, constant)) in rot_word(sub_word(x3)).iter().zip(&rcon).enumerate() {
+        out[12 + at] = value ^ constant;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// Result of an AES-NI operation. No AES form reads or writes RFLAGS.
+pub(crate) fn aes(op: Op, old: u128, source: u128, imm: u64) -> u128 {
+    match op {
+        Op::Aesenc | Op::Aesenclast | Op::Aesdec | Op::Aesdeclast => aes_round(op, old, source),
+        Op::Aesimc => u128::from_le_bytes(aes_mix_columns(source.to_le_bytes(), true)),
+        Op::Aeskeygenassist => aes_keygen_assist(source, imm),
+        _ => unreachable!("not an AES operation"),
+    }
+}
+
+/// Result of a shuffle, blend or similar operation controlled by an immediate.
+pub(crate) fn controlled(op: Op, old: u128, source: u128, imm: u64) -> u128 {
+    match op {
+        Op::Pshufd => shuffle_32(source, source, imm),
+        Op::Pshuflw => shuffle_16(source, imm, 0),
+        Op::Pshufhw => shuffle_16(source, imm, 4),
+        Op::Shufps => shuffle_32(old, source, imm),
+        Op::Palignr => align_right(old, source, imm),
+        Op::Pblendw => blend(old, source, 16, imm),
+        Op::Blendps => blend(old, source, 32, imm),
+        Op::Blendpd => blend(old, source, 64, imm),
+        Op::Insertps => insert_single(old, lane(source, 32, imm as u32 >> 6 & 3), imm),
+        Op::Mpsadbw => sums_of_differences(old, source, imm),
+        _ => build(64, |index| {
+            let from = if index == 0 { old } else { source };
+            lane(from, 64, (imm >> index & 1) as u32)
+        }),
+    }
+}
+
+/// Result of a shift by an immediate.
+pub(crate) fn shift_by(op: Op, value: u128, count: u64) -> u128 {
+    match op {
+        Op::Psrldq => shift_bytes(value, count, false),
+        Op::Pslldq => shift_bytes(value, count, true),
+        op => shift(op, value, count),
+    }
+}
+
+/// `old` with the lane that the immediate selects, modulo their number, taken from a
+/// general register or memory.
+pub(crate) fn insert_general(
+    cpu: &CpuState,
+    memory: &GuestMemory,
+    insn: &Insn,
+    old: u128,
+) -> Result<u128, ExitReason> {
+    let width = insn.rm_size;
+    let value = match rm_operand(insn)? {
+        RmOperand::Reg(source) => read_reg(cpu, source, width.max(4)),
+        RmOperand::Mem(operand) => read_mem(memory, address(cpu, &operand), width)?,
+    };
+    let bits = 8 * u64::from(width);
+    let shift = bits * (insn.imm & (128 / bits - 1));
+    let mask = low_mask(width);
+    Ok(old & !(mask << shift) | (u128::from(value) & mask) << shift)
 }
 
 fn low_mask(size: u8) -> u128 {
@@ -382,8 +621,29 @@ pub(crate) fn read_rm(
     }
 }
 
+/// The immediate. INSERTPS ignores its source lane for memory, which has one lane.
+pub(crate) fn lane_immediate(insn: &Insn) -> u64 {
+    if insn.op == Op::Insertps && insn.memory().is_some() {
+        insn.imm & 0x3F
+    } else {
+        insn.imm
+    }
+}
+
 /// Execute a vector instruction. RIP is advanced by the caller.
 pub(crate) fn execute(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<(), ExitReason> {
+    match insn.vex {
+        Some(vex) => x86_avx::execute(cpu, memory, insn, vex),
+        None => execute_legacy(cpu, memory, insn),
+    }
+}
+
+/// Execute a legacy instruction, or a VEX-encoded one whose result is not a vector.
+pub(crate) fn execute_legacy(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
     insn: &Insn,
@@ -422,18 +682,8 @@ pub(crate) fn execute(
                 }
             }
         }
-        // The immediate selects a lane of the operand's width, modulo their number.
         (_, Encoding::XmmGprImm) => {
-            let width = insn.rm_size;
-            let value = match rm_operand(insn)? {
-                RmOperand::Reg(source) => read_reg(cpu, source, width.max(4)),
-                RmOperand::Mem(operand) => read_mem(memory, address(cpu, &operand), width)?,
-            };
-            let bits = 8 * u64::from(width);
-            let shift = bits * (insn.imm & (128 / bits - 1));
-            let mask = low_mask(width);
-            let value = (u128::from(value) & mask) << shift;
-            cpu.xmm[reg] = cpu.xmm[reg] & !(mask << shift) | value;
+            cpu.xmm[reg] = insert_general(cpu, memory, insn, cpu.xmm[reg])?;
         }
         (_, Encoding::GprXmmImm) => {
             let width = insn.rm_size;
@@ -447,6 +697,9 @@ pub(crate) fn execute(
                 }
             }
         }
+        (Op::Pcmpestri | Op::Pcmpestrm | Op::Pcmpistri | Op::Pcmpistrm, _) => {
+            x86_strings::execute(cpu, memory, insn)?;
+        }
         (Op::Ptest, _) => {
             let source = read_rm(cpu, memory, insn)?;
             let value = cpu.xmm[reg];
@@ -456,19 +709,37 @@ pub(crate) fn execute(
                 ..RFlags::default()
             };
         }
+        // The implicit address is RDI or zero-extended EDI according to the
+        // address size. The sign bit of each mask byte decides whether it is
+        // stored. Xenora's memory policy does not access unselected bytes;
+        // hardware can vary in its masked-off addressing faults. The
+        // non-temporal hint is an ordinary store here.
+        (Op::Maskmovdqu, _) => {
+            let RmOperand::Reg(mask_register) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let data = cpu.xmm[reg];
+            let mask = cpu.xmm[xmm(mask_register)];
+            let base = if insn.addr32 {
+                u64::from(cpu.gpr[7] as u32)
+            } else {
+                cpu.gpr[7]
+            };
+            for byte in 0..16u128 {
+                if mask >> (byte * 8 + 7) & 1 == 1 {
+                    write_mem(
+                        memory,
+                        base.wrapping_add(byte as u64),
+                        1,
+                        (data >> (byte * 8)) as u64 & 0xFF,
+                    )?;
+                }
+            }
+        }
         // The sign bits of XMM0's lanes select the source.
         (Op::Pblendvb | Op::Blendvps | Op::Blendvpd, _) => {
-            let bits = match insn.op {
-                Op::Pblendvb => 8,
-                Op::Blendvps => 32,
-                _ => 64,
-            };
             let source = read_rm(cpu, memory, insn)?;
-            let (old, control) = (cpu.xmm[reg], cpu.xmm[0]);
-            cpu.xmm[reg] = build(bits, |index| {
-                let chosen = lane(control, bits, index) >> (bits - 1) != 0;
-                lane(if chosen { source } else { old }, bits, index)
-            });
+            cpu.xmm[reg] = select(insn.op, cpu.xmm[reg], source, cpu.xmm[0]);
         }
         (Op::Pextrw, _) => {
             let value = lane(read_rm(cpu, memory, insn)?, 16, (insn.imm & 7) as u32);
@@ -539,37 +810,28 @@ pub(crate) fn execute(
         (_, Encoding::RmImmXmm) => {
             if let RmOperand::Reg(target) = rm_operand(insn)? {
                 let target = &mut cpu.xmm[xmm(target)];
-                *target = match insn.op {
-                    Op::Psrldq => shift_bytes(*target, insn.imm, false),
-                    Op::Pslldq => shift_bytes(*target, insn.imm, true),
-                    op => shift(op, *target, insn.imm),
-                };
+                *target = shift_by(insn.op, *target, insn.imm);
             }
+        }
+        (Op::Aeskeygenassist, Encoding::XmmRmImm) => {
+            let source = read_rm(cpu, memory, insn)?;
+            cpu.xmm[reg] = aes(insn.op, cpu.xmm[reg], source, insn.imm);
+        }
+        (
+            Op::Aesenc | Op::Aesenclast | Op::Aesdec | Op::Aesdeclast | Op::Aesimc,
+            Encoding::XmmRm,
+        ) => {
+            let source = read_rm(cpu, memory, insn)?;
+            cpu.xmm[reg] = aes(insn.op, cpu.xmm[reg], source, 0);
+        }
+        (Op::Pclmulqdq, Encoding::XmmRmImm) => {
+            // The first source is the destination register in the legacy form.
+            let source = read_rm(cpu, memory, insn)?;
+            cpu.xmm[reg] = carryless_multiply_selected(cpu.xmm[reg], source, insn.imm);
         }
         (_, Encoding::XmmRmImm) => {
             let source = read_rm(cpu, memory, insn)?;
-            let old = cpu.xmm[reg];
-            let imm = insn.imm;
-            cpu.xmm[reg] = match insn.op {
-                Op::Pshufd => shuffle_32(source, source, imm),
-                Op::Pshuflw => shuffle_16(source, imm, 0),
-                Op::Pshufhw => shuffle_16(source, imm, 4),
-                Op::Shufps => shuffle_32(old, source, imm),
-                Op::Palignr => align_right(old, source, imm),
-                Op::Pblendw => blend(old, source, 16, imm),
-                Op::Blendps => blend(old, source, 32, imm),
-                Op::Blendpd => blend(old, source, 64, imm),
-                Op::Insertps => {
-                    // A memory source has one lane.
-                    let from = if in_memory { 0 } else { imm as u32 >> 6 & 3 };
-                    insert_single(old, lane(source, 32, from), imm)
-                }
-                Op::Mpsadbw => sums_of_differences(old, source, imm),
-                _ => build(64, |index| {
-                    let from = if index == 0 { old } else { source };
-                    lane(from, 64, (imm >> index & 1) as u32)
-                }),
-            };
+            cpu.xmm[reg] = controlled(insn.op, cpu.xmm[reg], source, lane_immediate(insn));
         }
         (op, _) => {
             let source = read_rm(cpu, memory, insn)?;

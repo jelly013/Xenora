@@ -23,7 +23,21 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "WriteFile"),
     (KERNEL32, "CloseHandle"),
     (KERNEL32, "CreateDirectoryW"),
+    (KERNEL32, "CreateDirectoryA"),
+    (KERNEL32, "RemoveDirectoryA"),
     (KERNEL32, "DeleteFileW"),
+    (KERNEL32, "MoveFileA"),
+    (KERNEL32, "CopyFileW"),
+    (KERNEL32, "CopyFileA"),
+    (KERNEL32, "FindFirstFileA"),
+    (KERNEL32, "FindNextFileA"),
+    (KERNEL32, "FindClose"),
+    (KERNEL32, "GetFullPathNameA"),
+    (KERNEL32, "GetFileInformationByHandle"),
+    (KERNEL32, "SetFileAttributesW"),
+    (KERNEL32, "SetFilePointer"),
+    (KERNEL32, "GetTempFileNameA"),
+    (KERNEL32, "GetLastError"),
     (UCRT, "fopen"),
     (UCRT, "fclose"),
     (UCRT, "fgets"),
@@ -31,6 +45,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRT, "_errno"),
     (UCRT, "malloc"),
     (UCRT, "free"),
+    (UCRT, "__p__fmode"),
 ];
 
 const GENERIC_READ: u64 = 0x8000_0000;
@@ -202,6 +217,46 @@ fn directories_are_not_files_and_hold_files() {
     assert_eq!(errno(&mut guest), ENOENT);
 }
 
+/// A leading separator anchors a path at the drive root: `\dir`, `/dir` and
+/// `c:\dir` are the same object, because the single drive already treats the
+/// empty string as its root. The UNC prefix `\\` is not a root anchor and
+/// stays invalid, as do empty interior components.
+#[test]
+fn root_anchored_paths_resolve_at_the_drive_root() {
+    let mut guest = guest();
+    // The anchored wide form creates the directory the drive-prefixed form sees.
+    let name = wide(&mut guest, "\\anchored");
+    assert_eq!(guest.call("CreateDirectoryW", &[name, 0]), 1);
+    // Files inside resolve through every spelling: anchored wide or narrow,
+    // forward slashes, backslashes and drive-prefixed.
+    let stream = fopen(&mut guest, "/anchored/inside.txt", "wb");
+    assert_ne!(stream, 0);
+    assert_eq!(put(&mut guest, stream, "in"), 0);
+    assert_eq!(guest.call("fclose", &[stream]) as u32, 0);
+    assert_eq!(
+        read_through_win32(&mut guest, "c:\\anchored\\inside.txt"),
+        b"in"
+    );
+    assert_eq!(
+        read_through_win32(&mut guest, "\\anchored\\inside.txt"),
+        b"in"
+    );
+    // The narrow anchored form makes the same object too.
+    let subdir = narrow(&mut guest, NARROW, "/anchored/narrow");
+    assert_eq!(guest.call("CreateDirectoryA", &[subdir, 0]), 1);
+    // Creating the same directory through another spelling already exists.
+    let name = wide(&mut guest, "c:\\anchored");
+    assert_eq!(guest.call("CreateDirectoryW", &[name, 0]), 0);
+    // A UNC prefix is not an anchor: the share is not a valid component.
+    let unc = wide(&mut guest, "\\\\server\\share");
+    assert_eq!(guest.call("CreateDirectoryW", &[unc, 0]), 0);
+    let unc_a = narrow(&mut guest, NARROW, "\\\\server\\share");
+    assert_eq!(guest.call("CreateDirectoryA", &[unc_a, 0]), 0);
+    // Empty interior components stay rejected, anchor or not.
+    let bad = narrow(&mut guest, NARROW, "/anchored\\\\double");
+    assert_eq!(guest.call("CreateDirectoryA", &[bad, 0]), 0);
+}
+
 /// A C stream is not a Win32 handle: it does not stop the file being deleted.
 /// Once the file is gone the stream's operations fail with `EBADF`, and
 /// closing it still succeeds. This is Xenora's behaviour, not Windows's,
@@ -234,6 +289,11 @@ fn a_stream_whose_file_was_deleted_fails_cleanly() {
 #[test]
 fn an_fopen_that_cannot_allocate_leaves_the_drive_alone() {
     let mut guest = guest();
+    // The synthetic CRT owns `_fmode` as a lazily allocated guest cell. Real
+    // CRT data exists before the program fills the heap, so materialise it
+    // here; otherwise `fopen` faults while consulting the cell before it can
+    // report the exhausted-heap `ENOMEM` that this test is about.
+    guest.call("__p__fmode", &[]);
     write_through_win32(&mut guest, "kept.txt", b"keep me");
     // Fill the heap one byte at a time until it refuses.
     let mut blocks = Vec::new();
@@ -260,4 +320,98 @@ fn an_fopen_that_cannot_allocate_leaves_the_drive_alone() {
     assert_eq!(fopen(&mut guest, "new.txt", "r"), 0);
     assert_eq!(errno(&mut guest), ENOENT);
     assert_eq!(read_through_win32(&mut guest, "kept.txt"), b"keep me");
+}
+
+#[test]
+fn the_narrow_file_services_share_the_drive_with_the_wide_ones() {
+    let mut guest = guest();
+    let dir = wide(&mut guest, "c:\\dir");
+    assert_eq!(guest.call("CreateDirectoryW", &[dir, 0]), 1);
+    let handle = create_file(&mut guest, "c:\\dir\\a.txt", GENERIC_WRITE, CREATE_ALWAYS);
+    assert_ne!(handle, INVALID_HANDLE);
+    guest.memory.write_bytes(BUFFER, b"drive-bytes").unwrap();
+    assert_eq!(guest.call("WriteFile", &[handle, BUFFER, 11, COUNT, 0]), 1);
+
+    // GetFileInformationByHandle answers the size in the fixed layout.
+    assert_eq!(
+        guest.call("GetFileInformationByHandle", &[handle, BUFFER]),
+        1
+    );
+    assert_eq!(guest.u32_at(BUFFER), 0x80);
+    assert_eq!(guest.u32_at(BUFFER + 36), 11);
+
+    // SetFilePointer moves and reports the low word; failure is u32::MAX.
+    assert_eq!(guest.call("SetFilePointer", &[handle, 5, 0, 0]), 5);
+
+    // CopyFileA copies inside the drive; fail_if_exists is honored.
+    let source = narrow(&mut guest, NARROW, "c:\\dir\\a.txt");
+    // The target keeps its own slot: MODE is reused below.
+    let target = narrow(&mut guest, NARROW + 0x40, "c:\\dir\\b.txt");
+    let copied = guest.call("CopyFileA", &[source, target, 1]);
+    let copy_err = guest.call("GetLastError", &[]);
+    assert_eq!(copied, 1, "CopyFileA error {copy_err}");
+    assert_eq!(
+        read_through_win32(&mut guest, "c:\\dir\\b.txt"),
+        b"drive-bytes"
+    );
+    assert_eq!(guest.call("CopyFileA", &[source, target, 1]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 80);
+    // A copy onto itself is a sharing violation, either width.
+    assert_eq!(guest.call("CopyFileA", &[source, source, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 32);
+
+    // MoveFileA moves the copy into a subdirectory made with the narrow form.
+    let subdir = narrow(&mut guest, MODE, "c:\\dir\\narrow");
+    assert_eq!(guest.call("CreateDirectoryA", &[subdir, 0]), 1);
+    let moved = narrow(&mut guest, MODE + 0x40, "c:\\dir\\narrow\\moved.txt");
+    assert_eq!(guest.call("MoveFileA", &[target, moved]), 1);
+    assert_eq!(
+        read_through_win32(&mut guest, "c:\\dir\\narrow\\moved.txt"),
+        b"drive-bytes"
+    );
+
+    // FindFirstFileA lists a.txt in dir; moved.txt is gone from it.
+    let pattern = narrow(&mut guest, NARROW, "c:\\dir\\*.txt");
+    let search = guest.call("FindFirstFileA", &[pattern, BUFFER]);
+    assert_ne!(search, INVALID_HANDLE);
+    assert_eq!(guest.u32_at(BUFFER), 0x80);
+    let mut name = Vec::new();
+    for at in 0..8u64 {
+        match guest.memory.read_u8(BUFFER + 44 + at).unwrap() {
+            0 => break,
+            byte => name.push(byte),
+        }
+    }
+    assert_eq!(name, b"a.txt");
+    assert_eq!(guest.call("FindNextFileA", &[search, BUFFER]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 18);
+    assert_eq!(guest.call("FindClose", &[search]), 1);
+
+    // GetFullPathNameA resolves a relative name against the root.
+    let relative = narrow(&mut guest, NARROW, "dir\\a.txt");
+    let wrote = guest.call("GetFullPathNameA", &[relative, 32, BUFFER, 0]);
+    assert_eq!(wrote, 12);
+    let mut full = Vec::new();
+    for at in 0..12u64 {
+        full.push(guest.memory.read_u8(BUFFER + at).unwrap());
+    }
+    assert_eq!(full, b"c:\\dir\\a.txt");
+    assert_eq!(
+        guest.call("GetFullPathNameA", &[relative, 4, BUFFER, 0]),
+        13
+    );
+
+    // GetTempFileNameA answers a unique name each time.
+    let dir = narrow(&mut guest, NARROW, "c:\\dir");
+    let prefix = narrow(&mut guest, MODE, "ab");
+    let one = guest.call("GetTempFileNameA", &[dir, prefix, 0, BUFFER]);
+    assert!(one > 0, "temp number {one}");
+    let two = guest.call("GetTempFileNameA", &[dir, prefix, 0, BUFFER + 0x40]);
+    assert_ne!(one, two);
+
+    // SetFileAttributesW accepts normal on a file and fails a missing one.
+    let existing = wide(&mut guest, "c:\\dir\\a.txt");
+    assert_eq!(guest.call("SetFileAttributesW", &[existing, 0x80]), 1);
+    let missing = wide(&mut guest, "c:\\dir\\missing.txt");
+    assert_eq!(guest.call("SetFileAttributesW", &[missing, 0x80]), 0);
 }

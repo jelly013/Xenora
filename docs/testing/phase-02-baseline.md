@@ -48,7 +48,7 @@ separate backend evidence. The [host evidence](../research/host-lab.md) records 
 | Gate | Baseline disposition |
 | --- | --- |
 | P2-01 | Baseline captured. Phase 01 evidence and blockers are linked above. |
-| P2-02 | KyTx, Leonida and eight additional projects screened. Original fixtures and public specifications are the implementation source. No emulator code, tables or metadata are in scope for adoption. |
+| P2-02 | KyTx and nine additional projects screened. Original fixtures and public specifications are the implementation source. No emulator code, tables or metadata are in scope for adoption. |
 | P2-03 | VGPR-only OR verified on Apple M5. |
 | P2-04 | Workspace, LLVM and native GPU regression runs passed after OR integration. |
 | P2-05 | Independent OR expected values matched CPU execution and Metal readback. |
@@ -72,7 +72,7 @@ the 15-executable native audit passed. This verifies the bounded
 feature on Apple M5. Changed-code fuzz and mutation evidence and
 matched performance still remain open for Phase 02.
 
-The [isolated X1 experiment](../../experiments/x1/README.md) passed
+The [retired X1 experiment coverage record](x1-retirement.md) reports that the isolated prototype passed
 Clippy and eight tests, including six fault cases. Its ARM64 driver
 retired six and five original guest instructions in the two paths
 and produced the expected output words 42 and 0xffffffff. The
@@ -91,7 +91,7 @@ with both validation layers active. Clippy and the native audit passed.
 Exit codes, fixture hashes and the working patch are under
 `artifacts/phase02-shifts/`.
 
-The isolated [X2 experiment](../../experiments/x1/README.md) loaded
+The isolated [X2 experiment coverage record](x1-retirement.md) reports that the prototype loaded
 the original fixed-base PE32+ image on ARM64 and retired three guest
 instructions. Independent review confirmed that service 1 changed the
 argument 41 to 42, resumed at `0x140001007`, and stored the eight-byte

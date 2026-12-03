@@ -8,8 +8,8 @@
 //! forms agree across them.
 
 use crate::x86_table::{
-    FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66, TWO_BYTE, TWO_BYTE_66,
-    TWO_BYTE_F2, TWO_BYTE_F3,
+    FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66, THREE_BYTE_38_F2,
+    THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
 };
 
 /// Architectural x86-64 instruction length limit, in bytes.
@@ -59,6 +59,42 @@ pub struct Form {
     pub lockable: bool,
 }
 
+/// The rule of a VEX-encoded form, beside its [`Form`]. `None` accepts either.
+#[derive(Clone, Copy, Debug)]
+pub struct VexForm {
+    /// Opcode map 1-3, then mandatory prefix 0-3, then opcode.
+    pub key: u16,
+    /// Index into [`FORMS`].
+    pub form: u16,
+    pub digit: Option<u8>,
+    /// VEX.L: 256-bit vectors.
+    pub length: Option<bool>,
+    /// VEX.W.
+    pub wide: Option<bool>,
+    /// Memory width in bytes: 0 is the vector length, 255 the general operand.
+    pub memory: u8,
+    /// VEX.vvvv names a register. Otherwise it must be all ones.
+    pub nds: bool,
+    /// The memory operand is vector-indexed (VSIB): the SIB index names a
+    /// vector register rather than a general one, and there is no no-index
+    /// escape (Intel SDM Vol. 2A, 2.6.4).
+    pub vsib: bool,
+}
+
+/// The operands only a VEX-encoded instruction has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vex {
+    /// Vector length in bytes: 16 or 32.
+    pub length: u8,
+    /// VEX.W. A form that accepts either value reads it to select an operand
+    /// width, as the variable shifts select 32- or 64-bit lanes with it and
+    /// the fused multiply-add family selects single or double precision.
+    pub wide: bool,
+    /// Register named by VEX.vvvv: a further source, or the destination of a shift
+    /// by an immediate.
+    pub source: Option<u8>,
+}
+
 /// Opcode table entry.
 #[derive(Clone, Copy, Debug)]
 pub enum Entry {
@@ -95,6 +131,11 @@ pub enum Encoding {
     /// XMM or memory from XMM `reg`.
     RmXmm,
     XmmRmImm,
+    /// XMM or memory from XMM `reg`, with an immediate.
+    RmXmmImm,
+    /// XMM `reg` with XMM or memory, and lengths in RAX and RDX of the operand
+    /// size.
+    XmmRmLength,
     /// XMM `rm` shifted in place by an immediate.
     RmImmXmm,
     /// XMM `reg` from a general register or memory.
@@ -107,6 +148,12 @@ pub enum Encoding {
     /// General `reg` from XMM `rm`.
     RegXmm,
     RegXmmImm,
+    /// General `reg` from the VEX.vvvv register and `rm` (BMI ANDN and the
+    /// BMI2 variable shifts).
+    RegVvvvRm,
+    /// The VEX.vvvv register from `rm`, under a ModRM digit (BLSI, BLSMSK,
+    /// BLSR).
+    VvvvRm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +203,13 @@ pub struct MemOperand {
     pub index: Option<(u8, u8)>,
     pub disp: i64,
     pub segment: Option<Segment>,
+    /// The instruction carried a 67H address-size override: the effective
+    /// address is truncated and zero-extended to 32 bits before any segment
+    /// base is added (Intel SDM Vol. 2A, 2.2.1.6).
+    pub addr32: bool,
+    /// The index names a vector register (VSIB gathering). The register number
+    /// and scale are in `index` as usual, but 4 is a valid index.
+    pub vsib: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,14 +242,37 @@ pub struct Insn {
     /// Carries a LOCK prefix. Set only for a lockable form with a memory
     /// destination.
     pub lock: bool,
-    /// A string instruction carrying a REP prefix.
+    /// A string instruction carrying a repeat prefix: REP or REPE (F3), or
+    /// REPNE (F2).
     pub rep: bool,
+    /// The repeat prefix is REPNE (F2), which only CMPS and SCAS accept.
+    /// On those two, a repeat without it is REPE.
+    pub repne: bool,
+    /// The instruction carried a 67H address-size override. Memory operands
+    /// apply it to their effective address; LOOP and JCXZ select their count
+    /// register by it (Intel SDM Vol. 2A, 2.2.1.6).
+    pub addr32: bool,
+    /// Effective legacy REX.W prefix, including instructions whose W bit
+    /// selects an image format instead of a scalar operand width.
+    pub rex_w: bool,
+    /// Set for a VEX-encoded instruction, which shares `op` with a legacy form.
+    pub vex: Option<Vex>,
 }
 
 impl Insn {
     /// Address of the following instruction.
     pub fn next_rip(&self) -> u64 {
         self.rip.wrapping_add(u64::from(self.len))
+    }
+
+    /// Mnemonic stem. A VEX-encoded form of a legacy operation has a `v` prefix.
+    pub fn name(&self) -> std::borrow::Cow<'static, str> {
+        let name = self.op.name();
+        if self.vex.is_some() && !name.starts_with('v') {
+            format!("v{name}").into()
+        } else {
+            name.into()
+        }
     }
 
     /// The memory operand, if any.
@@ -260,29 +337,219 @@ fn is_legacy_prefix(byte: u8) -> bool {
     )
 }
 
+/// The memory operand of a ModRM byte whose mode is not 3, and whether it is
+/// RIP-relative. The extension bits are 0 or 8.
+fn memory_operand<E, F: FnMut(u64) -> Result<u8, E>>(
+    cursor: &mut Cursor<F>,
+    modrm: u8,
+    rex_x: u8,
+    rex_b: u8,
+    segment: Option<Segment>,
+    addr32: bool,
+    vsib: bool,
+) -> Result<(MemOperand, bool), DecodeError<E>> {
+    let mode = modrm >> 6;
+    let mut rip_relative = false;
+    let mut operand = MemOperand {
+        base: Some((modrm & 7) | rex_b),
+        index: None,
+        disp: 0,
+        segment,
+        addr32,
+        vsib,
+    };
+    let mut low_base = modrm & 7;
+    if low_base == 4 {
+        let sib = cursor.u8()?;
+        low_base = sib & 7;
+        operand.base = Some(low_base | rex_b);
+        // Index 100b means no index unless REX.X selects R12. VSIB has no such
+        // escape: the index always names a vector register.
+        let index = ((sib >> 3) & 7) | rex_x;
+        operand.index = (vsib || index != 4).then_some((index, sib >> 6));
+    } else {
+        rip_relative = mode == 0 && low_base == 5;
+    }
+    if mode == 0 && low_base == 5 {
+        operand.base = None;
+        operand.disp = cursor.signed(4)? as i64;
+    } else if mode != 0 {
+        operand.disp = cursor.signed(if mode == 1 { 1 } else { 4 })? as i64;
+    }
+    Ok((operand, rip_relative))
+}
+
+/// Decode a VEX-encoded instruction after its first prefix byte (Intel SDM Vol. 2A,
+/// 2.3). A form the registry does not declare, a set bit that must be clear and
+/// VEX.vvvv on a form without that operand are rejected.
+fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
+    mut cursor: Cursor<F>,
+    first: u8,
+    segment: Option<Segment>,
+    addr32: bool,
+) -> Result<Insn, DecodeError<E>> {
+    let rip = cursor.rip;
+    // The register extension bits and VEX.vvvv are stored inverted.
+    let second = cursor.u8()?;
+    let extension = |bit: u8| (!second >> bit & 1) << 3;
+    let rex_r = extension(7);
+    let (map, rex_x, rex_b, wide, last) = if first == 0xC5 {
+        (1, 0, 0, false, second)
+    } else {
+        let last = cursor.u8()?;
+        (
+            second & 0x1F,
+            extension(6),
+            extension(5),
+            last & 0x80 != 0,
+            last,
+        )
+    };
+    if !(1..=3).contains(&map) {
+        return Err(DecodeError::Unsupported(first));
+    }
+    let source = !last >> 3 & 15;
+    let long = last & 4 != 0;
+    let opcode = cursor.u8()?;
+    let unsupported = DecodeError::Unsupported(opcode);
+    let key = u16::from(map) << 10 | u16::from(last & 3) << 8 | u16::from(opcode);
+    let start = VEX_FORMS.partition_point(|form| form.key < key);
+    let candidates = || {
+        VEX_FORMS[start..]
+            .iter()
+            .take_while(|form| form.key == key)
+            .filter(|form| {
+                form.length.is_none_or(|length| length == long)
+                    && form.wide.is_none_or(|accepted| accepted == wide)
+            })
+    };
+    // Every form of one opcode has a ModRM byte, or none has.
+    let Some(any) = candidates().next() else {
+        return Err(unsupported);
+    };
+    let modrm = if FORMS[usize::from(any.form)].has_modrm {
+        Some(cursor.u8()?)
+    } else {
+        None
+    };
+    let found = candidates().find(|candidate| {
+        let form = &FORMS[usize::from(candidate.form)];
+        modrm.is_none_or(|modrm| {
+            let register = modrm >> 6 == 3;
+            candidate.digit.is_none_or(|digit| digit == modrm >> 3 & 7)
+                && !(form.memory_only && register)
+                && !(form.register_only && !register)
+        })
+    });
+    let Some(rule) = found else {
+        return Err(unsupported);
+    };
+    if !rule.nds && source != 0 {
+        return Err(unsupported);
+    }
+    let form = &FORMS[usize::from(rule.form)];
+    // SDM Vol. 2A, 2.1.1 reserves the address-size prefix on instructions
+    // without a memory operand. Gather and implicit MASKMOVDQU memory
+    // operands need specialized address paths that are not implemented yet.
+    if addr32 && (rule.vsib || !modrm.is_some_and(|byte| byte >> 6 != 3)) {
+        return Err(unsupported);
+    }
+    let length = if long { 32 } else { 16 };
+    let size = match form.size {
+        OperandSize::Xmm => length,
+        OperandSize::None => 0,
+        _ if wide => 8,
+        _ => 4,
+    };
+    let rm_size = match rule.memory {
+        0 => length,
+        u8::MAX => size,
+        bytes => bytes,
+    };
+    let mut reg = RegOperand {
+        index: 0,
+        high: false,
+    };
+    let mut rm = None;
+    let mut rip_relative = false;
+    if let Some(modrm) = modrm {
+        reg.index = (modrm >> 3 & 7) | rex_r;
+        if modrm >> 6 == 3 {
+            rm = Some(RmOperand::Reg(RegOperand {
+                index: (modrm & 7) | rex_b,
+                high: false,
+            }));
+        } else {
+            let operand;
+            (operand, rip_relative) =
+                memory_operand(&mut cursor, modrm, rex_x, rex_b, segment, addr32, rule.vsib)?;
+            // A gather addresses memory by vector index: the SIB byte and its
+            // index are mandatory, as the operation sections specify.
+            if rule.vsib && operand.index.is_none() {
+                return Err(unsupported);
+            }
+            rm = Some(RmOperand::Mem(operand));
+        }
+    }
+    let imm = match form.immediate {
+        Immediate::Byte => cursor.bytes(1)?,
+        _ => 0,
+    };
+    if rip_relative && let Some(RmOperand::Mem(operand)) = &mut rm {
+        let end = rip.wrapping_add(cursor.len as u64);
+        operand.disp = end.wrapping_add_signed(operand.disp) as i64;
+    }
+    Ok(Insn {
+        op: form.op,
+        encoding: form.encoding,
+        form: rule.form,
+        rip,
+        len: cursor.len as u8,
+        size,
+        rm_size,
+        rm,
+        reg,
+        imm,
+        condition: opcode & 0xF,
+        lock: false,
+        rep: false,
+        repne: false,
+        addr32,
+        rex_w: false,
+        vex: Some(Vex {
+            length,
+            wide,
+            source: rule.nds.then_some(source),
+        }),
+    })
+}
+
 /// Decode one instruction at `rip`. `fetch` supplies the byte at an address and
 /// is called only for bytes that belong to the instruction, in order.
 ///
 /// Forms the registry does not declare, LOCK anywhere but on a lockable form
-/// with a memory destination, address-size overrides and an ignored segment
-/// override after FS or GS are rejected rather than approximated.
+/// with a memory destination, unsupported address-size forms and an ignored
+/// segment override after FS or GS are rejected rather than approximated.
 pub fn decode<E>(
     rip: u64,
     fetch: impl FnMut(u64) -> Result<u8, E>,
 ) -> Result<Insn, DecodeError<E>> {
     let mut cursor = Cursor { fetch, rip, len: 0 };
     let mut operand_size = false;
+    let mut address_size = false;
     let mut rep = false;
     let mut repne = false;
     let mut lock = false;
     let mut segment = None;
     let mut rex = 0;
+    let mut any_rex = false;
     let mut byte = cursor.u8()?;
     loop {
         let selected = match byte {
             // REX applies only immediately before the opcode. One that is
             // followed by a legacy prefix is ignored (Intel SDM Vol. 2A, 2.2.1).
             0x40..=0x4F => {
+                any_rex = true;
                 let next = cursor.u8()?;
                 if !is_legacy_prefix(next) {
                     rex = byte;
@@ -296,6 +563,11 @@ pub fn decode<E>(
             0x65 => Segment::Gs,
             0x66 => {
                 operand_size = true;
+                byte = cursor.u8()?;
+                continue;
+            }
+            0x67 => {
+                address_size = true;
                 byte = cursor.u8()?;
                 continue;
             }
@@ -330,6 +602,15 @@ pub fn decode<E>(
         byte = cursor.u8()?;
     }
 
+    // C4 and C5 are always VEX prefixes in 64-bit mode. After 66, F2, F3, LOCK or
+    // REX they are an invalid opcode (Intel SDM Vol. 2A, 2.3.2 to 2.3.4).
+    if matches!(byte, 0xC4 | 0xC5) {
+        if operand_size || rep || repne || lock || any_rex {
+            return Err(DecodeError::Unsupported(byte));
+        }
+        return decode_vex(cursor, byte, segment, address_size);
+    }
+
     let (rex_w, rex_r, rex_x, rex_b) =
         (rex & 8 != 0, (rex & 4) << 1, (rex & 2) << 2, (rex & 1) << 3);
 
@@ -339,31 +620,58 @@ pub fn decode<E>(
     }
     let two_byte = byte == 0x0F;
     let mut opcode = if two_byte { cursor.u8()? } else { byte };
-    // 0F 38 and 0F 3A are escapes to maps with a third opcode byte. Every
-    // declared form there has 0x66 as its mandatory prefix, over which F2 and
-    // F3 take precedence.
-    let three_byte = match opcode {
-        0x38 if two_byte => Some(&THREE_BYTE_38_66),
-        0x3A if two_byte => Some(&THREE_BYTE_3A_66),
-        _ => None,
-    };
-    if three_byte.is_some() {
-        if !operand_size || rep || repne {
-            return Err(DecodeError::Unsupported(opcode));
+    // 0F 38 and 0F 3A are escapes to maps with a third opcode byte. In the
+    // first map F2 is a mandatory prefix; 0x66 is mandatory only where that
+    // table has a form, and otherwise remains an operand-size override for an
+    // unprefixed form such as MOVBE. F2 and F3 take precedence over 0x66.
+    let three_byte = if two_byte && matches!(opcode, 0x38 | 0x3A) {
+        let escape = opcode;
+        let needs_opcode = escape == 0x38 && !repne && !rep && operand_size;
+        if needs_opcode {
+            opcode = cursor.u8()?;
         }
-        opcode = cursor.u8()?;
-    }
+        let table = match (escape, repne) {
+            (0x38, true) => &THREE_BYTE_38_F2,
+            (0x38, false) if rep => return Err(DecodeError::Unsupported(0xF3)),
+            (0x38, false)
+                if operand_size
+                    && !matches!(THREE_BYTE_38_66[usize::from(opcode)], Entry::Unsupported) =>
+            {
+                operand_size = false;
+                &THREE_BYTE_38_66
+            }
+            (0x38, false) => &THREE_BYTE_38_NP,
+            (0x3A, false) if operand_size && !rep => {
+                operand_size = false;
+                &THREE_BYTE_3A_66
+            }
+            _ => return Err(DecodeError::Unsupported(opcode)),
+        };
+        if !needs_opcode {
+            opcode = cursor.u8()?;
+        }
+        Some(table)
+    } else {
+        None
+    };
     let slot = usize::from(opcode);
     let table = if let Some(table) = three_byte {
-        operand_size = false;
         table
     } else if !two_byte {
         // On a one-byte opcode F3 is PAUSE (F3 90) or REP on a string form.
-        let string = matches!(
-            ONE_BYTE[slot],
-            Entry::Form(index) if FORMS[usize::from(index)].encoding == Encoding::String
-        );
-        if repne || (rep && opcode != 0x90 && !string) {
+        // F2 is REPNE, which only the string compares CMPS and SCAS take
+        // (Intel SDM Vol. 2B, "REP/REPE/REPZ/REPNE/REPNZ").
+        let (string, compares) = match ONE_BYTE[slot] {
+            Entry::Form(index) => {
+                let form = &FORMS[usize::from(index)];
+                (
+                    form.encoding == Encoding::String,
+                    matches!(form.op, Op::Cmps | Op::Scas),
+                )
+            }
+            _ => (false, false),
+        };
+        if (repne && !compares) || (rep && opcode != 0x90 && !string) {
             return Err(DecodeError::Unsupported(if rep { 0xF3 } else { 0xF2 }));
         }
         &ONE_BYTE
@@ -452,7 +760,11 @@ pub fn decode<E>(
         reg = register((modrm >> 3) & 7, rex_r, size);
         let mode = modrm >> 6;
         if mode == 3 {
-            if form.memory_only || form.fixed_rm.is_some_and(|field| field != modrm & 7) {
+            if form.memory_only
+                || form
+                    .fixed_rm
+                    .is_some_and(|mask| mask & (1 << (modrm & 7)) == 0)
+            {
                 return Err(DecodeError::Unsupported(opcode));
             }
             // A lane moves through a 32-bit or wider register, never AH to BH.
@@ -463,51 +775,52 @@ pub fn decode<E>(
             if form.register_only {
                 return Err(DecodeError::Unsupported(opcode));
             }
-            let mut operand = MemOperand {
-                base: Some((modrm & 7) | rex_b),
-                index: None,
-                disp: 0,
+            let operand;
+            (operand, rip_relative) = memory_operand(
+                &mut cursor,
+                modrm,
+                rex_x,
+                rex_b,
                 segment,
-            };
-            let mut low_base = modrm & 7;
-            if low_base == 4 {
-                let sib = cursor.u8()?;
-                low_base = sib & 7;
-                operand.base = Some(low_base | rex_b);
-                // Index 100b means no index unless REX.X selects R12.
-                let index = ((sib >> 3) & 7) | rex_x;
-                operand.index = (index != 4).then_some((index, sib >> 6));
-            } else {
-                rip_relative = mode == 0 && low_base == 5;
-            }
-            if mode == 0 && low_base == 5 {
-                operand.base = None;
-                operand.disp = cursor.signed(4)? as i64;
-            } else if mode != 0 {
-                operand.disp = cursor.signed(if mode == 1 { 1 } else { 4 })? as i64;
-            }
+                address_size,
+                false,
+            )?;
             rm = Some(RmOperand::Mem(operand));
         }
     } else if form.immediate == Immediate::Offset {
         // The accumulator and the memory at an absolute address. With the
         // default 64-bit address size the offset is eight bytes; FS or GS may
-        // override the segment as for any memory operand.
+        // override the segment as for any memory operand. A 67H override
+        // would shorten the offset itself to four bytes, which is not yet
+        // decoded, so it is refused rather than mis-read.
+        if address_size {
+            return Err(DecodeError::Unsupported(0x67));
+        }
         rm = Some(RmOperand::Mem(MemOperand {
             base: None,
             index: None,
             disp: cursor.bytes(8)? as i64,
             segment,
+            addr32: false,
+            vsib: false,
         }));
     } else if matches!(form.encoding, Encoding::OpReg | Encoding::OpRegImm) {
         reg = register(opcode & 7, rex_b, size);
     } else if form.encoding == Encoding::String {
         // The source is DS:[RSI], which FS or GS may override. The destination
-        // ES:[RDI] takes no override.
+        // ES:[RDI] takes no override. A 67H override would address through
+        // ESI, EDI and ECX instead, which is not yet implemented, so it is
+        // refused rather than silently answered with the wide registers.
+        if address_size {
+            return Err(DecodeError::Unsupported(0x67));
+        }
         rm = Some(RmOperand::Mem(MemOperand {
             base: Some(6),
             index: None,
             disp: 0,
             segment,
+            addr32: false,
+            vsib: false,
         }));
     }
     // LOCK is an invalid opcode unless the instruction is lockable and its
@@ -552,13 +865,23 @@ pub fn decode<E>(
         imm,
         condition: opcode & 0xF,
         lock,
-        rep: rep && form.encoding == Encoding::String,
+        rep: (rep || repne) && form.encoding == Encoding::String,
+        repne: repne && form.encoding == Encoding::String,
+        addr32: address_size,
+        rex_w,
+        vex: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INSTRUCTION_LEN, segment_prefix_len};
+    use super::{DecodeError, Encoding, Insn, MAX_INSTRUCTION_LEN, Op, decode, segment_prefix_len};
+
+    fn one(code: &[u8]) -> Result<Insn, DecodeError<()>> {
+        decode(0x1000, |at| {
+            code.get((at - 0x1000) as usize).copied().ok_or(())
+        })
+    }
 
     #[test]
     fn segment_prefix_len_counts_legacy_segment_prefixes() {
@@ -568,5 +891,71 @@ mod tests {
         assert_eq!(segment_prefix_len(&[0x64, 0x65, 0x31, 0xc0]), 2);
         assert_eq!(segment_prefix_len(&[0x65; 20]), MAX_INSTRUCTION_LEN);
         assert_eq!(segment_prefix_len(&[0x65; 15]), MAX_INSTRUCTION_LEN);
+    }
+
+    #[test]
+    fn movbe_uses_the_unprefixed_three_byte_map() {
+        for (prefix, size) in [(&[0x66][..], 2), (&[][..], 4), (&[0x48][..], 8)] {
+            let mut code = prefix.to_vec();
+            code.extend([0x0F, 0x38, 0xF0, 0x06]);
+            let insn = one(&code).unwrap();
+            assert_eq!(insn.op, Op::Movbe);
+            assert_eq!(insn.encoding, Encoding::RegRm);
+            assert_eq!(insn.size, size);
+            assert!(insn.memory().is_some());
+
+            let mut code = prefix.to_vec();
+            code.extend([0x0F, 0x38, 0xF1, 0x06]);
+            let insn = one(&code).unwrap();
+            assert_eq!(insn.op, Op::Movbe);
+            assert_eq!(insn.encoding, Encoding::RmReg);
+            assert_eq!(insn.size, size);
+            assert!(insn.memory().is_some());
+        }
+    }
+
+    #[test]
+    fn endbr32_and_endbr64_restrict_the_modrm_byte() {
+        for byte in [0xFA, 0xFB] {
+            let insn = one(&[0xF3, 0x0F, 0x1E, byte]).unwrap();
+            assert_eq!(insn.op, Op::Nop);
+            assert_eq!(insn.encoding, Encoding::RmUnread);
+            assert_eq!(insn.size, 0);
+        }
+        for byte in [0xF8, 0xF9, 0xFC, 0xFF, 0x3A] {
+            assert!(
+                matches!(
+                    one(&[0xF3, 0x0F, 0x1E, byte]),
+                    Err(DecodeError::Unsupported(0x1E))
+                ),
+                "byte {byte:#x} decoded"
+            );
+        }
+        assert!(matches!(
+            one(&[0xF3, 0x0F, 0x1E]),
+            Err(DecodeError::Fetch(()))
+        ));
+    }
+
+    #[test]
+    fn movbe_rejects_registers_lock_and_repeat_prefixes() {
+        assert!(matches!(
+            one(&[0x0F, 0x38, 0xF0, 0xC0]),
+            Err(DecodeError::Unsupported(0xF0))
+        ));
+        assert!(matches!(
+            one(&[0x0F, 0x38, 0xF1, 0xC0]),
+            Err(DecodeError::Unsupported(0xF1))
+        ));
+        assert!(matches!(
+            one(&[0xF0, 0x0F, 0x38, 0xF0, 0x06]),
+            Err(DecodeError::Unsupported(0xF0))
+        ));
+        assert!(matches!(
+            one(&[0xF3, 0x0F, 0x38, 0xF0, 0x06]),
+            Err(DecodeError::Unsupported(0xF3))
+        ));
+        // F2 remains CRC32's mandatory prefix at the same opcodes.
+        assert_eq!(one(&[0xF2, 0x0F, 0x38, 0xF0, 0x06]).unwrap().op, Op::Crc32);
     }
 }

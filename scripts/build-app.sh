@@ -8,10 +8,12 @@ root=$(pwd)
 
 fail() { echo "build-app: $*" >&2; exit 1; }
 
-case "${1:-}" in
-    "") [ "$#" -eq 0 ] || fail "usage: scripts/build-app.sh [--check]" ;;
-    --check) [ "$#" -eq 1 ] || fail "usage: scripts/build-app.sh [--check]" ;;
-    *) fail "usage: scripts/build-app.sh [--check]" ;;
+usage="usage: scripts/build-app.sh [--check | --test]"
+mode=${1:-}
+case "$mode" in
+    "") [ "$#" -eq 0 ] || fail "$usage" ;;
+    --check|--test) [ "$#" -eq 1 ] || fail "$usage" ;;
+    *) fail "$usage" ;;
 esac
 
 [ "$(uname -s)" = Darwin ] || fail "macOS is required"
@@ -57,25 +59,33 @@ for tool in cargo rustc; do
         fail "the selected $tool must run natively on $target"
 done
 
-if [ "${1:-}" = --check ]; then
+if [ "$mode" = --check ]; then
     echo "build-app: macOS $macos_version, Swift $swift_version, Rust $tool_version, $target"
     echo "build-app: macOS SDK $sdk_path"
     exit 0
 fi
 
+cargo_metadata=$(cargo metadata --locked --format-version 1 --no-deps) ||
+    fail "could not read Cargo workspace metadata"
+cargo_target_dir=$(printf '%s\n' "$cargo_metadata" |
+    /usr/bin/plutil -extract target_directory raw -expect string -o - -) ||
+    fail "could not resolve Cargo target directory"
+rust_release="$cargo_target_dir/$target/release"
+
 # Match the app's LSMinimumSystemVersion so the static library links cleanly.
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora-ffi --target "$target"
-# The `xenora run` worker the app's Run action launches, so a run from the app
-# gets the same worker process, wall deadline and step limit as the command line.
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora --target "$target"
+# Reuse the same bounded runners as the command line for the app's PE tools.
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora --target "$target" \
+    --bin xenora --bin xenora-pe-session
 swift build --package-path app -c release --arch arm64 \
-    -Xlinker -L -Xlinker "$root/target/$target/release"
+    -Xlinker -L -Xlinker "$rust_release"
 
 bundle="$root/build/Xenora.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS"
 cp "$(swift build --package-path app -c release --arch arm64 --show-bin-path)/Xenora" "$bundle/Contents/MacOS/Xenora"
-cp "$root/target/$target/release/xenora" "$bundle/Contents/MacOS/xenora-cli"
+cp "$rust_release/xenora" "$bundle/Contents/MacOS/xenora-cli"
+cp "$rust_release/xenora-pe-session" "$bundle/Contents/MacOS/xenora-pe-session"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -102,12 +112,17 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 # Ad-hoc signature for local development only. No entitlements are requested.
-# The bundled worker translates guest code into JIT memory; without the hardened
-# runtime an ad-hoc signed executable needs no JIT entitlement for that.
+# The app and helpers use JIT memory. Local ad-hoc signing leaves Hardened
+# Runtime off, so they need no JIT entitlement here.
+worker="$bundle/Contents/MacOS/xenora-cli"
+session="$bundle/Contents/MacOS/xenora-pe-session"
+codesign --force --sign - "$worker"
+codesign --force --sign - "$session"
 codesign --force --sign - "$bundle"
 
 binary="$bundle/Contents/MacOS/Xenora"
-for executable in "$binary" "$bundle/Contents/MacOS/xenora-cli"; do
+for executable in "$binary" "$worker" "$session"; do
+    codesign --verify --strict "$executable"
     [ "$(lipo -archs "$executable")" = arm64 ] || fail "executable is not arm64-only: $(lipo -archs "$executable")"
     file "$executable"
     otool -L "$executable"
@@ -120,12 +135,25 @@ for executable in "$binary" "$bundle/Contents/MacOS/xenora-cli"; do
         esac
     done
 done
+codesign --verify --strict "$bundle"
 "$binary" --smoke
 "$binary" --smoke-inspection-order
+"$binary" --smoke-compat-report "$root/fixtures/pe/delay-imports.exe"
 "$binary" --smoke-import-result
 "$binary" --smoke-hud
 # A program run through the bundled worker, as the Run action does it: the
 # fixture binds no ordinary import, so it stops after relocation. No GPU needed.
 "$binary" --smoke-run-program "$root/fixtures/pe/delay-imports.exe" 125 relocated \
     "unresolved import dependency: fixture-ordinary.dll!OrdinaryByName"
+if [ "$mode" = --test ]; then
+    session_fixtures=$(mktemp -d "${TMPDIR:-/tmp}/xenora-bundle-session.XXXXXX")
+    trap 'rm -rf "$session_fixtures"' EXIT
+    sh fixtures/pe/authored-session/build-authored-session.sh "$session_fixtures"
+    XENORA_PE_SESSION_TEST_DIRECTORY="$session_fixtures" XENORA_PE_SESSION="$session" \
+        swift test --package-path app -c release --arch arm64 --jobs 2 \
+        -Xlinker -L -Xlinker "$rust_release"
+    "$binary" --smoke-loop-lifecycle
+    "$binary" --smoke-audio-vfs-controls
+    python3 scripts/smoke-pe-session.py "$session" "$session_fixtures"
+fi
 echo "build-app: built $bundle"

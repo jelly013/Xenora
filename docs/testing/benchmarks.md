@@ -76,6 +76,71 @@ cargo build --release -p xenora-benchmarks
 MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 ./target/release/xenora-bench --reps 7
 ```
 
+## Metal binary32 intrinsic precision probes
+
+On Apple Silicon with macOS 15 or later, Xcode 16 or later and Python 3, run
+the six precision comparisons with 4,096 cases each.
+
+```sh
+sh benchmarks/metal_intrinsics/run-precision.sh 4096
+```
+
+The script compiles each Metal source in a separate process with the same host
+math settings and enables Metal API and shader validation. Both variants of an
+operation read the same little-endian binary32 input pairs. The Python generator
+computes a high-precision reference independently with 160-digit decimal
+arithmetic. The inputs are exact binary32 values. Decimal division and power
+approximate nonterminating or irrational mathematical results. The reference
+precision also preserves exact binary32 boundary values.
+The analyzer divides each absolute error by the binary32 spacing in the binade
+of the expected result's magnitude and reports it in units in the last place
+(ULP). The report counts nonzero errors up to and including one ULP separately
+from errors exceeding one ULP. The high-precision reference stays unrounded
+to binary32. The script prints the directory under `artifacts/` containing the
+corpora, raw GPU outputs, logs and per-kernel JSON reports. The launcher also
+records the Metal device, operating system, compiler math mode, validation
+settings, tool versions and native executable architecture. Set `PYTHON_BIN` to select the
+Python interpreter. Apple documents the safe math mode and precise function
+selection in the [Metal compile options](https://developer.apple.com/documentation/metal/mtlcompileoptions/mathmode).
+
+The reciprocal comparison fixes the numerator to `1.0` and samples both signs
+of binary32 normal denominators with unbiased exponents from −126 through 125.
+It also tests both signs of `2^126` exactly. These limits cover the denominators
+whose exact reciprocals stay in the normal range. The reciprocal invocations
+produce separate readback and report files from the two-input division
+comparisons.
+
+The probe measures accuracy on the sampled finite, normal-range results. It
+excludes a guarantee over all binary32 inputs, special values, or other GPU
+families. The high-precision reference is independent of Metal. Native
+readback on a named host is class A evidence for that host and corpus, and
+independent acceptance requires review of the raw outputs and reference.
+
+### Local precision readback
+
+On Apple M1 Max with macOS 27.2.1, Swift 6.4.2 and both Metal validation layers
+enabled, a local run produced the following results from 4,096 cases per row.
+The launcher used safe math mode with precise floating-point function selection.
+
+| Probe | Maximum error (ULP) | Cases over 1 ULP |
+| --- | ---: | ---: |
+| Safe division | 0.499889 | 0 |
+| Fast division | 1.741412 | 174 |
+| Precise power | 2.502769 | 1,147 |
+| Expanded power | 7.361828 | 1,561 |
+| Safe reciprocal | 0.500000 | 0 |
+| Fast reciprocal | 0.745059 | 0 |
+
+The division and reciprocal results also match an independent rational
+calculation from the raw binary32 input and output words. A separate
+250-digit decimal logarithm/exponential calculation reproduces the power
+error maxima and counts over one ULP. These are local accuracy observations;
+the run's validation-enabled timing values are excluded from performance
+evidence.
+
+Use the benchmark protocol above for throughput measurements. The precision
+run keeps validation enabled and uses the launcher only to capture results.
+
 ## Startup distributions
 
 `xenora-bench startup` measures what it costs to get one fixture result from
@@ -219,3 +284,39 @@ back to per-unit reads only when a block crosses unmapped or unreadable
 memory, so the existing exact-fault tests still pass. The other rows differ by up to 11 percent between runs on this loaded
 machine; that is run-to-run variation, not a measured change. Raw logs are kept locally under
 `artifacts/system-runtime/bench/`. No comparison with native Windows is made.
+
+## Initial package TLS peak memory
+
+Run the comparison on Apple Silicon with native Rust, Clang, and Python 3.11
+or later. Use absolute paths to clean baseline and candidate worktrees. The
+runner records each commit, builds its release loader, builds two original
+Win64 images once, and links the same probe separately against each loader.
+
+```sh
+python3 fixtures/pe/module-tls-rss/compare.py \
+  /path/to/baseline /path/to/candidate artifacts/module-tls-rss/run-1
+```
+
+The probe maps 0, 32, or 96 MiB of guest payload before preparing the initial
+module's thread-local storage (TLS). It writes and checks one marker every
+4 KiB. For the TLS image, it seeds the writable index with `0xCAFE_BABE`,
+then checks the reported index and slot, the exact twelve template bytes,
+and the empty callback list. The same entry point in the no-TLS image
+checks that preparation leaves the TLS array unmapped. Each successful
+child prints one line, for example `correct payload_mib=96 tls=true`.
+
+The runner starts fresh processes in baseline, candidate, candidate, baseline
+order, twice for each payload and image. It keeps the raw `wait4` peak RSS
+field and process output in `samples/` and writes `summary.tsv` after all 48
+correctness checks. The summary reports the median maximum resident set size (RSS) in
+bytes for each variant. `metadata.json` records the revisions, toolchain, and
+image and loader hashes. The comparison measures peak process memory during
+the initial-module TLS operation. Runtime attachment and elapsed-time
+performance require separate measurements. [Apple process accounting](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/kern/kern_resource.c)
+
+To exercise validation and rollback separately from measurement, run these
+loader regressions in each worktree.
+
+```sh
+cargo test --locked --target aarch64-apple-darwin -p xenora-loader --lib module_tls::
+```

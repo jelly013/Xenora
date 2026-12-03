@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -50,6 +59,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -73,10 +83,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
 
 [[package]]
 name = "objc2"
@@ -85,6 +114,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
 dependencies = [
  "objc2-encode",
+]
+
+[[package]]
+name = "objc2-app-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
+dependencies = [
+ "bitflags",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-quartz-core",
 ]
 
 [[package]]
@@ -112,6 +154,7 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags",
  "objc2",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -121,9 +164,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags",
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-quartz-core"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
+dependencies = [
+ "bitflags",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -136,6 +204,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "typenum"
@@ -153,6 +227,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "xenora"
 version = "0.1.0"
 dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
  "sha2",
  "xenora-decoder",
  "xenora-import-gen",
@@ -161,12 +239,34 @@ dependencies = [
  "xenora-metal",
  "xenora-ref",
  "xenora-shader",
+ "xenora-texture",
 ]
+
+[[package]]
+name = "xenora-acceptance"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "objc2-metal",
+ "sha2",
+ "xenora",
+ "xenora-loader",
+ "xenora-metal",
+ "xenora-ref",
+ "xenora-shader",
+ "xenora-texture",
+ "xenora-xtre",
+]
+
+[[package]]
+name = "xenora-audio"
+version = "0.1.0"
 
 [[package]]
 name = "xenora-benchmarks"
 version = "0.1.0"
 dependencies = [
+ "xenora-isa",
  "xenora-metal",
  "xenora-ref",
  "xenora-shader",
@@ -184,14 +284,33 @@ dependencies = [
 name = "xenora-ffi"
 version = "0.1.0"
 dependencies = [
+ "xenora-input",
  "xenora-loader",
  "xenora-metal",
  "xenora-shader",
 ]
 
 [[package]]
+name = "xenora-frame"
+version = "0.1.0"
+dependencies = [
+ "xenora-texture",
+]
+
+[[package]]
+name = "xenora-gameinput"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-import-gen"
 version = "0.1.0"
+
+[[package]]
+name = "xenora-input"
+version = "0.1.0"
+dependencies = [
+ "xenora-loader",
+]
 
 [[package]]
 name = "xenora-isa"
@@ -201,27 +320,53 @@ version = "0.1.0"
 name = "xenora-loader"
 version = "0.1.0"
 dependencies = [
+ "digest",
+ "hmac",
  "libc",
+ "md-5",
+ "sha1",
  "sha2",
+ "xenora-audio",
+ "xenora-frame",
  "xenora-metal",
  "xenora-shader",
  "xenora-texture",
+ "xenora-xaudio2",
 ]
+
+[[package]]
+name = "xenora-media"
+version = "0.1.0"
 
 [[package]]
 name = "xenora-metal"
 version = "0.1.0"
 dependencies = [
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
  "objc2-metal",
+ "objc2-quartz-core",
+ "xenora-frame",
  "xenora-ref",
  "xenora-shader",
  "xenora-texture",
 ]
 
 [[package]]
+name = "xenora-package-vfs"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-profile"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-ref"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-save"
 version = "0.1.0"
 
 [[package]]
@@ -241,5 +386,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-streaming"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "xenora-metal",
+]
+
+[[package]]
 name = "xenora-texture"
 version = "0.1.0"
+
+[[package]]
+name = "xenora-xaudio2"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-xtre"
+version = "0.1.0"
+dependencies = [
+ "xenora",
+ "xenora-loader",
+]

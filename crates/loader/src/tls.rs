@@ -10,6 +10,7 @@ use crate::dbt::DbtEngine;
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use crate::pe::ParsedPe;
 use std::fmt;
+use std::ops::Range;
 
 /// Most callbacks one TLS directory may list.
 pub const MAX_TLS_CALLBACKS: usize = 64;
@@ -17,6 +18,12 @@ pub const MAX_TLS_CALLBACKS: usize = 64;
 /// Bytes below the stack top that a callback is entered with: the return
 /// address and the 32-byte home space the Win64 convention gives every callee.
 const CALLBACK_FRAME: u64 = 40;
+/// Return address under a TLS callback. It is on the reserved sentinel page,
+/// so the import dispatcher sees it before any fetch: a callback's return is
+/// a host event, never a guest fault for the exception dispatcher to raise.
+pub(crate) const TLS_CALLBACK_RETURN: u64 =
+    crate::exceptions::FILTER_RETURN - crate::imports::IMPORT_TRAMPOLINE_STRIDE;
+const _: () = assert!(TLS_CALLBACK_RETURN & !0xFFF == crate::imports::RETURN_SENTINEL_PAGE);
 
 /// Errors arising during TLS setup or callback invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +35,8 @@ pub enum TlsError {
         start: u64,
         end: u64,
     },
+    /// Reserved alignment encoding in the TLS directory's characteristics.
+    InvalidAlignmentEncoding(u8),
     /// `AddressOfCallbacks` is not zero and not inside a section of the image.
     CallbackArrayOutOfBounds {
         address: u64,
@@ -59,6 +68,9 @@ impl fmt::Display for TlsError {
                     f,
                     "invalid TLS template range: 0x{start:016x}..0x{end:016x}"
                 )
+            }
+            Self::InvalidAlignmentEncoding(encoding) => {
+                write!(f, "invalid PE TLS alignment encoding {encoding}")
             }
             Self::CallbackArrayOutOfBounds { address } => {
                 write!(
@@ -109,6 +121,18 @@ pub struct TlsDirectory {
     pub callbacks: Vec<u64>,
 }
 
+const TLS_DIRECTORY_SIZE: usize = 40;
+
+fn tls_block_alignment(characteristics: u32) -> Result<u64, TlsError> {
+    // The PE TLS directory uses the IMAGE_SCN_ALIGN_* values in bits 23:20.
+    let encoding = ((characteristics >> 20) & 0xf) as u8;
+    match encoding {
+        0 => Ok(1),
+        15 => Err(TlsError::InvalidAlignmentEncoding(encoding)),
+        _ => Ok(1 << (encoding - 1)),
+    }
+}
+
 /// Parse the TLS directory from raw PE file bytes.
 pub fn parse_tls_directory(bytes: &[u8], pe: &ParsedPe) -> Result<Option<TlsDirectory>, TlsError> {
     if bytes.len() < 0x40 {
@@ -126,42 +150,45 @@ pub fn parse_tls_directory(bytes: &[u8], pe: &ParsedPe) -> Result<Option<TlsDire
             .unwrap(),
     ) as usize;
 
-    // TLS directory is directory index 9 (offset 112 + 9 * 8 = 184 in Optional Header)
+    // TLS is data directory 9. The optional header can have padding beyond
+    // its declared directories, so check the count as well as the byte span.
     if size_of_opt < 192 || bytes.len() < opt_offset + 192 {
         return Ok(None);
     }
+    let directory_count = u32::from_le_bytes(
+        bytes[opt_offset + 108..opt_offset + 112]
+            .try_into()
+            .unwrap(),
+    );
+    if directory_count <= 9 {
+        return Ok(None);
+    }
 
-    let tls_rva = u32::from_le_bytes(
-        bytes[opt_offset + 184..opt_offset + 188]
-            .try_into()
-            .unwrap(),
-    );
-    let tls_size = u32::from_le_bytes(
-        bytes[opt_offset + 188..opt_offset + 192]
-            .try_into()
-            .unwrap(),
-    );
+    let Some((tls_rva, tls_size)) = tls_directory_entry(bytes) else {
+        return Ok(None);
+    };
 
     if tls_rva == 0 || tls_size == 0 {
         return Ok(None);
     }
 
-    let tls_off = pe
-        .rva_to_file_offset(tls_rva)
-        .ok_or(TlsError::DirectoryOutOfBounds { rva: tls_rva })?;
-
-    if tls_off + 40 > bytes.len() {
+    if (tls_size as usize) < TLS_DIRECTORY_SIZE
+        || tls_rva
+            .checked_add(tls_size)
+            .is_none_or(|end| end > pe.size_of_image)
+    {
         return Err(TlsError::DirectoryOutOfBounds { rva: tls_rva });
     }
+    let directory = read_directory(bytes, pe, tls_rva)
+        .ok_or(TlsError::DirectoryOutOfBounds { rva: tls_rva })?;
 
-    let raw_data_start_va = u64::from_le_bytes(bytes[tls_off..tls_off + 8].try_into().unwrap());
-    let raw_data_end_va = u64::from_le_bytes(bytes[tls_off + 8..tls_off + 16].try_into().unwrap());
-    let index_address = u64::from_le_bytes(bytes[tls_off + 16..tls_off + 24].try_into().unwrap());
-    let callbacks_address =
-        u64::from_le_bytes(bytes[tls_off + 24..tls_off + 32].try_into().unwrap());
-    let size_of_zero_fill =
-        u32::from_le_bytes(bytes[tls_off + 32..tls_off + 36].try_into().unwrap());
-    let characteristics = u32::from_le_bytes(bytes[tls_off + 36..tls_off + 40].try_into().unwrap());
+    let raw_data_start_va = u64::from_le_bytes(directory[0..8].try_into().unwrap());
+    let raw_data_end_va = u64::from_le_bytes(directory[8..16].try_into().unwrap());
+    let index_address = u64::from_le_bytes(directory[16..24].try_into().unwrap());
+    let callbacks_address = u64::from_le_bytes(directory[24..32].try_into().unwrap());
+    let size_of_zero_fill = u32::from_le_bytes(directory[32..36].try_into().unwrap());
+    let characteristics = u32::from_le_bytes(directory[36..40].try_into().unwrap());
+    tls_block_alignment(characteristics)?;
 
     let callbacks = read_callbacks(bytes, pe, callbacks_address)?;
 
@@ -174,6 +201,53 @@ pub fn parse_tls_directory(bytes: &[u8], pe: &ParsedPe) -> Result<Option<TlsDire
         characteristics,
         callbacks,
     }))
+}
+
+/// Locate data directory 9 without interpreting it. Shared by the trusted
+/// single-image parser and the explicit-module batch validator.
+pub(crate) fn tls_directory_entry(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 0x40 {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    let opt_offset = e_lfanew.checked_add(24)?;
+    if bytes.len() < opt_offset.checked_add(192)? {
+        return None;
+    }
+    let tls_rva = u32::from_le_bytes(
+        bytes[opt_offset + 184..opt_offset + 188]
+            .try_into()
+            .unwrap(),
+    );
+    let tls_size = u32::from_le_bytes(
+        bytes[opt_offset + 188..opt_offset + 192]
+            .try_into()
+            .unwrap(),
+    );
+    (tls_rva != 0 && tls_size != 0).then_some((tls_rva, tls_size))
+}
+
+/// Read the known directory fields by RVA, across raw-backed sections if needed.
+fn read_directory(bytes: &[u8], pe: &ParsedPe, mut rva: u32) -> Option<[u8; TLS_DIRECTORY_SIZE]> {
+    let mut directory = [0; TLS_DIRECTORY_SIZE];
+    let mut remaining = directory.as_mut_slice();
+    while !remaining.is_empty() {
+        let (section, offset) = pe.sections.iter().find_map(|section| {
+            let offset = rva.checked_sub(section.virtual_address)?;
+            (section.raw_data_ptr != 0 && offset < section.raw_data_size)
+                .then_some((section, offset))
+        })?;
+        let len = remaining
+            .len()
+            .min((section.raw_data_size - offset) as usize);
+        let start = (section.raw_data_ptr as usize).checked_add(offset as usize)?;
+        let source = bytes.get(start..start.checked_add(len)?)?;
+        let (target, tail) = remaining.split_at_mut(len);
+        target.copy_from_slice(source);
+        remaining = tail;
+        rva = rva.checked_add(len as u32)?;
+    }
+    Some(directory)
 }
 
 /// Read the null-terminated callback array that `address` names.
@@ -231,7 +305,7 @@ fn read_callbacks(bytes: &[u8], pe: &ParsedPe, address: u64) -> Result<Vec<u64>,
 }
 
 /// Bytes reserved at `thread_tls_base` for the thread's TLS pointer array.
-const TLS_ARRAY_SIZE: usize = 0x1000;
+pub(crate) const TLS_ARRAY_SIZE: usize = 0x1000;
 
 /// Bytes read per step when a template is checked and then copied into its
 /// block.
@@ -252,9 +326,9 @@ const DIRECT_TEMPLATE_LIMIT: usize = 1024 * 1024;
 /// Set up TLS runtime state in guest memory:
 /// 1. Assign TLS index 0 at `index_address`.
 /// 2. Map the thread's TLS pointer array at `thread_tls_base`.
-/// 3. Map the thread's data block one page above it, initialized from the
-///    template and zero fill, and store its address in the array slot of the
-///    index.
+/// 3. Map the thread's data block at the required alignment after the array.
+///    Initialize it from the template and zero fill, and store its address in
+///    the array slot of the index.
 ///
 /// `thread_tls_base` is the value the thread environment block holds as its
 /// TLS pointer. Compiled code loads that pointer, indexes it by the module's
@@ -273,6 +347,27 @@ pub fn setup_tls(
     memory: &mut GuestMemory,
     thread_tls_base: u64,
 ) -> Result<(), TlsError> {
+    setup_tls_avoiding(
+        tls,
+        loaded_base,
+        preferred_base,
+        memory,
+        thread_tls_base,
+        None,
+    )
+}
+
+/// Set up the TLS array at its usual address, placing a block that intersects
+/// the reserved range after that range.
+pub(crate) fn setup_tls_avoiding(
+    tls: &TlsDirectory,
+    loaded_base: u64,
+    preferred_base: u64,
+    memory: &mut GuestMemory,
+    thread_tls_base: u64,
+    reserved: Option<Range<u64>>,
+) -> Result<(), TlsError> {
+    let alignment = tls_block_alignment(tls.characteristics)?;
     let delta = (loaded_base as i128) - (preferred_base as i128);
     let rebase = |va: u64| -> u64 {
         if va == 0 {
@@ -297,7 +392,9 @@ pub fn setup_tls(
     }
 
     let template_size = (actual_end - actual_start) as usize;
-    let total_size = template_size + (tls.size_of_zero_fill as usize);
+    let total_size = template_size
+        .checked_add(tls.size_of_zero_fill as usize)
+        .ok_or(MemoryError::Overflow)?;
 
     if total_size > 0 {
         let direct = (DIRECT_TEMPLATE_MIN..DIRECT_TEMPLATE_LIMIT).contains(&template_size);
@@ -315,16 +412,40 @@ pub fn setup_tls(
         };
 
         // Allocate the pointer array and the per-thread TLS block.
-        let block_base = thread_tls_base
+        let array_end = thread_tls_base
             .checked_add(TLS_ARRAY_SIZE as u64)
             .ok_or(MemoryError::Overflow)?;
+        let mut block_base = array_end
+            .checked_next_multiple_of(alignment)
+            .ok_or(MemoryError::Overflow)?;
         let page_size = 4096;
-        let map_size = (total_size + page_size - 1) & !(page_size - 1);
-        memory.map_region(
-            thread_tls_base,
-            TLS_ARRAY_SIZE,
-            MemoryPermissions::READ_WRITE,
-        )?;
+        let map_size = total_size
+            .checked_next_multiple_of(page_size)
+            .ok_or(MemoryError::Overflow)?;
+        if let Some(reserved) = reserved {
+            let block_end = block_base
+                .checked_add(map_size as u64)
+                .ok_or(MemoryError::Overflow)?;
+            if block_base < reserved.end && reserved.start < block_end {
+                block_base = reserved
+                    .end
+                    .checked_next_multiple_of(alignment)
+                    .ok_or(MemoryError::Overflow)?;
+            }
+        }
+        // The startup claims the array before binding imports, so that a
+        // heap allocation cannot land where it belongs. Standalone callers
+        // map it here.
+        if memory
+            .first_region_overlap(thread_tls_base, array_end)
+            .is_none()
+        {
+            memory.map_region(
+                thread_tls_base,
+                TLS_ARRAY_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )?;
+        }
         if let Some(staged) = staged.as_deref() {
             memory.map_region_with_data(
                 block_base,
@@ -339,6 +460,9 @@ pub fn setup_tls(
         // Slot 0 belongs to the index assigned above.
         memory.write_u64(thread_tls_base, block_base)?;
     }
+    // The executable owns its initial static index for the process lifetime,
+    // even for an empty template or if the guest later writes its array.
+    memory.reserve_initial_tls_index(0);
 
     Ok(())
 }
@@ -400,6 +524,34 @@ pub fn execute_tls_callbacks(
     memory: &mut GuestMemory,
     dbt: &mut DbtEngine,
 ) -> Result<usize, TlsError> {
+    execute_tls_callbacks_with_reason(
+        callbacks,
+        loaded_base,
+        preferred_base,
+        stack_top,
+        DLL_PROCESS_ATTACH,
+        cpu,
+        memory,
+        dbt,
+    )
+}
+
+/// `DLL_PROCESS_ATTACH` as defined by Microsoft's public PE format page.
+pub const DLL_PROCESS_ATTACH: u64 = 1;
+
+/// As [`execute_tls_callbacks`], with an explicit callback reason so the same
+/// bounded executor can run detach callbacks after the process ends.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_tls_callbacks_with_reason(
+    callbacks: &[u64],
+    loaded_base: u64,
+    preferred_base: u64,
+    stack_top: u64,
+    reason: u64,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    dbt: &mut DbtEngine,
+) -> Result<usize, TlsError> {
     if callbacks.is_empty() {
         return Ok(0);
     }
@@ -417,19 +569,20 @@ pub fn execute_tls_callbacks(
         // Stack pointer aligned with 32-byte shadow space + return address
         let rsp = stack_top - CALLBACK_FRAME;
         cpu.set(Register::Rsp, rsp);
-        // Write synthetic magic return address (0xFFFF_FFFF_FFFF_0000) into [RSP]
-        let magic_ret = 0xFFFF_FFFF_FFFF_0000u64;
+        // The callback returns to the TLS sentinel.
+        let magic_ret = TLS_CALLBACK_RETURN;
         memory.write_u64(rsp, magic_ret)?;
 
         // Set Win64 arguments:
         // RCX = DllHandle (image base)
         cpu.set(Register::Rcx, loaded_base);
-        // RDX = DLL_PROCESS_ATTACH (1)
-        cpu.set(Register::Rdx, 1);
+        // RDX = Reason
+        cpu.set(Register::Rdx, reason);
         // R8 = 0
         cpu.set(Register::R8, 0);
 
-        // RET lands at the sentinel, which has no guest code mapped.
+        // RET lands at the sentinel; the dispatcher stops there, or, with no
+        // import registry, its fetch faults with RIP left on it.
         let mut steps = 0;
         while cpu.rip != magic_ret {
             let res = dbt.run(cpu, memory, 100);
@@ -480,6 +633,7 @@ mod tests {
             machine: 0x8664,
             number_of_sections: 1,
             time_date_stamp: 0,
+            characteristics: crate::pe::IMAGE_FILE_DLL,
             image_base: IMAGE_BASE,
             section_alignment: 0x1000,
             file_alignment: 0x200,
@@ -506,8 +660,9 @@ mod tests {
         let mut bytes = vec![0u8; section_end];
         bytes.resize(section_end + 0x200, 0xCC);
         bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        // SizeOfOptionalHeader: a PE32+ optional header with 16 data directories.
+        // SizeOfOptionalHeader and NumberOfRvaAndSizes for 16 PE32+ directories.
         bytes[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        bytes[OPTIONAL_HEADER + 108..OPTIONAL_HEADER + 112].copy_from_slice(&16u32.to_le_bytes());
         // Data directory 9 (TLS): RVA and size.
         let entry = OPTIONAL_HEADER + 112 + 9 * 8;
         bytes[entry..entry + 4].copy_from_slice(&SECTION_RVA.to_le_bytes());
@@ -616,6 +771,19 @@ mod tests {
     }
 
     #[test]
+    fn the_declared_directory_count_controls_whether_tls_is_present() {
+        let mut bytes = file(ARRAY, ARRAY_RVA, &[FIRST, 0]);
+        let pe = parsed(SECTION_SIZE);
+        let count = OPTIONAL_HEADER + 108;
+        // The full optional header is present in both cases. With only nine
+        // declared directories, slot 9 is padding and must be ignored.
+        bytes[count..count + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(parse_tls_directory(&bytes, &pe).unwrap().is_none());
+        bytes[count..count + 4].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(callbacks_of(&bytes, &pe).unwrap(), [FIRST]);
+    }
+
+    #[test]
     fn a_file_cut_inside_the_tls_data_directory_has_no_tls_directory() {
         let bytes = file(ARRAY, ARRAY_RVA, &[FIRST, 0]);
         let entry = OPTIONAL_HEADER + 112 + 9 * 8;
@@ -625,9 +793,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tls_directory_requires_the_fixed_size_and_fits_the_image() {
+        let mut bytes = file(ARRAY, ARRAY_RVA, &[FIRST, 0]);
+        let pe = parsed(SECTION_SIZE);
+        let size_at = OPTIONAL_HEADER + 188;
+        for size in [1u32, 39, pe.size_of_image - SECTION_RVA + 1, u32::MAX] {
+            bytes[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+            assert!(
+                matches!(
+                    parse_tls_directory(&bytes, &pe),
+                    Err(TlsError::DirectoryOutOfBounds { rva: SECTION_RVA })
+                ),
+                "size {size:#x}"
+            );
+        }
+        bytes[size_at..size_at + 4].fill(0);
+        assert!(parse_tls_directory(&bytes, &pe).unwrap().is_none());
+        for size in [40u32, pe.size_of_image - SECTION_RVA] {
+            bytes[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(callbacks_of(&bytes, &pe).unwrap(), [FIRST]);
+        }
+        bytes[OPTIONAL_HEADER + 184..size_at].fill(0);
+        assert!(parse_tls_directory(&bytes, &pe).unwrap().is_none());
+    }
+
+    #[test]
+    fn tls_directory_uses_file_backed_rvas_across_sections() {
+        const FIRST_SECTION_SIZE: u32 = 0x1000;
+        let mut bytes = file(ARRAY, ARRAY_RVA, &[FIRST, 0]);
+        let (start, end, index) = (
+            IMAGE_BASE + 0x1200,
+            IMAGE_BASE + 0x1210,
+            IMAGE_BASE + 0x1220,
+        );
+        for (field, value) in [start, end, index].into_iter().enumerate() {
+            let at = SECTION_FILE + field * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[SECTION_FILE + 32..SECTION_FILE + 36].copy_from_slice(&17u32.to_le_bytes());
+        bytes[SECTION_FILE + 36..SECTION_FILE + 40].copy_from_slice(&0x0050_0000u32.to_le_bytes());
+        let directory_rva = SECTION_RVA + FIRST_SECTION_SIZE - 16;
+        let first = SECTION_FILE + FIRST_SECTION_SIZE as usize - 16;
+        let second = first + 16 + 0x200;
+        bytes.resize(second + 0x200, 0);
+        bytes.copy_within(SECTION_FILE..SECTION_FILE + 40, first);
+        bytes.copy_within(first + 16..first + 40, second);
+        bytes[OPTIONAL_HEADER + 184..OPTIONAL_HEADER + 188]
+            .copy_from_slice(&directory_rva.to_le_bytes());
+
+        // The bytes beyond the first section form a plausible directory on
+        // disk, but represent a gap or a zero-filled tail in the image.
+        let mut pe = parsed(FIRST_SECTION_SIZE);
+        pe.sections[0].raw_data_size = FIRST_SECTION_SIZE;
+        for virtual_size in [FIRST_SECTION_SIZE, FIRST_SECTION_SIZE + 0x100] {
+            pe.sections[0].virtual_size = virtual_size;
+            assert!(matches!(
+                parse_tls_directory(&bytes, &pe),
+                Err(TlsError::DirectoryOutOfBounds { rva }) if rva == directory_rva
+            ));
+        }
+
+        // Offset zero also supplies no section bytes in the mapped image.
+        pe.sections[0].virtual_size = FIRST_SECTION_SIZE;
+        pe.sections[0].raw_data_ptr = 0;
+        assert!(matches!(
+            parse_tls_directory(&bytes, &pe),
+            Err(TlsError::DirectoryOutOfBounds { rva }) if rva == directory_rva
+        ));
+
+        pe.sections[0].raw_data_ptr = SECTION_FILE as u32;
+        pe.number_of_sections = 2;
+        pe.sections.push(PeSection {
+            name: ".cont".into(),
+            virtual_address: SECTION_RVA + FIRST_SECTION_SIZE,
+            virtual_size: 0x200,
+            raw_data_ptr: second as u32,
+            raw_data_size: 0x200,
+            characteristics: crate::pe::IMAGE_SCN_MEM_READ,
+            permissions: MemoryPermissions::READ_ONLY,
+        });
+        bytes[first + 16..first + 40].fill(0xCC);
+        let directory = parse_tls_directory(&bytes, &pe).unwrap().unwrap();
+        assert_eq!(directory.raw_data_start_va, start);
+        assert_eq!(directory.raw_data_end_va, end);
+        assert_eq!(directory.index_address, index);
+        assert_eq!(directory.callbacks_address, ARRAY);
+        assert_eq!(directory.size_of_zero_fill, 17);
+        assert_eq!(directory.characteristics, 0x0050_0000);
+        assert_eq!(directory.callbacks, [FIRST]);
+    }
+
     const CODE: u64 = 0x40_0000;
     const STACK_TOP: u64 = 0x80_0000;
-    const SENTINEL: u64 = 0xFFFF_FFFF_FFFF_0000;
+    const SENTINEL: u64 = super::TLS_CALLBACK_RETURN;
 
     /// Code at `CODE`, a 4 KiB stack below `STACK_TOP` and a fresh translator.
     fn guest(code: &[u8]) -> (CpuState, GuestMemory, DbtEngine) {

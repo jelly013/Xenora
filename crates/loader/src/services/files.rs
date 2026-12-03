@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bounded synthetic C: drive with no host filesystem mapping, plus drives
-//! backed by explicitly configured host directories (see `host_files`).
+//! Bounded synthetic C: drive with no host filesystem mapping.
 
+use super::crt_files::{EEXIST, ENOENT, ENOSPC};
+use super::iocp::FileCompletion;
 use super::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ServicesState, host_files,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_LOCKED, ERROR_NOT_SUPPORTED, GuestObject,
+    KERNEL32, ServicesState,
 };
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
-use std::collections::BTreeSet;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
+/// FILE_WRITE_ATTRIBUTES, the one granular right the simplified access
+/// model accepts beside the generic pair: opening with it writes times and
+/// nothing else, as Windows orders the rights.
+const WRITE_ATTRIBUTES: u32 = 0x100;
 const FILE_NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
 const DIRECTORY_NOT_EMPTY: u32 = 145;
@@ -33,438 +36,66 @@ const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER: usize = 1024 * 1024;
-
-pub(super) struct SyntheticFile {
-    data: Vec<u8>,
-    times: [u64; 3],
-}
-
-impl SyntheticFile {
-    fn new(now: u64) -> Self {
-        Self {
-            data: Vec::new(),
-            times: [now; 3],
-        }
-    }
-
-    /// The file's contents.
-    pub(super) fn data(&self) -> &[u8] {
-        &self.data
-    }
-}
+/// FILE_FLAG_OVERLAPPED in CreateFile's flags-and-attributes argument.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 #[derive(Clone)]
 pub(super) struct OpenFile {
-    path: String,
-    instance: Arc<FileInstance>,
+    pub(super) path: String,
+    // The object table serializes all operations on this open instance.
+    position: Arc<AtomicU64>,
     open_access: u32,
     pub(super) access: u32,
     share: u32,
-    /// Set for files on a host mount; `path` is then a label only.
-    host: Option<Arc<HostFile>>,
-}
-
-/// Duplicated handles share this state. The object table serializes I/O.
-#[derive(Default)]
-struct FileInstance {
-    position: AtomicU64,
-    suppressed_times: AtomicU8,
-}
-
-/// An open host file and the size limit of the mount it came from.
-pub(super) struct HostFile {
-    file: File,
-    max_size: u64,
-    budget: Arc<host_files::Budget>,
-}
-
-impl HostFile {
-    fn len(&self) -> Result<u64, u32> {
-        self.file
-            .metadata()
-            .map(|metadata| metadata.len())
-            .map_err(|error| host_files::win32_error(&error))
-    }
-
-    /// Change the file to `length` bytes, charging growth to the mount.
-    fn set_len(&self, length: u64) -> Result<(), u32> {
-        let old = self.len()?;
-        self.budget.resize(old, length)?;
-        if let Err(error) = self.file.set_len(length) {
-            let now = self.len().unwrap_or(old);
-            let _ = self.budget.resize(length, now);
-            return Err(host_files::win32_error(&error));
-        }
-        Ok(())
-    }
+    // Whether this open instance was created for overlapped I/O. Association
+    // is permanent once made and cloned with a duplicated handle, matching the
+    // shared file object the duplicated Win32 handles name.
+    pub(super) overlapped: bool,
+    pub(super) completion: Option<FileCompletion>,
+    // A directory opens only through the backup-semantics flag and supports
+    // no read or write: the handle exists so callers can prove the entry is
+    // a directory and close it again, which is all the win32 opendir chain
+    // of a real binary needs before it enumerates by path.
+    pub(super) directory: bool,
+    // An open made through FILE_FLAG_OPEN_REPARSE_POINT names the link
+    // itself rather than anything it points at: the handle exists so a
+    // guest can query the reparse point and close it again, exactly as
+    // the reparse-open of Windows carries no content of its own.
+    pub(super) reparse: bool,
 }
 
 impl OpenFile {
-    fn updates_time(&self, index: usize) -> bool {
-        self.instance.suppressed_times.load(Ordering::Relaxed) & (1 << index) == 0
-    }
-
-    fn host_len(&self) -> Option<Result<u64, u32>> {
-        let file = &self.host.as_ref()?.file;
-        Some(
-            file.metadata()
-                .map(|metadata| metadata.len())
-                .map_err(|error| host_files::win32_error(&error)),
-        )
-    }
-}
-
-/// What a sharing check compares against: a synthetic path, or the current
-/// identity of a host file.
-enum Target<'a> {
-    Path(&'a str),
-    Host(host_files::FileId),
-}
-
-impl Target<'_> {
-    fn matches(&self, file: &OpenFile) -> bool {
-        match (self, &file.host) {
-            (Self::Path(path), None) => file.path == *path,
-            // An unreadable identity counts as a match, so checks fail closed.
-            (Self::Host(id), Some(host)) => {
-                host_files::current_id(&host.file).is_none_or(|current| current == *id)
-            }
-            _ => false,
-        }
-    }
-}
-
-fn check_sharing(
-    objects: &super::ObjectState,
-    target: &Target<'_>,
-    access: u32,
-    share: u32,
-) -> bool {
-    !objects.handles.values().any(|object| {
-        matches!(object, GuestObject::File(file)
-            if target.matches(file)
-                && (share_mask(access) & !file.share != 0
-                    || share_mask(file.open_access) & !share != 0))
-    })
-}
-
-fn is_open(objects: &super::ObjectState, target: &Target<'_>) -> bool {
-    objects
-        .handles
-        .values()
-        .any(|object| matches!(object, GuestObject::File(file) if target.matches(file)))
-}
-
-fn create_host_file(
-    state: &ServicesState,
-    teb: u64,
-    resolved: Result<host_files::Resolved<'_>, u32>,
-    access: u32,
-    share: u32,
-    disposition: u32,
-) -> Result<u64, ExitReason> {
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(error) => return state.fail(teb, error, INVALID_HANDLE),
-    };
-    let Some(name) = resolved.components.last().cloned() else {
-        return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-    };
-    let (parent, entry) = match resolved.lookup() {
-        Ok(found) => found,
-        Err(error) => return state.fail(teb, error, INVALID_HANDLE),
-    };
-    let exists = match &entry {
-        Some(entry) if entry.kind == host_files::Kind::Directory => {
-            return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-        }
-        Some(_) => true,
-        None => false,
-    };
-    if exists && disposition == 1 {
-        return state.fail(teb, FILE_EXISTS, INVALID_HANDLE);
-    }
-    if !exists && matches!(disposition, 3 | 5) {
-        return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
-    }
-    let modifies = access & WRITE != 0 || !exists || matches!(disposition, 2 | 5);
-    if modifies && !resolved.mount.writable() {
-        return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-    }
-    let mut objects = state.objects.lock().expect("guest object state");
-    // Sharing is decided by host file identity. An existing file is checked
-    // before it is opened, so a refused open never truncates it.
-    let expected = entry.as_ref().map(|entry| entry.id);
-    if let Some(id) = expected
-        && !check_sharing(&objects, &Target::Host(id), access, share)
-    {
-        return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
-    }
-    let Some(handle) = objects.next_handle() else {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-    };
-    let request = host_files::OpenRequest {
-        read: access & READ != 0 || access & WRITE == 0,
-        write: access & WRITE != 0,
-        create: !exists,
-    };
-    let host_name = entry.map_or(name, |entry| entry.name);
-    let budget = Arc::clone(resolved.mount.budget());
-    if !exists && let Err(error) = budget.add_entry() {
-        return state.fail(teb, error, INVALID_HANDLE);
-    }
-    let (file, id) = match host_files::open_file(&parent, &host_name, &request, expected) {
-        Ok(opened) => opened,
-        Err(error) => {
-            if !exists {
-                budget.remove_entry(0);
-            }
-            return state.fail(teb, host_files::win32_error(&error), INVALID_HANDLE);
-        }
-    };
-    let host = HostFile {
-        file,
-        max_size: resolved.mount.max_file_size(),
-        budget,
-    };
-    let key = id.key();
-    if !check_sharing(&objects, &Target::Host(id), access, share) {
-        return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
-    }
-    if exists
-        && matches!(disposition, 2 | 5)
-        && let Err(error) = host.set_len(0)
-    {
-        return state.fail(teb, error, INVALID_HANDLE);
-    }
-    if matches!(disposition, 2 | 4) {
-        state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-    }
-    objects.insert_handle(
-        handle,
-        GuestObject::File(OpenFile {
-            path: key,
-            instance: Arc::default(),
+    /// The CRT interop synthesizes the kernel file object every real CRT
+    /// descriptor has behind it, for a stream that was opened through the
+    /// CRT alone (#1312): the object's position starts where the stream's
+    /// is now, and the two move independently afterward exactly as a real
+    /// CRT stream's buffered position and its kernel handle do.
+    pub(super) fn for_interop(path: String, access: u32, position: u64) -> Self {
+        OpenFile {
+            path,
+            position: Arc::new(AtomicU64::new(position)),
             open_access: access,
             access,
-            share,
-            host: Some(Arc::new(host)),
-        }),
-    );
-    Ok(handle)
-}
-
-/// Open a search handle over `entries` and return the first through `output`.
-fn open_search(
-    state: &ServicesState,
-    teb: u64,
-    memory: &mut GuestMemory,
-    output: u64,
-    entries: Vec<SearchEntry>,
-) -> Result<u64, ExitReason> {
-    let Some(first) = entries.first() else {
-        return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
-    };
-    let mut objects = state.objects.lock().expect("guest object state");
-    if objects
-        .handles
-        .values()
-        .filter(|object| matches!(object, GuestObject::Search(_)))
-        .count()
-        >= 32
-    {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-    }
-    let Some(handle) = objects.next_handle() else {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-    };
-    if write_find_data(memory, output, first).is_err() {
-        return state.fail(teb, ERROR_NOACCESS, INVALID_HANDLE);
-    }
-    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
-    Ok(handle)
-}
-
-#[derive(Clone, Copy)]
-enum HostChange {
-    CreateDirectory,
-    RemoveDirectory,
-    DeleteFile,
-}
-
-fn change_host_namespace(
-    state: &ServicesState,
-    teb: u64,
-    resolved: Result<host_files::Resolved<'_>, u32>,
-    change: HostChange,
-) -> Result<u64, ExitReason> {
-    const ERROR_DIRECTORY: u32 = 267;
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(error) => return state.fail(teb, error, 0),
-    };
-    let Some(name) = resolved.components.last().cloned() else {
-        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-    };
-    if !resolved.mount.writable() {
-        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-    }
-    let (parent, entry) = match resolved.lookup() {
-        Ok(found) => found,
-        Err(error) => return state.fail(teb, error, 0),
-    };
-    use host_files::Kind::{Directory, File};
-    let budget = resolved.mount.budget();
-    let result = match (change, entry) {
-        (HostChange::CreateDirectory, Some(_)) => return state.fail(teb, ALREADY_EXISTS, 0),
-        (HostChange::CreateDirectory, None) => {
-            if let Err(error) = budget.add_entry() {
-                return state.fail(teb, error, 0);
-            }
-            match host_files::create_directory(&parent, &name) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    budget.remove_entry(0);
-                    if error.raw_os_error() == Some(libc::EEXIST) {
-                        return state.fail(teb, ALREADY_EXISTS, 0);
-                    }
-                    Err(error)
-                }
-            }
+            share: 0,
+            overlapped: false,
+            completion: None,
+            directory: false,
+            reparse: false,
         }
-        (_, None) => return state.fail(teb, FILE_NOT_FOUND, 0),
-        (HostChange::RemoveDirectory, Some(entry)) if entry.kind == File => {
-            return state.fail(teb, ERROR_DIRECTORY, 0);
-        }
-        (HostChange::RemoveDirectory, Some(entry)) => {
-            host_files::remove(&parent, &entry.name, &entry).map(|()| budget.remove_entry(0))
-        }
-        (HostChange::DeleteFile, Some(entry)) if entry.kind == Directory => {
-            return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-        }
-        (HostChange::DeleteFile, Some(entry)) => {
-            let objects = state.objects.lock().expect("guest object state");
-            if is_open(&objects, &Target::Host(entry.id)) {
-                return state.fail(teb, SHARING_VIOLATION, 0);
-            }
-            host_files::remove(&parent, &entry.name, &entry)
-                .map(|()| budget.remove_entry(entry.size))
-        }
-    };
-    match result {
-        Ok(()) => Ok(1),
-        Err(error) => state.fail(teb, host_files::win32_error(&error), 0),
+    }
+
+    /// The CRT interop reads and writes the object through these, under the
+    /// same serialization the object table gives the kernel calls.
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn position(&self) -> &Arc<AtomicU64> {
+        &self.position
     }
 }
 
-fn host_attributes(entry: &host_files::Entry, writable: bool) -> u32 {
-    match (entry.kind, writable) {
-        (host_files::Kind::Directory, _) => 0x10, // FILE_ATTRIBUTE_DIRECTORY
-        (host_files::Kind::File, true) => 0x80,   // FILE_ATTRIBUTE_NORMAL
-        (host_files::Kind::File, false) => 0x01,  // FILE_ATTRIBUTE_READONLY
-    }
-}
-
-fn file_metadata(state: &ServicesState, raw: &str) -> Result<(u32, u64, [u64; 3]), u32> {
-    if let Some(resolved) = host_files::resolve(&state.mounts, raw, valid_component) {
-        let resolved = resolved?;
-        let (_, entry) = resolved.lookup()?;
-        let entry = entry.ok_or(FILE_NOT_FOUND)?;
-        return Ok((
-            host_attributes(&entry, resolved.mount.writable()),
-            entry.size,
-            entry.times,
-        ));
-    }
-
-    let objects = state.objects.lock().expect("guest object state");
-    let path = resolve_file_path(raw, &objects.current_directory).ok_or(INVALID_NAME)?;
-    if objects.directories.contains(&path) {
-        return Ok((0x10, 0, [0; 3])); // FILE_ATTRIBUTE_DIRECTORY
-    }
-    if let Some(file) = objects.files.get(&path) {
-        return Ok((0x80, file.data.len() as u64, file.times)); // FILE_ATTRIBUTE_NORMAL
-    }
-    let parent = parent(&path);
-    Err(
-        if parent.is_empty() || objects.directories.contains(parent) {
-            FILE_NOT_FOUND
-        } else {
-            PATH_NOT_FOUND
-        },
-    )
-}
-
-/// FindFirstFileW on a host mount: a sorted snapshot of matching names.
-fn find_host_entries(state: &ServicesState, raw: &str) -> Option<Result<Vec<SearchEntry>, u32>> {
-    let (directory, pattern) = raw.rsplit_once('\\')?;
-    let directory = if directory.len() == 2 {
-        format!("{directory}\\")
-    } else {
-        directory.to_owned()
-    };
-    let resolved = host_files::resolve(&state.mounts, &directory, valid_component)?;
-    Some((|| {
-        let resolved = resolved?;
-        let pattern = pattern.to_ascii_lowercase();
-        if !valid_component(&pattern.replace(['*', '?'], "x")) {
-            return Err(INVALID_NAME);
-        }
-        let pattern = if pattern == "*.*" {
-            "*".to_owned()
-        } else {
-            pattern
-        };
-        let directory = resolved.directory()?;
-        let writable = resolved.mount.writable();
-        let mut entries: Vec<_> = host_files::list(&directory)
-            .map_err(|error| host_files::win32_error(&error))?
-            .into_iter()
-            .filter(|entry| wildcard_match(&pattern, &entry.name.to_ascii_lowercase()))
-            .map(|entry| SearchEntry {
-                attributes: host_attributes(&entry, writable),
-                size: entry.size,
-                times: entry.times,
-                name: entry.name,
-            })
-            .collect();
-        entries.sort_by_key(|entry| entry.name.to_ascii_lowercase());
-        Ok(entries)
-    })())
-}
-
-/// Read or write a host file at `position`, transferring as much as the file
-/// allows. Reads stop early only at the end of the file.
-fn host_transfer(
-    file: &File,
-    position: u64,
-    buffer: &mut [u8],
-    writing: bool,
-) -> Result<usize, u32> {
-    let result = if writing {
-        file.write_all_at(buffer, position).map(|()| buffer.len())
-    } else {
-        let mut done = 0;
-        loop {
-            match file.read_at(&mut buffer[done..], position + done as u64) {
-                Ok(0) => break Ok(done),
-                Ok(read) => {
-                    done += read;
-                    if done == buffer.len() {
-                        break Ok(done);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => break Err(error),
-            }
-        }
-    };
-    result.map_err(|error| host_files::win32_error(&error))
-}
-
-/// A NUL-terminated UTF-16 path of at most 259 units, with `/` read as `\`
-/// and its case preserved.
-fn read_raw_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
+fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
     if address == 0 {
         return Ok(None);
     }
@@ -478,272 +109,323 @@ fn read_raw_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, M
             let Ok(path) = String::from_utf16(&units) else {
                 return Ok(None);
             };
-            return Ok(Some(path.replace('/', "\\")));
+            // The empty string is no path at all: every operation on it
+            // fails as invalid. Dot components stay untouched here - the
+            // consumers resolve them at the point the path becomes
+            // root-anchored, because a relative `..` must first join the
+            // working directory before it knows what it climbs.
+            if path.is_empty() {
+                return Ok(None);
+            }
+            let path = path.replace('/', "\\").to_lowercase();
+            // A drive-rooted `c:\foo` is an absolute path: it anchors at
+            // the volume root exactly as a leading separator does, so it
+            // keeps its anchor rather than collapsing into the relative
+            // `foo` - which would resolve against the working directory and
+            // stop resolving the moment the process leaves its start
+            // directory (#1342).
+            let name = match path.strip_prefix("c:\\") {
+                Some(rest) => format!("\\{rest}"),
+                None => path,
+            };
+            return Ok(Some(name));
         }
         units.push(unit);
     }
     Ok(None)
 }
 
-/// A path on the synthetic C: drive, folded to lowercase.
-fn read_guest_path(
-    memory: &GuestMemory,
-    address: u64,
-    cwd: &str,
-) -> Result<Option<String>, MemoryError> {
-    Ok(read_raw_path(memory, address)?.and_then(|path| resolve_synthetic_path(&path, cwd)))
+// The object keys of the drive are relative to its root, so a leading
+// separator - which anchors the path at the drive root on Windows - is
+// consumed rather than validated as a component: the anchor itself names no
+// component. Exactly one separator is consumed. A second would be the UNC
+// prefix this model cannot express, and stays invalid through the empty
+// leading component it leaves behind; so does the bare root, which no
+// object operation names. Consumers that resolve paths lexically against
+// the working directory read the raw form instead, because the anchor is
+// load-bearing there.
+fn strip_root_anchor(name: &str) -> &str {
+    name.strip_prefix('\\').unwrap_or(name)
 }
 
-fn resolve_synthetic_path(path: &str, cwd: &str) -> Option<String> {
-    if path.is_empty() || path.starts_with("\\\\") {
+/// The NUL device, as DOS device names resolve: the final component's base
+/// name - before any extension - is `nul`, in any directory position. The
+/// device needs no directory behind it, and nothing traverses into it: a
+/// component after the device name cannot resolve. The paths the drive
+/// compares here are already lowercase.
+pub(super) fn is_nul_path(path: &str) -> bool {
+    let final_component = path.rsplit('\\').next().unwrap_or_default();
+    final_component.split('.').next().unwrap_or_default() == "nul"
+}
+
+/// The lexical resolution the path rules document: `.` is the directory the
+/// path is already in and drops, `..` is its parent and pops one component,
+/// and a `..` at the root stays at the root because there is nothing to pop.
+/// The resolution is purely lexical - `a\..\b` is exactly `b` whether or
+/// not `a` ever existed - and it runs ahead of validation, so the dot
+/// components are never file names at all while a real name ending with a
+/// dot stays rejected exactly as before.
+fn resolve_dots(path: &str) -> String {
+    let mut components: Vec<&str> = Vec::new();
+    for component in path.split('\\') {
+        match component {
+            "." => {}
+            ".." => {
+                // The leading empty component of an anchored path is no real
+                // component: the root cannot be climbed past, so it stays.
+                if components.last().is_some_and(|last| !last.is_empty()) {
+                    components.pop();
+                }
+            }
+            _ => components.push(component),
+        }
+    }
+    components.join("\\")
+}
+
+fn valid_key(name: &str) -> bool {
+    // The empty key is the root: a path of dot components resolves to it.
+    if name.is_empty() {
+        return true;
+    }
+    if is_nul_path(name) {
+        // The device resolves in any directory position; the components
+        // before its name still have to be valid ones, and a trailing
+        // component after the device name makes the path no device path at
+        // all - it is rejected as a component, exactly as before.
+        let directory = parent(name);
+        return directory.is_empty() || directory.split('\\').all(valid_component);
+    }
+    name.split('\\').all(valid_component)
+}
+
+/// The bare drive key a guest path names, resolved as the drive resolves
+/// every path: separators of either kind fold, dot segments resolve against
+/// the process working directory, the drive prefix drops, and the empty key
+/// is the volume root. `None` when any component is not a name the drive
+/// accepts.
+fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
+    let cwd = state.crt_streams().working_directory();
+    // A drive prefix (`c:`) anchors at the volume; what remains resolves
+    // against the working directory, dot segments included.
+    let stripped = name.replace('/', "\\");
+    let body = stripped.strip_prefix("c:").unwrap_or(&stripped);
+    // `resolve_directory` deliberately drops empty segments while resolving
+    // dot components against the working directory. Validate the raw shape
+    // first so that an empty drive key or a single leading separator stays
+    // the volume root, but a second separator, an interior double separator
+    // or a trailing separator after a name still names no object. This
+    // restores the rejection the object-key entrance applied before kernel32
+    // paths were resolved with their anchor intact (#1562).
+    let shape_ok = if body.is_empty() || body == "\\" {
+        true
+    } else {
+        let mut components = body.split('\\');
+        if body.starts_with('\\') {
+            components.next();
+        }
+        components.all(|part| !part.is_empty())
+    };
+    if !shape_ok {
         return None;
     }
-    let path = path.to_ascii_lowercase();
-    Some(
-        if let Some(path) = path
-            .strip_prefix("c:\\")
-            .or_else(|| path.strip_prefix('\\'))
-        {
-            path.to_owned()
-        } else if cwd.is_empty() {
-            path
-        } else {
-            format!("{cwd}\\{path}")
-        },
-    )
+    let resolved = super::crt::resolve_directory(&cwd, body);
+    if resolved
+        .split('\\')
+        .all(|part| part.is_empty() || valid_component(part))
+    {
+        Some(resolved)
+    } else {
+        None
+    }
 }
 
-fn read_ascii_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
+/// The kernel32 path entrance: every service resolves a relative name
+/// against the working directory exactly as the kernel32 paths of Windows
+/// do, so the services share one reader-resolver pair per width.
+fn kernel32_path_a(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<Option<String>, MemoryError> {
+    // The raw name keeps its root anchor: stripping it before the working
+    // directory resolution would read an absolute path as relative and
+    // prefix the working directory a second time.
+    Ok(read_guest_path_a(memory, address)?.and_then(|name| resolve_bare_path(state, &name)))
+}
+
+fn kernel32_path_w(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<Option<String>, MemoryError> {
+    Ok(read_guest_path(memory, address)?.and_then(|name| resolve_bare_path(state, &name)))
+}
+
+fn guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
+    Ok(read_guest_path(memory, address)?
+        .map(|name| resolve_dots(strip_root_anchor(&name)))
+        .filter(|name| valid_key(name)))
+}
+
+/// The narrow form of `read_guest_path`: the process code page is UTF-8, so
+/// the bytes are UTF-8 and no code page conversion applies. Invalid UTF-8
+/// is no path, like an invalid wide string.
+fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
     if address == 0 {
         return Ok(None);
     }
-    let mut path = String::new();
-    for offset in 0..260 {
-        let byte = memory.read_u8(address.checked_add(offset).ok_or(MemoryError::Overflow)?)?;
-        match byte {
-            0 => return Ok(Some(path)),
-            b'/' => path.push('\\'),
-            byte if byte.is_ascii() => path.push(char::from(byte)),
-            _ => return Ok(None),
+    let mut bytes = Vec::new();
+    for index in 0..260u64 {
+        let slot = address.checked_add(index).ok_or(MemoryError::Overflow)?;
+        let byte = memory.read_u8(slot)?;
+        if byte == 0 {
+            let Ok(path) = String::from_utf8(bytes) else {
+                return Ok(None);
+            };
+            if path.is_empty() {
+                return Ok(None);
+            }
+            let path = path.replace('/', "\\").to_lowercase();
+            // A drive-rooted `c:\foo` is an absolute path: it anchors at
+            // the volume root exactly as a leading separator does, so it
+            // keeps its anchor rather than collapsing into the relative
+            // `foo` - which would resolve against the working directory and
+            // stop resolving the moment the process leaves its start
+            // directory (#1342).
+            let name = match path.strip_prefix("c:\\") {
+                Some(rest) => format!("\\{rest}"),
+                None => path,
+            };
+            return Ok(Some(name));
         }
+        bytes.push(byte);
     }
     Ok(None)
 }
 
-/// The resolved path when `address` names a drive backed by a host mount.
-const MOVEFILE_REPLACE_EXISTING: u32 = 1;
-const MOVEFILE_COPY_ALLOWED: u32 = 2;
-const MOVEFILE_WRITE_THROUGH: u32 = 8;
-const ERROR_NOT_SAME_DEVICE: u32 = 17;
-
-/// The failure for a move between drives: Windows copies when
-/// `MOVEFILE_COPY_ALLOWED` is set, which is not supported here.
-fn cross_drive(flags: u32) -> u32 {
-    if flags & MOVEFILE_COPY_ALLOWED != 0 {
-        ERROR_NOT_SUPPORTED
-    } else {
-        ERROR_NOT_SAME_DEVICE
-    }
+fn guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
+    Ok(read_guest_path_a(memory, address)?
+        .map(|name| resolve_dots(strip_root_anchor(&name)))
+        .filter(|name| valid_key(name)))
 }
 
-/// MoveFileExW within one writable mount: a file or directory keeps its
-/// contents and identity under the new name. With
-/// `MOVEFILE_REPLACE_EXISTING` a closed file may replace another closed file;
-/// `MOVEFILE_WRITE_THROUGH` flushes both directories before returning. An
-/// open file can neither move nor be replaced.
-fn move_host_entry(
-    state: &ServicesState,
-    teb: u64,
-    source: Result<host_files::Resolved<'_>, u32>,
-    target: Result<host_files::Resolved<'_>, u32>,
-    flags: u32,
-) -> Result<u64, ExitReason> {
-    let (source, target) = match (source, target) {
-        (Ok(source), Ok(target)) => (source, target),
-        (Err(error), _) | (_, Err(error)) => return state.fail(teb, error, 0),
-    };
-    if !std::ptr::eq(source.mount, target.mount) {
-        return state.fail(teb, cross_drive(flags), 0);
+// The operations the wide and narrow forms share. Each answers the error
+// code it fails with, and the closures translate it through `fail`.
+
+fn create_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), u32> {
+    let parent = parent(path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return Err(PATH_NOT_FOUND);
     }
-    let Some(to) = target.components.last() else {
-        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-    };
-    if source.components.is_empty() || !source.mount.writable() {
-        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    if objects.directories.contains(path)
+        || objects.files.contains_key(path)
+        || objects.hardlinks.contains_key(path)
+        || objects.symlinks.contains_key(path)
+    {
+        return Err(ALREADY_EXISTS);
     }
-    let (from_directory, entry) = match source.lookup() {
-        Ok((directory, Some(entry))) => (directory, entry),
-        Ok((_, None)) => return state.fail(teb, FILE_NOT_FOUND, 0),
-        Err(error) => return state.fail(teb, error, 0),
-    };
-    let (to_directory, existing) = match target.lookup() {
-        Ok(found) => found,
-        Err(error) => return state.fail(teb, error, 0),
-    };
-    let objects = state.objects.lock().expect("guest object state");
-    if entry.kind == host_files::Kind::File && is_open(&objects, &Target::Host(entry.id)) {
-        return state.fail(teb, SHARING_VIOLATION, 0);
+    if objects.directories.len() >= MAX_DIRECTORIES {
+        return Err(DISK_FULL);
     }
-    let replacing = match existing {
-        Some(old) if old.id != entry.id => {
-            if flags & MOVEFILE_REPLACE_EXISTING == 0 {
-                return state.fail(teb, ALREADY_EXISTS, 0);
-            }
-            if old.kind == host_files::Kind::Directory || entry.kind == host_files::Kind::Directory
-            {
-                return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-            }
-            if is_open(&objects, &Target::Host(old.id)) {
-                return state.fail(teb, SHARING_VIOLATION, 0);
-            }
-            Some(old)
-        }
-        _ => None,
-    };
-    let renamed = host_files::rename(
-        &from_directory,
-        &entry.name,
-        &entry,
-        &to_directory,
-        to,
-        replacing.as_ref(),
-    );
-    match renamed {
-        Ok(()) => {}
-        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-            return state.fail(teb, ALREADY_EXISTS, 0);
-        }
-        Err(error) => return state.fail(teb, host_files::win32_error(&error), 0),
-    }
-    if let Some(old) = &replacing {
-        source.mount.budget().remove_entry(old.size);
-    }
-    if flags & MOVEFILE_WRITE_THROUGH != 0 {
-        let synced = host_files::sync_directory(&to_directory)
-            .and_then(|()| host_files::sync_directory(&from_directory));
-        if let Err(error) = synced {
-            return state.fail(teb, host_files::win32_error(&error), 0);
-        }
-    }
-    Ok(1)
+    objects.directories.insert(path.to_owned());
+    Ok(())
 }
 
-fn move_entry(
-    state: &ServicesState,
-    teb: u64,
-    memory: &GuestMemory,
-    from: u64,
-    to: u64,
-    flags: u32,
-) -> Result<u64, ExitReason> {
-    if flags & !(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+fn remove_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), u32> {
+    if !objects.directories.contains(path) {
+        return Err(PATH_NOT_FOUND);
     }
-    match (
-        host_path(state, memory, from)?,
-        host_path(state, memory, to)?,
-    ) {
-        (None, None) => {}
-        (Some(source), Some(target)) => {
-            return move_host_entry(state, teb, source, target, flags);
-        }
-        _ => return state.fail(teb, cross_drive(flags), 0),
+    if objects.directories.iter().any(|key| parent(key) == path)
+        || objects.files.keys().any(|key| parent(key) == path)
+        || objects.hardlinks.keys().any(|key| parent(key) == path)
+        || objects.symlinks.keys().any(|key| parent(key) == path)
+    {
+        return Err(DIRECTORY_NOT_EMPTY);
     }
-    let mut objects = state.objects.lock().expect("guest object state");
-    let Some(source) =
-        guest_path(memory, from, &objects.current_directory).map_err(ExitReason::MemoryFault)?
-    else {
-        return state.fail(teb, INVALID_NAME, 0);
-    };
-    let Some(target) =
-        guest_path(memory, to, &objects.current_directory).map_err(ExitReason::MemoryFault)?
-    else {
-        return state.fail(teb, INVALID_NAME, 0);
-    };
-    if [parent(&source), parent(&target)]
+    objects.directories.remove(path);
+    Ok(())
+}
+
+fn move_file(objects: &mut super::ObjectState, source: &str, target: &str) -> Result<(), u32> {
+    if [parent(source), parent(target)]
         .into_iter()
         .any(|path| !path.is_empty() && !objects.directories.contains(path))
     {
-        return state.fail(teb, PATH_NOT_FOUND, 0);
+        return Err(PATH_NOT_FOUND);
     }
-    if objects.directories.contains(&source) {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    if objects.directories.contains(source) {
+        return Err(ERROR_NOT_SUPPORTED);
     }
-    if !objects.files.contains_key(&source) {
-        return state.fail(teb, FILE_NOT_FOUND, 0);
+    if !objects.files.contains_key(source) && !objects.hardlinks.contains_key(source) {
+        return Err(FILE_NOT_FOUND);
     }
-    let open = |path: &str| {
-        objects
-            .handles
-            .values()
-            .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    if objects.files.contains_key(target)
+        || objects.directories.contains(target)
+        || objects.hardlinks.contains_key(target)
+    {
+        return Err(ALREADY_EXISTS);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == source))
+    {
+        return Err(SHARING_VIOLATION);
+    }
+    objects.drive_rename(source, target);
+    Ok(())
+}
+
+/// Copies a file inside the drive: `CopyFile` of either width. Windows
+/// refuses a copy onto itself with a sharing violation, and the copy of an
+/// open file shares the content the opener sees.
+fn copy_file(
+    objects: &mut super::ObjectState,
+    source: &str,
+    target: &str,
+    fail_if_exists: bool,
+) -> Result<(), u32> {
+    if source == target {
+        return Err(SHARING_VIOLATION);
+    }
+    if [parent(source), parent(target)]
+        .into_iter()
+        .any(|path| !path.is_empty() && !objects.directories.contains(path))
+    {
+        return Err(PATH_NOT_FOUND);
+    }
+    if objects.directories.contains(source) || objects.directories.contains(target) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let canonical = objects.hardlinks.get(source).map_or(source, String::as_str);
+    let Some(data) = objects.files.get(canonical).cloned() else {
+        return Err(FILE_NOT_FOUND);
     };
-    if open(&source) {
-        return state.fail(teb, SHARING_VIOLATION, 0);
+    if fail_if_exists
+        && (objects.files.contains_key(target) || objects.hardlinks.contains_key(target))
+    {
+        return Err(FILE_EXISTS);
     }
-    if source != target {
-        if objects.directories.contains(&target) {
-            let error = if flags & MOVEFILE_REPLACE_EXISTING == 0 {
-                ALREADY_EXISTS
-            } else {
-                ERROR_ACCESS_DENIED
-            };
-            return state.fail(teb, error, 0);
-        }
-        if objects.files.contains_key(&target) {
-            if flags & MOVEFILE_REPLACE_EXISTING == 0 {
-                return state.fail(teb, ALREADY_EXISTS, 0);
-            }
-            if open(&target) {
-                return state.fail(teb, SHARING_VIOLATION, 0);
-            }
-        }
-    }
-    // The synthetic drive lives in memory, so write-through needs no flush.
-    let data = objects.files.remove(&source).expect("source file exists");
-    objects.files.insert(target, data);
-    Ok(1)
-}
-
-fn host_path<'a>(
-    state: &'a ServicesState,
-    memory: &GuestMemory,
-    address: u64,
-) -> Result<Option<Result<host_files::Resolved<'a>, u32>>, ExitReason> {
-    let Some(raw) = read_raw_path(memory, address).map_err(ExitReason::MemoryFault)? else {
-        return Ok(None);
-    };
-    Ok(host_files::resolve(&state.mounts, &raw, valid_component))
-}
-
-fn guest_path(
-    memory: &GuestMemory,
-    address: u64,
-    cwd: &str,
-) -> Result<Option<String>, MemoryError> {
-    Ok(read_raw_path(memory, address)?.and_then(|raw| resolve_file_path(&raw, cwd)))
-}
-
-fn resolve_file_path(raw: &str, cwd: &str) -> Option<String> {
-    resolve_synthetic_path(raw, cwd).filter(|path| path.split('\\').all(valid_component))
+    objects.files.insert(target.to_owned(), data);
+    Ok(())
 }
 
 struct SearchEntry {
-    times: [u64; 3],
     name: String,
     attributes: u32,
     size: u64,
+    times: [u64; 3],
+    // The reparse tag a reparse point answers in dwReserved0, exactly as
+    // the find data of Windows carries it: the whole mingw chain that
+    // tells a symlink from a file reads the tag here rather than through
+    // a control code.
+    tag: u32,
 }
 
 pub(super) struct Search {
     entries: Vec<SearchEntry>,
     next: usize,
-}
-
-fn write_file_times(bytes: &mut [u8], times: [u64; 3]) {
-    for (slot, time) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(times) {
-        slot.copy_from_slice(&time.to_le_bytes());
-    }
 }
 
 fn write_find_data(
@@ -756,11 +438,20 @@ fn write_find_data(
     }
     // WIN32_FIND_DATAW: attributes, three FILETIMEs, size high/low,
     // two reserved DWORDs, WCHAR[260], then WCHAR[14].
+    // The three FILETIMEs are the times the drive tracks for the entry, or
+    // the fixed Unix epoch for one it does not know - a valid time every
+    // conversion accepts.
     let mut bytes = [0u8; 592];
     bytes[..4].copy_from_slice(&entry.attributes.to_le_bytes());
-    write_file_times(&mut bytes[4..28], entry.times);
+    // The FILETIMEs begin at offset 4, right after the attributes: writing
+    // them further down splits them across the wrong fields and into the
+    // size words, which is no time at all.
+    for (slot, offset) in [4usize, 12, 20].into_iter().enumerate() {
+        bytes[offset..offset + 8].copy_from_slice(&entry.times[slot].to_le_bytes());
+    }
     bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
     bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&entry.tag.to_le_bytes());
     for (slot, unit) in bytes[44..564]
         .as_chunks_mut::<2>()
         .0
@@ -769,6 +460,38 @@ fn write_find_data(
     {
         slot.copy_from_slice(&unit.to_le_bytes());
     }
+    memory.write_bytes(output, &bytes)
+}
+
+/// The narrow find data: the same layout, the name in the UTF-8 process
+/// code page. A name that does not fit in 260 bytes ends the search entry
+/// truncated, as the fixed-size field requires.
+fn write_find_data_a(
+    memory: &mut GuestMemory,
+    output: u64,
+    entry: &SearchEntry,
+) -> Result<(), MemoryError> {
+    if output == 0 {
+        return Err(MemoryError::UnmappedAddress(0));
+    }
+    // WIN32_FIND_DATAA is 318 bytes: the 44-byte head, CHAR[260],
+    // CHAR[14]. Writing the wide 592 bytes here would smash the caller's
+    // stack - the fixture caught exactly that.
+    let mut bytes = [0u8; 318];
+    bytes[..4].copy_from_slice(&entry.attributes.to_le_bytes());
+    // The FILETIMEs sit at 4, 12 and 20 exactly as in the wide layout:
+    // leaving them zero hands the guest the first day of 1601, whose
+    // negative seconds no CRT ctime of a mingw binary answers - the busybox
+    // ls long format dereferences that null and dies mid-row.
+    for (slot, offset) in [4usize, 12, 20].into_iter().enumerate() {
+        bytes[offset..offset + 8].copy_from_slice(&entry.times[slot].to_le_bytes());
+    }
+    bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&entry.tag.to_le_bytes());
+    let name = entry.name.as_bytes();
+    let length = name.len().min(259);
+    bytes[44..44 + length].copy_from_slice(&name[..length]);
     memory.write_bytes(output, &bytes)
 }
 
@@ -812,6 +535,10 @@ fn valid_component(name: &str) -> bool {
             && device.as_bytes()[3].is_ascii_digit())
 }
 
+/// The fixed Unix epoch in Windows FILETIME form for a file whose times the
+/// drive does not know: creation, access and write slots in one value.
+const EPOCH_FILETIME3: [u64; 3] = [116_444_736_000_000_000; 3];
+
 fn parent(path: &str) -> &str {
     path.rsplit_once('\\').map_or("", |(parent, _)| parent)
 }
@@ -820,1050 +547,1693 @@ fn share_mask(access: u32) -> u32 {
     u32::from(access & READ != 0) | (u32::from(access & WRITE != 0) << 1)
 }
 
-fn temp_file_name(
+/// `FindFirstFile` of either width: the search snapshot is the directory's
+/// matching entries sorted by name, and the first answer is written before
+/// the handle exists, as the contract requires.
+fn find_first(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    path: &str,
+    output: u64,
+    write: fn(&mut GuestMemory, u64, &SearchEntry) -> Result<(), MemoryError>,
+    search_op: u32,
+) -> Result<u64, u32> {
+    // The search root resolves exactly as opening a file does: separators of
+    // either kind fold, and a relative portion hangs under the process
+    // working directory. Only the trailing component is the wildcard
+    // pattern, so a search of `./*` enumerates the working directory as
+    // Windows does.
+    let folded = path.replace('/', "\\");
+    let (root, pattern) = match folded.rsplit_once('\\') {
+        Some((root, pattern)) => (root, pattern),
+        None => ("", folded.as_str()),
+    };
+    if pattern.is_empty() || !valid_component(&pattern.replace(['*', '?'], "x")) {
+        return Err(INVALID_NAME);
+    }
+    let pattern = if pattern == "*.*" { "*" } else { pattern };
+    let cwd = state.crt_streams().working_directory();
+    // A bare drive root (`c:` as the whole directory portion) anchors at the
+    // volume root: the wildcard split consumed the separating backslash.
+    let resolved = if root.len() == 2 && root.as_bytes()[1] == b':' {
+        String::new()
+    } else {
+        super::crt::resolve_directory(&cwd, root)
+    };
+    if !resolved
+        .split('\\')
+        .all(|part| part.is_empty() || valid_component(part))
+    {
+        return Err(INVALID_NAME);
+    }
+    // The drive keys are the bare volume-relative form everywhere, with the
+    // empty name for the root, exactly as creating or opening a file keys
+    // them: the search compares like with like.
+    let directory = resolved;
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !directory.is_empty() && !objects.directories.contains(directory.as_str()) {
+        return Err(PATH_NOT_FOUND);
+    }
+    let candidates = objects
+        .directories
+        .iter()
+        .map(|path| (path, 0x10, 0))
+        .chain(
+            objects
+                .files
+                .iter()
+                .map(|(path, data)| (path, 0x80, data.len() as u64)),
+        )
+        .chain(objects.hardlinks.iter().map(|(alias, canonical)| {
+            let size = objects.files.get(canonical).map_or(0, Vec::len) as u64;
+            (alias, 0x80, size)
+        }))
+        .chain(objects.symlinks.keys().map(|link| (link, 0x80 | 0x400, 0)));
+    let mut entries = Vec::new();
+    for (path, attributes, size) in
+        candidates.filter(|(path, _, _)| parent(path) == directory.as_str())
+    {
+        let name = path.rsplit('\\').next().expect("candidate name");
+        let is_directory = attributes & 0x10 != 0;
+        // FindExSearchLimitToDirectories keeps only directories and
+        // FindExSearchLimitToFiles only files; the name match keeps both.
+        if search_op == 1 && !is_directory {
+            continue;
+        }
+        if search_op == 2 && is_directory {
+            continue;
+        }
+        if wildcard_match(pattern, name) {
+            let times_key = objects
+                .hardlinks
+                .get(path.as_str())
+                .map_or(path.as_str(), String::as_str);
+            let times = objects
+                .file_times
+                .get(times_key)
+                .copied()
+                .unwrap_or(EPOCH_FILETIME3);
+            entries.push(SearchEntry {
+                name: name.to_owned(),
+                attributes,
+                size,
+                times,
+                // The find data carries the reparse tag of a symlink in
+                // dwReserved0 exactly as Windows reports it - the mingw
+                // chain that tells the link from the file reads it there.
+                tag: if objects.symlinks.contains_key(path.as_str()) {
+                    0xa000_000c
+                } else {
+                    0
+                },
+            });
+        }
+    }
+    // The real enumeration of a directory always begins with the dot
+    // entries: `.` is the directory itself and `..` its parent, both
+    // directories, and even an empty directory answers them to a `*`
+    // pattern. They go through the same wildcard match as real names.
+    for dot in [".", ".."] {
+        if wildcard_match(pattern, dot) {
+            entries.push(SearchEntry {
+                name: dot.to_owned(),
+                attributes: 0x10,
+                size: 0,
+                times: EPOCH_FILETIME3,
+                tag: 0,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let Some(first) = entries.first() else {
+        return Err(FILE_NOT_FOUND);
+    };
+    if objects
+        .handles
+        .values()
+        .filter(|object| matches!(object, GuestObject::Search(_)))
+        .count()
+        >= 32
+    {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let Some(handle) = objects.next_handle() else {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    };
+    if write(memory, output, first).is_err() {
+        return Err(ERROR_NOACCESS);
+    }
+    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
+    Ok(handle)
+}
+
+/// The display form of a normalized drive name, `c:\name`, or nothing for
+/// an empty or invalid name.
+/// Resolve a guest path against the process working directory, lexically,
+/// dot segments included: a drive letter or a leading backslash anchors at
+/// the volume root, anything else hangs under the working directory. The
+/// working directory itself starts at the root, which keeps the resolution
+/// of a fresh process the historical one. The CRT `_chdir` moves it, so the
+/// kernel file operations and the CRT forms stay consistent, the behaviour
+/// a single Windows process exposes.
+fn full_name(cwd: &str, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let resolved = super::crt::resolve_directory(cwd, name);
+    if !resolved
+        .split('\\')
+        .all(|part| part.is_empty() || valid_component(part))
+    {
+        return None;
+    }
+    Some(format!("c:\\{resolved}"))
+}
+
+/// The CRT `_finddata64i32_t` layout of mingw-w64: attributes at 0, the
+/// three 64-bit times at 8/16/24, the 32-bit size at 32, the narrow name at
+/// 36, 296 bytes in all. The drive does not track times yet, so the times
+/// answer -1, which is what a volume without time stamps reports.
+fn crt_write_finddata64i32(
+    memory: &mut GuestMemory,
+    output: u64,
+    entry: &SearchEntry,
+) -> Result<(), MemoryError> {
+    if output == 0 {
+        return Err(MemoryError::UnmappedAddress(0));
+    }
+    let mut bytes = [0u8; 296];
+    bytes[0..4].copy_from_slice(&entry.attributes.to_le_bytes());
+    // The CRT form carries seconds: the tracked times convert from Windows
+    // FILETIMEs, and a file the drive does not know answers the zero
+    // time_t, the 1970 epoch every conversion accepts.
+    for (slot, offset) in [8usize, 16, 24].into_iter().enumerate() {
+        let seconds =
+            (entry.times[slot].saturating_sub(116_444_736_000_000_000) / 10_000_000) as i64;
+        bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
+    }
+    bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    let name = entry.name.as_bytes();
+    let length = name.len().min(259);
+    bytes[36..36 + length].copy_from_slice(&name[..length]);
+    memory.write_bytes(output, &bytes)
+}
+
+/// Update a file's byte-range locks. Conflicting synchronous acquisitions
+/// fail immediately because waiting for a lock is not modeled.
+fn update_range_lock(
+    ranges: &mut Vec<(u64, u64, u64, bool)>,
+    handle: u64,
+    offset: u64,
+    length: u64,
+    exclusive: bool,
+    unlock: bool,
+) -> Result<(), u32> {
+    if unlock {
+        // When a handle owns both kinds on the exact range, release the
+        // exclusive one first, even if the vector has been reordered.
+        let matching = ranges
+            .iter()
+            .enumerate()
+            .filter(|entry| {
+                let &(owner, at, len, _) = entry.1;
+                owner == handle && at == offset && len == length
+            })
+            .max_by_key(|(_, range)| range.3);
+        let Some((index, _)) = matching else {
+            return Err(ERROR_NOT_LOCKED);
+        };
+        ranges.swap_remove(index);
+        return Ok(());
+    }
+
+    let end = u128::from(offset) + u128::from(length);
+    let conflicts = ranges.iter().any(|&(owner, at, len, other_exclusive)| {
+        u128::from(offset) < u128::from(at) + u128::from(len)
+            && u128::from(at) < end
+            && (exclusive || (other_exclusive && owner != handle))
+    });
+    if conflicts {
+        return Err(ERROR_LOCK_VIOLATION);
+    }
+    ranges.push((handle, offset, length, exclusive));
+    Ok(())
+}
+
+/// The machine has exactly one volume, mounted at C:. Its GUID name is
+/// fixed: there is no mount manager to generate one.
+pub(super) const VOLUME_GUID: &str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\";
+pub(super) const VOLUME_LABEL: &str = "XENORA";
+const VOLUME_SERIAL: u32 = 0x58414E4F;
+pub(super) const VOLUME_FS: &str = "XENORA-FS";
+pub(super) const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_MORE_DATA: u32 = 234;
+
+/// The path readers strip the `C:` prefix but keep the root separator since
+/// #1342, so both spellings name the one volume.
+fn is_volume_root(path: &str) -> bool {
+    path.is_empty() || path == "\\"
+}
+
+fn write_string(
+    memory: &mut GuestMemory,
+    output: u64,
+    capacity: u64,
+    text: &str,
+    wide: bool,
+) -> bool {
+    let units = text.chars().count() as u64 + 1;
+    if output == 0 || capacity < units {
+        return false;
+    }
+    if wide {
+        let wide_units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        for (index, unit) in wide_units.iter().enumerate() {
+            if memory.write_u16(output + index as u64 * 2, *unit).is_err() {
+                return false;
+            }
+        }
+    } else {
+        let bytes = format!("{text}\0");
+        if memory.write_bytes(output, bytes.as_bytes()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
+    if ptr == 0 {
+        return None;
+    }
+    memory.read_u64(ptr).ok()
+}
+
+// ---- typed volume services, one per catalog handler ----
+
+/// FindFirstVolume opens the volume enumeration exactly as documented: the
+/// machine's one volume answers its GUID string, then the enumeration ends.
+pub(super) fn find_first_volume_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
-    path: u64,
-    prefix: u64,
-    unique: u32,
+    buffer: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+    };
+    if !write_string(memory, buffer, capacity, VOLUME_GUID, wide) {
+        return state.fail(teb, ERROR_MORE_DATA, INVALID_HANDLE);
+    }
+    let entries = vec![SearchEntry {
+        name: VOLUME_GUID.to_owned(),
+        attributes: 0,
+        size: 0,
+        times: EPOCH_FILETIME3,
+        tag: 0,
+    }];
+    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
+    Ok(handle)
+}
+
+/// FindNextVolume ends the enumeration exactly as documented: the machine
+/// has exactly one volume, so the first call after the start always ends it.
+pub(super) fn find_next_volume_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+    }
+    state.fail(teb, ERROR_NO_MORE_FILES, 0)
+}
+
+/// GetVolumeInformation answers the fixed facts of the one volume exactly as
+/// documented: one label, one serial, the hosted filesystem's limits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_volume_information_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    root_ptr: u64,
+    label_ptr: u64,
+    label_capacity: u64,
+    serial_out: u64,
+    component_out: u64,
+    flags_out: u64,
+    fs_ptr: u64,
+    fs_capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let root = if wide {
+        read_guest_path(memory, root_ptr).map_err(ExitReason::MemoryFault)?
+    } else {
+        read_guest_path_a(memory, root_ptr).map_err(ExitReason::MemoryFault)?
+    };
+    let Some(root) = root else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if !is_volume_root(&root) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if label_ptr != 0 && !write_string(memory, label_ptr, label_capacity, VOLUME_LABEL, wide) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    if serial_out != 0 {
+        memory
+            .write_u32(serial_out, VOLUME_SERIAL)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if component_out != 0 {
+        memory
+            .write_u32(component_out, 255)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if flags_out != 0 {
+        // Case-preserving names, Unicode stored on disk, persistent ACLs absent.
+        memory
+            .write_u32(flags_out, 0x2 | 0x4)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if fs_ptr != 0 && !write_string(memory, fs_ptr, fs_capacity, VOLUME_FS, wide) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetVolumeNameForVolumeMountPoint translates the mount point into the
+/// volume GUID exactly as documented on a one-volume machine.
+pub(super) fn get_volume_name_for_mount_point_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    point_ptr: u64,
+    out: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if wide {
+        read_guest_path
+    } else {
+        read_guest_path_a
+    };
+    let Some(point) = reader(memory, point_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if !is_volume_root(&point) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if !write_string(memory, out, capacity, VOLUME_GUID, wide) {
+        return state.fail(teb, ERROR_MORE_DATA, 0);
+    }
+    Ok(1)
+}
+
+/// GetVolumePathNamesForVolumeName answers the one mounting of the one
+/// volume exactly as documented: a multi-string of `C:\` then the empty
+/// terminator.
+pub(super) fn get_volume_path_names_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    name_ptr: u64,
+    out: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if wide {
+        read_guest_path
+    } else {
+        read_guest_path_a
+    };
+    let Some(name) = reader(memory, name_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    // The reader lowercases: compare case-insensitively, with or without
+    // the trailing separator.
+    let canonical = VOLUME_GUID.to_ascii_lowercase();
+    if name != canonical && name != canonical.trim_end_matches('\\') {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    let needed = if wide { 10 } else { 5 };
+    if capacity < needed {
+        return state.fail(teb, ERROR_MORE_DATA, 0);
+    }
+    if wide {
+        for (index, unit) in "C:\\".encode_utf16().enumerate() {
+            memory
+                .write_u16(out + index as u64 * 2, unit)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        memory
+            .write_u16(out + 6, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u16(out + 8, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    } else {
+        memory
+            .write_bytes(out, b"C:\\")
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(out + 3, b"\0\0")
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+/// GetDiskFreeSpace answers the confined synthetic volume exactly as
+/// documented: the drive's byte budget and the bytes its files hold, in
+/// clusters of one 4096-byte sector.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_disk_free_space_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    root_ptr: u64,
+    sectors_out: u64,
+    bytes_out: u64,
+    free_out: u64,
+    total_out: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    // A null root selects the current drive. An explicit C:\ root keeps its
+    // root anchor in both string readers since #1342.
+    if root_ptr != 0 {
+        let read = if narrow {
+            read_guest_path_a
+        } else {
+            read_guest_path
+        };
+        match read(memory, root_ptr) {
+            Ok(Some(root)) if is_volume_root(&root) => {}
+            Ok(Some(_)) => return state.fail(teb, PATH_NOT_FOUND, 0),
+            Ok(None) => return state.fail(teb, INVALID_NAME, 0),
+            Err(_) => return state.fail(teb, ERROR_NOACCESS, 0),
+        }
+    }
+    let outputs = [sectors_out, bytes_out, free_out, total_out];
+    if outputs
+        .iter()
+        .any(|&at| at == 0 || memory.check_write(at, 4).is_err())
+    {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let used = objects.files.values().map(Vec::len).sum::<usize>();
+    const SECTOR_BYTES: usize = 4096;
+    let clusters = |bytes: usize| (bytes / SECTOR_BYTES) as u32;
+    for (at, value) in outputs.into_iter().zip([
+        1,
+        SECTOR_BYTES as u32,
+        clusters(MAX_BYTES.saturating_sub(used)),
+        clusters(MAX_BYTES),
+    ]) {
+        memory
+            .write_u32(at, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+// ---- typed file services ----
+
+/// Shared CreateFile open or create logic with the existing A/W path widths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    path_ptr: u64,
+    access: u32,
+    share: u32,
+    security: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    // Backup semantics permits directory opens. Reparse and overlapped
+    // flags retain their existing bounded behavior.
+    let backup_semantics = flags & 0x0200_0000 != 0;
+    let open_reparse = flags & 0x0020_0000 != 0;
+    let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
+    if security != 0
+        // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
+        // the zero and normal attribute flags: on a file the first is a
+        // no-op on Windows itself, the machine models no backup
+        // privilege, and directories refuse on their own path below.
+        || template != 0
+        || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
+        || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
+        || share & !3 != 0
+    {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+    }
+    if !(1..=5).contains(&disposition) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    if matches!(disposition, 2 | 5) && access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+    }
+    let read = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = read(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    // Relative names resolve against the working directory exactly as
+    // the kernel32 paths of Windows do - the raw reparse chain of a
+    // mingw guest depends on it - while the NUL device keeps its
+    // literal name because it is no file of any directory.
+    let Some(path) = (if is_nul_path(&path) {
+        Some(path)
+    } else {
+        resolve_bare_path(state, &path)
+    }) else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if is_nul_path(&path) {
+        // The NUL device needs no directory behind it, exists under every
+        // disposition and takes no part in sharing or the drive's space:
+        // the open is the handle alone.
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // A symlink opens as itself only through the reparse-point flag;
+    // anything else follows the chain exactly as Windows does, with a
+    // dangling link naming its missing target so the ordinary
+    // disposition logic below can still create through it.
+    let mut path = path;
+    let mut reparse_open = false;
+    if objects.symlinks.contains_key(&path) {
+        if open_reparse {
+            reparse_open = true;
+        } else {
+            match objects.drive_follow(&path, true) {
+                Some(resolved) => path = resolved,
+                None => return state.fail(teb, 1921, INVALID_HANDLE),
+            }
+        }
+    }
+    if reparse_open {
+        if disposition != 3 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: true,
+            }),
+        );
+        return Ok(handle);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, INVALID_HANDLE);
+    }
+    if objects.directories.contains(&path) {
+        // CreateFile never creates or truncates a directory, so only the
+        // plain open of an existing one is meaningful, and the
+        // documentation gates even that behind the backup-semantics
+        // flag.
+        if !backup_semantics || disposition != 3 {
+            return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: true,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // Opening a hard link opens the one file: the path canonicalizes
+    // here, so the sharing checks compare the file rather than the
+    // name and the handle tracks the canonical name, exactly as the
+    // object of Windows belongs to the file rather than the link.
+    let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
+    let exists = objects.files.contains_key(&path);
+    if exists && disposition == 1 {
+        return state.fail(teb, FILE_EXISTS, INVALID_HANDLE);
+    }
+    if !exists && matches!(disposition, 3 | 5) {
+        return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
+    }
+    for object in objects.handles.values() {
+        if let GuestObject::File(file) = object
+            && file.path == path
+            && (share_mask(access) & !file.share != 0 || share_mask(file.open_access) & !share != 0)
+        {
+            return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
+        }
+    }
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+    };
+    if !exists {
+        if objects.files.len() >= MAX_FILES {
+            return state.fail(teb, DISK_FULL, INVALID_HANDLE);
+        }
+        objects.files.insert(path.clone(), Vec::new());
+        let now = state.clock.now_filetime();
+        objects.file_times.insert(path.clone(), [now; 3]);
+    } else if matches!(disposition, 2 | 5) {
+        *objects.files.get_mut(&path).expect("existing file") = Vec::new();
+    }
+    if matches!(disposition, 2 | 4) {
+        state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
+    }
+    objects.insert_handle(
+        handle,
+        GuestObject::File(OpenFile {
+            path,
+            position: Arc::new(AtomicU64::new(0)),
+            open_access: access,
+            access,
+            share,
+            overlapped,
+            completion: None,
+            directory: false,
+            reparse: false,
+        }),
+    );
+    Ok(handle)
+}
+
+/// Transfers file or pipe bytes, including the supported immediate IOCP form.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_write_file_typed(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    buffer: u64,
+    count: u32,
+    transferred_out: u64,
+    overlapped: u64,
+    writing: bool,
+) -> Result<u64, ExitReason> {
+    let count = count as usize;
+    if count > MAX_TRANSFER {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe {
+                state: pipe_state,
+                write,
+            }) => Some((Arc::clone(pipe_state), *write)),
+            _ => None,
+        }
+    };
+    if let Some((pipe_state, is_write_end)) = pipe_end {
+        if overlapped != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        if writing != is_write_end {
+            return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+        }
+        // A pipe the deferred CreateProcess child feeds cannot
+        // answer until the child has run: the synchronous world
+        // runs it exactly here, as the CRT read path does.
+        if !writing {
+            super::crt::run_pending_writer_for_pipe(state, &pipe_state, memory);
+        }
+        if transferred_out == 0 || memory.check_write(transferred_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        let mut pipe = pipe_state.lock().expect("pipe state");
+        let transferred = if writing {
+            if count == 0 {
+                0
+            } else {
+                if !pipe.read_open {
+                    return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+                }
+                if pipe.buffer.len() + count > MAX_BYTES {
+                    return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+                }
+                let mut input = vec![0; count];
+                if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                }
+                pipe.buffer.extend(input);
+                count
+            }
+        } else if pipe.buffer.is_empty() {
+            if pipe.write_open {
+                // A blocking read cannot be served: the guest would have
+                // to run for the pipe to fill, and it is the one waiting.
+                return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+            }
+            0
+        } else {
+            let transferred = count.min(pipe.buffer.len());
+            let mut output = vec![0; transferred];
+            for byte in output.iter_mut() {
+                *byte = pipe.buffer.pop_front().expect("bounded length");
+            }
+            if buffer == 0 || memory.write_bytes(buffer, &output).is_err() {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            }
+            transferred
+        };
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    if !writing && handle == state.standard_input_handle() {
+        if overlapped != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        // The standard input handle reads the captured input bytes,
+        // exactly as on Windows when input is redirected: the CRT
+        // streams and the handle layer name the same device.
+        if transferred_out == 0 || memory.check_write(transferred_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        let bytes = state.read_standard_input(count);
+        let transferred = bytes.len();
+        if transferred != 0 && (buffer == 0 || memory.write_bytes(buffer, &bytes).is_err()) {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    let now = {
+        let objects = state.objects.lock().expect("guest object state");
+        objects.stamp_now()
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let required = if writing { WRITE } else { READ };
+    if file.access & required == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if file.directory {
+        // A directory handle supports no transfer, exactly as on
+        // Windows: the open exists to prove the entry and to close
+        // again, never to read or write through.
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let overlapped_transfer = if overlapped == 0 {
+        if file.overlapped {
+            // An overlapped file object needs a unique OVERLAPPED for
+            // every transfer: the explicit offset is the operation's
+            // only position.
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+        None
+    } else {
+        if !file.overlapped {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(completion) = file.completion.clone() else {
+            // This first layer has no pending operation table, event
+            // signaling or GetOverlappedResult. IOCP association is
+            // therefore required before an overlapped transfer starts.
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        };
+        let offsets = overlapped
+            .checked_add(16)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let event = overlapped
+            .checked_add(24)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        if !super::iocp::completion_has_capacity(&completion.port) {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        Some((
+            memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
+            completion,
+        ))
+    };
+    if (transferred_out == 0 && overlapped_transfer.is_none())
+        || (transferred_out != 0 && memory.check_write(transferred_out, 4).is_err())
+    {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+
+    if is_nul_path(&file.path) {
+        // The NUL device: a write discards and reports the count, a
+        // read is end of file, and neither touches the drive or even
+        // the guest buffer - the device has no backing store.
+        let transferred = if writing { count } else { 0 };
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    let used = if writing {
+        files.values().map(Vec::len).sum::<usize>()
+    } else {
+        0
+    };
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let position = overlapped_transfer.as_ref().map_or_else(
+        || file.position.load(Ordering::Relaxed),
+        |(offset, _)| *offset,
+    );
+    let transferred = if writing {
+        if count == 0 {
+            0
+        } else {
+            let Some(end) = position
+                .checked_add(count as u64)
+                .filter(|end| *end <= MAX_BYTES as u64)
+            else {
+                return state.fail(teb, DISK_FULL, 0);
+            };
+            let end = end as usize;
+            let growth = end.saturating_sub(data.len());
+            if growth > MAX_BYTES - used {
+                return state.fail(teb, DISK_FULL, 0);
+            }
+            let mut input = vec![0; count];
+            if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            }
+            if growth != 0 {
+                data.try_reserve_exact(growth)
+                    .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+                data.resize(end, 0);
+            }
+            data[position as usize..end].copy_from_slice(&input);
+            let canonical = hardlinks
+                .get(&file.path)
+                .map_or(file.path.as_str(), String::as_str);
+            let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+            times[2] = now;
+            count
+        }
+    } else {
+        let start = position.min(data.len() as u64) as usize;
+        let transferred = count.min(data.len() - start);
+        if transferred != 0
+            && (buffer == 0
+                || memory
+                    .write_bytes(buffer, &data[start..start + transferred])
+                    .is_err())
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        transferred
+    };
+    if transferred_out != 0 {
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if let Some((_, completion)) = overlapped_transfer {
+        super::iocp::queue_file_completion(
+            state,
+            &completion.port,
+            transferred as u32,
+            completion.key,
+            overlapped,
+        );
+    } else {
+        file.position
+            .store(position + transferred as u64, Ordering::Relaxed);
+    }
+    Ok(1)
+}
+
+/// `_fullpath` is GetFullPathName of the narrow form with the CRT
+/// contract: a null buffer means the caller wants a heap copy it frees, an
+/// empty or invalid path sets EINVAL, and a buffer that is too small — or
+/// a result longer than the 260 characters a null buffer gets — sets
+/// ERANGE. The display form is lowercase because the drive's names are
+/// case-folded.
+pub(super) fn crt_fullpath_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    buffer_in: u64,
+    input: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    fn fail(memory: &mut GuestMemory, teb: u64, error: u32) -> Result<u64, ExitReason> {
+        super::crt::set_errno(memory, teb, error)?;
+        Ok(0)
+    }
+    let Some(name) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(resolved) = full_name(&cwd, &name) else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    // `full_name` already answers the machine's display form — the
+    // lowercase drive letter the case-folded drive uses everywhere.
+    let bytes = resolved.as_bytes();
+    let needed = bytes.len() + 1;
+    let buffer = if buffer_in == 0 {
+        if needed > 260 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed.max(1)) {
+            Ok(address) if address != 0 => address,
+            _ => return fail(memory, teb, super::crt_files::ENOMEM),
+        }
+    } else {
+        if size < needed as u64 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        buffer_in
+    };
+    if memory.write_bytes(buffer, bytes).is_err()
+        || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+    {
+        return fail(memory, teb, super::crt_files::ENOMEM);
+    }
+    Ok(buffer)
+}
+
+/// _findclose releases the search snapshot, a bad handle ending with -1
+/// and EBADF.
+pub(super) fn crt_findclose_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        drop(objects);
+        super::crt::set_errno(memory, teb, super::crt_files::EBADF)?;
+        return Ok(u64::MAX);
+    }
+    objects.handles.remove(&handle);
+    Ok(0)
+}
+
+/// The CRT search is the same snapshot the kernel32 search hands out; only
+/// the record layout and the error channel differ: errno and -1 instead of
+/// GetLastError and INVALID_HANDLE_VALUE. A search that finds nothing sets
+/// ENOENT.
+pub(super) fn crt_findfirst_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
     output: u64,
 ) -> Result<u64, ExitReason> {
-    let Some(path) = read_raw_path(memory, path).map_err(ExitReason::MemoryFault)? else {
-        return state.fail(teb, INVALID_NAME, 0);
+    let Some(path) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+        return Ok(u64::MAX);
     };
-    if path.encode_utf16().count() > 246 {
-        return state.fail(teb, 111, 0); // ERROR_BUFFER_OVERFLOW
-    }
-    let Some(prefix) = read_raw_path(memory, prefix).map_err(ExitReason::MemoryFault)? else {
-        return state.fail(teb, INVALID_NAME, 0);
-    };
-    let prefix: String = prefix.chars().take(3).collect();
-    if !prefix.is_ascii() || !valid_component(&format!("{prefix}0000.TMP")) {
-        return state.fail(teb, INVALID_NAME, 0);
-    }
-    if let Some(resolved) = host_files::resolve(&state.mounts, &path, valid_component) {
-        let result = resolved.and_then(|resolved| {
-            if unique == 0 && !resolved.mount.writable() {
-                return Err(ERROR_ACCESS_DENIED);
-            }
-            let directory = resolved.directory()?;
-            let budget = resolved.mount.budget();
-            let occupied = if unique == 0 {
-                host_files::list(&directory)
-                    .map_err(|error| host_files::win32_error(&error))?
-                    .into_iter()
-                    .map(|entry| entry.name.to_ascii_lowercase())
-                    .collect::<BTreeSet<_>>()
-            } else {
-                BTreeSet::new()
+    match find_first(state, memory, &path, output, crt_write_finddata64i32, 0) {
+        Ok(handle) => Ok(handle),
+        Err(code) => {
+            let errno = match code {
+                FILE_NOT_FOUND | PATH_NOT_FOUND => super::crt_files::ENOENT,
+                ERROR_NOACCESS => super::crt_files::EACCES,
+                ERROR_NOT_ENOUGH_MEMORY => super::crt_files::ENOMEM,
+                _ => super::crt_files::EINVAL,
             };
-            write_temp_file_name(
-                memory,
-                output,
-                &path,
-                &prefix,
-                unique,
-                state.clock.now_filetime(),
-                |name| {
-                    if occupied.contains(&name.to_ascii_lowercase()) {
-                        return Ok(false);
-                    }
-                    let request = host_files::OpenRequest {
-                        read: false,
-                        write: true,
-                        create: true,
-                    };
-                    budget.add_entry()?;
-                    let created = match host_files::open_file(&directory, name, &request, None) {
-                        Ok(_) => return Ok(true),
-                        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(false),
-                        Err(error) => Err(host_files::win32_error(&error)),
-                    };
-                    budget.remove_entry(0);
-                    created
-                },
-            )
-        });
-        return match result {
-            Ok(number) => Ok(number),
-            Err(error) => state.fail(teb, error, 0),
-        };
+            super::crt::set_errno(memory, teb, errno)?;
+            Ok(u64::MAX)
+        }
     }
+}
 
-    let mut objects = state.objects.lock().expect("guest object state");
-    let current = &objects.current_directory;
-    let directory = if path == "." {
-        current.as_str().to_owned()
-    } else {
-        let Some(directory) = resolve_synthetic_path(&path, current) else {
-            return state.fail(teb, INVALID_NAME, 0);
+/// _findnext64i32 answers the next entry of the CRT search snapshot,
+/// ending with -1 and ENOENT when it is exhausted.
+pub(super) fn crt_findnext_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let error = {
+        let mut objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+            return Ok(u64::MAX);
         };
-        directory.trim_end_matches('\\').to_owned()
+        let Some(entry) = search.entries.get(search.next) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::ENOENT)?;
+            return Ok(u64::MAX);
+        };
+        if crt_write_finddata64i32(memory, output, entry).is_err() {
+            Some(super::crt_files::EACCES)
+        } else {
+            search.next += 1;
+            None
+        }
     };
-    if !directory.is_empty() && !objects.directories.contains(&directory) {
+    if let Some(error) = error {
+        super::crt::set_errno(memory, teb, error)?;
+        return Ok(u64::MAX);
+    }
+    Ok(0)
+}
+
+/// FindFirstFile of either width: the search root resolves exactly as
+/// opening a file does, and only the trailing component is the wildcard
+/// pattern.
+pub(super) fn find_first_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, 0) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindFirstFileEx of either width: the information levels Standard and
+/// Basic share the one output layout, the search operations filter the
+/// snapshot by kind. This bounded model ignores the filter and flags. An
+/// unknown level or operation returns ERROR_INVALID_PARAMETER.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_first_file_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    level: u64,
+    output: u64,
+    search_op: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if level as u32 > 1 || search_op as u32 > 2 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, search_op as u32) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindNextFile of either width answers the next entry of the snapshot the
+/// search handle carries, ending honestly when it is exhausted.
+pub(super) fn find_next_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let Some(entry) = search.entries.get(search.next) else {
+        return state.fail(teb, 18, 0); // ERROR_NO_MORE_FILES
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    // The entry fields copy out before the write so the borrow of the
+    // search state ends first.
+    let entry = SearchEntry {
+        name: entry.name.clone(),
+        attributes: entry.attributes,
+        size: entry.size,
+        times: entry.times,
+        tag: entry.tag,
+    };
+    if write(memory, output, &entry).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    search.next += 1;
+    Ok(1)
+}
+
+// ---- typed link creation services, one per catalog handler ----
+
+/// CreateHardLink of either width: the link names the file the target
+/// names, security attributes of the one machine unimplemented either way.
+/// Windows refuses directories here — hard links are file-only — and the
+/// one drive makes the same-volume rule vacuous. The link name comes first
+/// in the native order, exactly as busybox-w32's own link() shim passes
+/// them.
+pub(super) fn create_hard_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&target) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
         return state.fail(teb, PATH_NOT_FOUND, 0);
     }
-    if unique == 0 && objects.files.len() >= MAX_FILES {
-        return state.fail(teb, DISK_FULL, 0);
+    if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
     }
-
-    let path = if path == "." {
-        format!("C:\\{directory}")
+    if objects.files.contains_key(&link)
+        || objects.hardlinks.contains_key(&link)
+        || objects.directories.contains(&link)
+    {
+        return state.fail(teb, ALREADY_EXISTS, 0);
+    }
+    if objects.drive_hardlink(&target, &link) {
+        Ok(1)
     } else {
-        path
+        state.fail(teb, FILE_NOT_FOUND, 0)
+    }
+}
+
+/// CreateSymbolicLink of either width: the link points at the target text,
+/// needing it to exist no more than Windows does. The flags pick the
+/// directory bit, which the one drive stores only as a hint — resolution
+/// decides what the target is when the link is followed, exactly as the
+/// reparse text is re-evaluated. The link name comes first in the native
+/// order; the target text is stored in the drive-relative canonical form
+/// the path reader produces.
+pub(super) fn create_symbolic_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
     };
-    let result = write_temp_file_name(
-        memory,
-        output,
-        &path,
-        &prefix,
-        unique,
-        state.clock.now_filetime(),
-        |name| {
-            let name = name.to_ascii_lowercase();
-            let key = if directory.is_empty() {
-                name
-            } else {
-                format!("{directory}\\{name}")
-            };
-            if objects.files.contains_key(&key) || objects.directories.contains(&key) {
-                return Ok(false);
-            }
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if flags & !3 != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let target = raw_target.replace('/', "\\").to_lowercase();
+    if objects.drive_symlink(&target, &link) {
+        Ok(1)
+    } else {
+        state.fail(teb, ALREADY_EXISTS, 0)
+    }
+}
+
+// ---- typed file information queries, one per catalog handler ----
+
+/// GetFileInformationByHandle: the attributes, size, link count, index and
+/// times of an open file in the fixed BY_HANDLE_FILE_INFORMATION layout —
+/// creation, access and write at offsets 4, 12 and 20, exactly as the
+/// layout orders them.
+pub(super) fn get_file_information_by_handle_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let mut bytes = [0u8; 52];
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        let Some(data) = objects.files.get(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        let link_count = 1 + objects
+            .hardlinks
+            .values()
+            .filter(|canonical| canonical.as_str() == file.path)
+            .count() as u32;
+        let times_key = objects
+            .hardlinks
+            .get(&file.path)
+            .map_or(file.path.as_str(), String::as_str);
+        let times = objects
+            .file_times
+            .get(times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
+        for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
+            bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
+        }
+        bytes[28..32].copy_from_slice(&VOLUME_SERIAL.to_le_bytes());
+        bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&link_count.to_le_bytes());
+    }
+    if out == 0 || memory.write_bytes(out, &bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetCompressedFileSizeA: nothing on the drive is compressed, so the
+/// compressed size is the size, and the high word of a memory drive's file
+/// is always zero.
+pub(super) fn get_compressed_file_size_a_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    name: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path_a(memory, name).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let length = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(data) = objects.files.get(
             objects
-                .files
-                .insert(key, SyntheticFile::new(state.clock.now_filetime()));
-            Ok(true)
-        },
-    );
-    match result {
-        Ok(number) => Ok(number),
+                .hardlinks
+                .get(&path)
+                .map_or(path.as_str(), String::as_str),
+        ) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0xFFFF_FFFF);
+        };
+        data.len() as u64
+    };
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+// ---- typed full-path resolution services, one per catalog handler ----
+
+/// GetFullPathName in either width: a relative input resolves against the
+/// working directory of the synthetic drive and answers the `c:\` form.
+/// The buffer-too-small answer counts the terminator as the pages
+/// document.
+pub(super) fn get_full_path_name_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    size: u64,
+    buffer: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(name) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(full_path) = full_name(&cwd, &name) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let size = size as usize;
+    if narrow {
+        let bytes = full_path.as_bytes();
+        if size < bytes.len() + 1 {
+            return Ok((bytes.len() + 1) as u64);
+        }
+        if memory.write_bytes(buffer, bytes).is_err()
+            || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(bytes.len() as u64)
+    } else {
+        let units: Vec<u16> = full_path.encode_utf16().collect();
+        if size < units.len() + 1 {
+            return Ok((units.len() + 1) as u64);
+        }
+        let mut ok = true;
+        for (index, unit) in units.iter().enumerate() {
+            if memory.write_u16(buffer + index as u64 * 2, *unit).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && memory
+                .write_u16(buffer + units.len() as u64 * 2, 0)
+                .is_err()
+        {
+            ok = false;
+        }
+        if !ok {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(units.len() as u64)
+    }
+}
+
+// ---- typed file-mode and type-query services, one per catalog handler ----
+
+/// AreFileApisANSI answers the selected file API mode exactly as documented.
+pub(super) fn are_file_apis_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.file_apis_use_ansi()))
+}
+
+/// SetFileApisToANSI selects the ANSI mode exactly as documented.
+pub(super) fn set_file_apis_to_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(true);
+    Ok(0)
+}
+
+/// SetFileApisToOEM selects the OEM mode exactly as documented.
+pub(super) fn set_file_apis_to_oem_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(false);
+    Ok(0)
+}
+
+/// IsDBCSLeadByteEx answers 0: the machine carries no double-byte codepage.
+pub(super) fn is_dbcs_lead_byte_ex_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// LocalFileTimeToFileTime is the bounded UTC identity: the machine models
+/// no timezone database, so local time is UTC exactly as documented for a
+/// machine in the UTC zone.
+pub(super) fn local_filetime_to_filetime_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    input: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(value) = read_filetime(memory, input) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    if output != 0 && memory.write_u64(output, value).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetFileType answers the documented type of the handle: the console
+/// handles are character devices whether or not a mode was ever queried, a
+/// NUL file is a character device, and a handle the file API does not know
+/// has no type.
+pub(super) fn get_file_type_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if matches!(handle, 0x101..=0x103) {
+        return Ok(2); // FILE_TYPE_CHAR
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
+        Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
+        Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
+        Some(_) => Ok(0),                                                  // FILE_TYPE_UNKNOWN
+        None => state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    }
+}
+
+// ---- typed copy and temporary-name services, one per catalog handler ----
+
+/// CopyFile copies the file exactly as documented, the fail-if-exists flag
+/// honored by the shared drive helper.
+pub(super) fn copy_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    fail_if_exists: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow { guest_path_a } else { guest_path };
+    let Some(source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match copy_file(&mut objects, &source, &target, fail_if_exists != 0) {
+        Ok(()) => Ok(1),
         Err(error) => state.fail(teb, error, 0),
     }
 }
 
-fn write_temp_file_name(
+/// GetTempFileNameA creates the uniquely named empty file exactly as
+/// documented: the guest's own number when nonzero, else the next one, the
+/// prefix lowercased and truncated at three bytes, and the empty file
+/// materialized on the drive.
+pub(super) fn get_temp_file_name_typed(
+    state: &ServicesState,
     memory: &mut GuestMemory,
+    teb: u64,
+    directory_ptr: u64,
+    prefix_ptr: u64,
+    unique: u64,
     output: u64,
-    path: &str,
-    prefix: &str,
-    unique: u32,
-    now: u64,
-    mut create: impl FnMut(&str) -> Result<bool, u32>,
-) -> Result<u64, u32> {
-    let separator = if path.ends_with('\\') { "" } else { "\\" };
-    let start = (now as u16).max(1);
-    let count = if unique == 0 { u32::from(u16::MAX) } else { 1 };
-    for offset in 0..count {
-        let number = if unique == 0 {
-            ((u32::from(start) - 1 + offset) % u32::from(u16::MAX) + 1) as u16
-        } else {
-            unique as u16
-        };
-        let name = format!("{prefix}{number:04X}.TMP");
-        let units = format!("{path}{separator}{name}");
-        if units.encode_utf16().count() >= 260 {
-            return Err(111); // ERROR_BUFFER_OVERFLOW
+) -> Result<u64, ExitReason> {
+    let Some(directory) = guest_path_a(memory, directory_ptr).map_err(ExitReason::MemoryFault)?
+    else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut prefix_bytes = Vec::new();
+    for index in 0..3u64 {
+        match memory.read_u8(prefix_ptr + index) {
+            Ok(0) | Err(_) => break,
+            Ok(byte) => prefix_bytes.push(byte),
         }
-        let bytes: Vec<_> = units
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        if output == 0 || memory.check_write(output, bytes.len()).is_err() {
-            return Err(ERROR_NOACCESS);
-        }
-        if unique == 0 && !create(&name)? {
-            continue;
-        }
-        memory
-            .write_bytes(output, &bytes)
-            .map_err(|_| ERROR_NOACCESS)?;
-        return Ok(if unique == 0 {
-            u64::from(number)
-        } else {
-            u64::from(unique)
-        });
     }
-    Err(FILE_EXISTS)
+    let prefix = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
+    if prefix.is_empty() {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !directory.is_empty() && !objects.directories.contains(&directory) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let mut number = unique as u32;
+    if number == 0 {
+        objects.next_temp = objects.next_temp.max(1) + 1;
+        number = objects.next_temp;
+    }
+    let name = format!("{prefix}{number:x}.tmp");
+    let path = if directory.is_empty() {
+        name.clone()
+    } else {
+        format!("{directory}\\{name}")
+    };
+    if !valid_component(&name)
+        || objects.files.contains_key(&path)
+        || objects.hardlinks.contains_key(&path)
+    {
+        return state.fail(teb, FILE_EXISTS, 0);
+    }
+    if objects.files.len() >= MAX_FILES {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    objects.files.insert(path, Vec::new());
+    let mut output_bytes = name.into_bytes();
+    output_bytes.push(0);
+    if memory.write_bytes(output, &output_bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(u64::from(number))
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let temp = Arc::clone(state);
-    registry.register_with_status(
-        KERNEL32,
-        "GetTempFileNameW",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            temp_file_name(
-                &temp,
-                memory,
-                cpu.gs_base,
-                args.rcx,
-                args.rdx,
-                args.r8 as u32,
-                args.r9,
-            )
-        },
-    );
-    registry.alias(FILE_API, KERNEL32, "GetTempFileNameW");
-
-    for (symbol, wide) in [("GetTempPathA", false), ("GetTempPathW", true)] {
-        let state = Arc::clone(state);
-        registry.register_with_status(
-            KERNEL32,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let mut path = {
-                    let env = state.env.lock().expect("guest environment");
-                    ["TMP", "TEMP", "USERPROFILE"]
-                        .into_iter()
-                        .find_map(|key| env.get(key).filter(|value| !value.is_empty()))
-                        .unwrap_or(r"C:\")
-                        .replace('/', "\\")
-                };
-                if !path.ends_with('\\') {
-                    path.push('\\');
-                }
-                let (bytes, required) = if wide {
-                    let bytes: Vec<_> = path
-                        .encode_utf16()
-                        .chain([0])
-                        .flat_map(u16::to_le_bytes)
-                        .collect();
-                    let required = bytes.len() / 2;
-                    (bytes, required)
-                } else {
-                    if !path.is_ascii() {
-                        return state.fail(cpu.gs_base, INVALID_NAME, 0);
-                    }
-                    let mut bytes = path.into_bytes();
-                    bytes.push(0);
-                    let required = bytes.len();
-                    (bytes, required)
-                };
-                if required > 261 {
-                    return state.fail(cpu.gs_base, host_files::ERROR_FILENAME_EXCED_RANGE, 0);
-                }
-                if (args.rcx as u32 as usize) < required {
-                    return Ok(required as u64);
-                }
-                if args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err() {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok((required - 1) as u64)
-            },
-        );
-        registry.alias(FILE_API, KERNEL32, symbol);
-    }
-
-    for (get, set, wide) in [
-        ("GetCurrentDirectoryW", "SetCurrentDirectoryW", true),
-        ("GetCurrentDirectoryA", "SetCurrentDirectoryA", false),
-    ] {
-        let get_cwd = Arc::clone(state);
-        registry.register_with_status(
-            KERNEL32,
-            get,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let objects = get_cwd.objects.lock().expect("guest object state");
-                let path = format!("C:\\{}", objects.current_directory);
-                let (bytes, required) = if wide {
-                    let bytes: Vec<_> = path
-                        .encode_utf16()
-                        .chain([0])
-                        .flat_map(u16::to_le_bytes)
-                        .collect();
-                    let required = bytes.len() / 2;
-                    (bytes, required)
-                } else {
-                    if !path.is_ascii() {
-                        return get_cwd.fail(cpu.gs_base, INVALID_NAME, 0);
-                    }
-                    let mut bytes = path.into_bytes();
-                    bytes.push(0);
-                    let required = bytes.len();
-                    (bytes, required)
-                };
-                if (args.rcx as u32 as usize) < required {
-                    return Ok(required as u64);
-                }
-                if args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err() {
-                    return get_cwd.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok((required - 1) as u64)
-            },
-        );
-        let set_cwd = Arc::clone(state);
-        registry.register_with_status(
-            KERNEL32,
-            set,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let raw = if wide {
-                    read_raw_path(memory, args.rcx)
-                } else {
-                    read_ascii_path(memory, args.rcx)
-                }
-                .map_err(ExitReason::MemoryFault)?;
-                let mut objects = set_cwd.objects.lock().expect("guest object state");
-                let Some(path) = raw
-                    .as_deref()
-                    .and_then(|path| resolve_synthetic_path(path, &objects.current_directory))
-                else {
-                    return set_cwd.fail(cpu.gs_base, INVALID_NAME, 0);
-                };
-                let path = path.trim_end_matches('\\');
-                if !path.is_empty()
-                    && (!path.split('\\').all(valid_component)
-                        || !objects.directories.contains(path))
-                {
-                    return set_cwd.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-                }
-                objects.current_directory = path.to_owned();
-                Ok(1)
-            },
-        );
-    }
-
-    for (symbol, read_path) in [
-        ("CreateFileA", read_ascii_path as fn(&GuestMemory, u64) -> _),
-        ("CreateFileW", read_raw_path),
-    ] {
-        let open = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let access = args.rdx as u32;
-            let share = args.r8 as u32;
-            let disposition = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let template = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            if args.r9 != 0
-                || template != 0
-                || !matches!(flags, 0 | 0x80)
-                || access & !(READ | WRITE) != 0
-                || share & !3 != 0
-            {
-                return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-            }
-            if !(1..=5).contains(&disposition) {
-                return open.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-            }
-            if matches!(disposition, 2 | 5) && access & WRITE == 0 {
-                return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let raw = read_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?;
-            let Some(raw) = raw else {
-                return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            if let Some(resolved) = host_files::resolve(&open.mounts, &raw, valid_component) {
-                return create_host_file(&open, cpu.gs_base, resolved, access, share, disposition);
-            }
-            let mut objects = open.objects.lock().expect("guest object state");
-            let Some(path) = resolve_file_path(&raw, &objects.current_directory) else {
-                return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let parent = parent(&path);
-            if !parent.is_empty() && !objects.directories.contains(parent) {
-                return open.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-            }
-            if objects.directories.contains(&path) {
-                return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let exists = objects.files.contains_key(&path);
-            if exists && disposition == 1 {
-                return open.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
-            }
-            if !exists && matches!(disposition, 3 | 5) {
-                return open.fail(cpu.gs_base, FILE_NOT_FOUND, INVALID_HANDLE);
-            }
-            if !check_sharing(&objects, &Target::Path(&path), access, share) {
-                return open.fail(cpu.gs_base, SHARING_VIOLATION, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            if !exists {
-                if objects.files.len() >= MAX_FILES {
-                    return open.fail(cpu.gs_base, DISK_FULL, INVALID_HANDLE);
-                }
-                objects
-                    .files
-                    .insert(path.clone(), SyntheticFile::new(open.clock.now_filetime()));
-            } else if matches!(disposition, 2 | 5) {
-                let file = objects.files.get_mut(&path).expect("existing file");
-                file.data.clear();
-                file.times[2] = open.clock.now_filetime();
-            }
-            if matches!(disposition, 2 | 4) {
-                open.fail(cpu.gs_base, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-            }
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    instance: Arc::default(),
-                    open_access: access,
-                    access,
-                    share,
-                    host: None,
-                }),
-            );
-            Ok(handle)
-        });
-    }
-
-    let create = Arc::clone(state);
-    registry.register(KERNEL32, "CreateDirectoryW", move |args, cpu, memory| {
-        if args.rdx != 0 {
-            return create.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        if let Some(resolved) = host_path(&create, memory, args.rcx)? {
-            return change_host_namespace(
-                &create,
-                cpu.gs_base,
-                resolved,
-                HostChange::CreateDirectory,
-            );
-        }
-        let mut objects = create.objects.lock().expect("guest object state");
-        let Some(path) = guest_path(memory, args.rcx, &objects.current_directory)
-            .map_err(ExitReason::MemoryFault)?
-        else {
-            return create.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return create.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        if objects.directories.contains(&path) || objects.files.contains_key(&path) {
-            return create.fail(cpu.gs_base, ALREADY_EXISTS, 0);
-        }
-        if objects.directories.len() >= MAX_DIRECTORIES {
-            return create.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        objects.directories.insert(path);
-        Ok(1)
-    });
-
-    let remove = Arc::clone(state);
-    registry.register(KERNEL32, "RemoveDirectoryW", move |args, cpu, memory| {
-        if let Some(resolved) = host_path(&remove, memory, args.rcx)? {
-            return change_host_namespace(
-                &remove,
-                cpu.gs_base,
-                resolved,
-                HostChange::RemoveDirectory,
-            );
-        }
-        let mut objects = remove.objects.lock().expect("guest object state");
-        let Some(path) = guest_path(memory, args.rcx, &objects.current_directory)
-            .map_err(ExitReason::MemoryFault)?
-        else {
-            return remove.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        if !objects.directories.contains(&path) {
-            return remove.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        if objects.directories.iter().any(|key| parent(key) == path)
-            || objects.files.keys().any(|key| parent(key) == path)
-        {
-            return remove.fail(cpu.gs_base, DIRECTORY_NOT_EMPTY, 0);
-        }
-        if objects.current_directory == path {
-            return remove.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        objects.directories.remove(&path);
-        Ok(1)
-    });
-
-    for (symbol, read_path) in [
-        ("DeleteFileA", read_ascii_path as fn(&GuestMemory, u64) -> _),
-        ("DeleteFileW", read_raw_path),
-    ] {
-        let delete = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let raw = read_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?;
-            let Some(raw) = raw else {
-                return delete.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if let Some(resolved) = host_files::resolve(&delete.mounts, &raw, valid_component) {
-                return change_host_namespace(
-                    &delete,
-                    cpu.gs_base,
-                    resolved,
-                    HostChange::DeleteFile,
-                );
-            }
-            let mut objects = delete.objects.lock().expect("guest object state");
-            let Some(path) = resolve_file_path(&raw, &objects.current_directory) else {
-                return delete.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if objects.directories.contains(&path) {
-                return delete.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            let parent = parent(&path);
-            if !parent.is_empty() && !objects.directories.contains(parent) {
-                return delete.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-            }
-            if objects
-                .handles
-                .values()
-                .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
-            {
-                return delete.fail(cpu.gs_base, SHARING_VIOLATION, 0);
-            }
-            if objects.files.remove(&path).is_none() {
-                return delete.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            Ok(1)
-        });
-    }
-
-    for (symbol, wide, extended) in [
-        ("GetFileAttributesA", false, false),
-        ("GetFileAttributesW", true, false),
-        ("GetFileAttributesExA", false, true),
-        ("GetFileAttributesExW", true, true),
-    ] {
-        let attributes = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let failure = if extended { 0 } else { u64::from(u32::MAX) };
-            if extended && args.rdx as u32 != 0 {
-                return attributes.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, failure);
-            }
-            let raw = if wide {
-                read_raw_path(memory, args.rcx)
-            } else {
-                read_ascii_path(memory, args.rcx)
-            }
-            .map_err(ExitReason::MemoryFault)?;
-            let Some(raw) = raw else {
-                return attributes.fail(cpu.gs_base, INVALID_NAME, failure);
-            };
-            let (flags, size, times) = match file_metadata(&attributes, &raw) {
-                Ok(metadata) => metadata,
-                Err(error) => return attributes.fail(cpu.gs_base, error, failure),
-            };
-            if !extended {
-                return Ok(u64::from(flags));
-            }
-
-            // WIN32_FILE_ATTRIBUTE_DATA: flags, three FILETIMEs, then size high and low.
-            let mut data = [0; 36];
-            data[..4].copy_from_slice(&flags.to_le_bytes());
-            write_file_times(&mut data[4..28], times);
-            data[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-            data[32..36].copy_from_slice(&(size as u32).to_le_bytes());
-            if args.r8 == 0 || memory.write_bytes(args.r8, &data).is_err() {
-                return attributes.fail(cpu.gs_base, ERROR_NOACCESS, failure);
-            }
-            Ok(1)
-        });
-    }
-
-    for (symbol, extended) in [("MoveFileW", false), ("MoveFileExW", true)] {
-        let rename = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            // MoveFileW behaves as MoveFileExW with MOVEFILE_COPY_ALLOWED.
-            let flags = if extended {
-                args.r8 as u32
-            } else {
-                MOVEFILE_COPY_ALLOWED
-            };
-            move_entry(&rename, cpu.gs_base, memory, args.rcx, args.rdx, flags)
-        });
-    }
-
-    let find = Arc::clone(state);
-    registry.register(KERNEL32, "FindFirstFileW", move |args, cpu, memory| {
-        let raw = read_raw_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?;
-        if let Some(found) = raw.as_deref().and_then(|raw| find_host_entries(&find, raw)) {
-            let entries = match found {
-                Ok(entries) => entries,
-                Err(error) => return find.fail(cpu.gs_base, error, INVALID_HANDLE),
-            };
-            return open_search(&find, cpu.gs_base, memory, args.rdx, entries);
-        }
-        let objects = find.objects.lock().expect("guest object state");
-        let Some(path) = read_guest_path(memory, args.rcx, &objects.current_directory)
-            .map_err(ExitReason::MemoryFault)?
-        else {
-            return find.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        let directory = parent(&path);
-        let pattern = path.rsplit('\\').next().unwrap_or_default();
-        if path.starts_with('\\')
-            || (!directory.is_empty() && !directory.split('\\').all(valid_component))
-            || !valid_component(&pattern.replace(['*', '?'], "x"))
-        {
-            return find.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        }
-        let pattern = if pattern == "*.*" { "*" } else { pattern };
-        if !directory.is_empty() && !objects.directories.contains(directory) {
-            return find.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-        }
-        let candidates = objects
-            .directories
-            .iter()
-            .map(|path| (path, 0x10, 0, [0; 3]))
-            .chain(
-                objects
-                    .files
-                    .iter()
-                    .map(|(path, file)| (path, 0x80, file.data.len() as u64, file.times)),
-            );
-        let mut entries = Vec::new();
-        for (path, attributes, size, times) in
-            candidates.filter(|(path, _, _, _)| parent(path) == directory)
-        {
-            let name = path.rsplit('\\').next().expect("candidate name");
-            if wildcard_match(pattern, name) {
-                entries.push(SearchEntry {
-                    name: name.to_owned(),
-                    times,
-                    attributes,
-                    size,
-                });
-            }
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        drop(objects);
-        open_search(&find, cpu.gs_base, memory, args.rdx, entries)
-    });
-
-    let find_next = Arc::clone(state);
-    registry.register(KERNEL32, "FindNextFileW", move |args, cpu, memory| {
-        let mut objects = find_next.objects.lock().expect("guest object state");
-        let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-            return find_next.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        let Some(entry) = search.entries.get(search.next) else {
-            return find_next.fail(cpu.gs_base, 18, 0); // ERROR_NO_MORE_FILES
-        };
-        if write_find_data(memory, args.rdx, entry).is_err() {
-            return find_next.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        search.next += 1;
-        Ok(1)
-    });
-
-    let find_close = Arc::clone(state);
-    registry.register(KERNEL32, "FindClose", move |args, cpu, _| {
-        let mut objects = find_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            return find_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(1)
-    });
-
-    for (symbol, extended) in [("GetFileSize", false), ("GetFileSizeEx", true)] {
-        let size = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let failure = if extended { 0 } else { u64::from(u32::MAX) };
-            let objects = size.objects.lock().expect("guest object state");
-            let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-                return size.fail(cpu.gs_base, ERROR_INVALID_HANDLE, failure);
-            };
-            let bytes = match file.host_len() {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return size.fail(cpu.gs_base, error, failure),
-                None => objects
-                    .files
-                    .get(&file.path)
-                    .expect("open file exists")
-                    .data
-                    .len() as u64,
-            };
-            if extended {
-                if args.rdx == 0 || memory.write_u64(args.rdx, bytes).is_err() {
-                    return size.fail(cpu.gs_base, ERROR_NOACCESS, failure);
-                }
-                return Ok(1);
-            }
-            if args.rdx != 0 && memory.write_u32(args.rdx, (bytes >> 32) as u32).is_err() {
-                return size.fail(cpu.gs_base, ERROR_NOACCESS, failure);
-            }
-            let low = bytes as u32;
-            if low == u32::MAX {
-                size.set_last_error(cpu.gs_base, 0);
-            }
-            Ok(u64::from(low))
-        });
-    }
-
-    let times = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileTime", move |args, cpu, memory| {
-        let objects = times.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return times.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & READ == 0 {
-            return times.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let addresses = [args.rdx, args.r8, args.r9];
-        if addresses
-            .iter()
-            .any(|&address| address != 0 && memory.check_write(address, 8).is_err())
-        {
-            return times.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        let values = if let Some(host) = &file.host {
-            match host_files::open_file_times(&host.file) {
-                Ok(values) => values,
-                Err(error) => return times.fail(cpu.gs_base, host_files::win32_error(&error), 0),
-            }
-        } else {
-            objects
-                .files
-                .get(&file.path)
-                .expect("open file exists")
-                .times
-        };
-        for (address, value) in addresses.into_iter().zip(values) {
-            if address != 0 {
-                memory
-                    .write_u64(address, value)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-        }
-        Ok(1)
-    });
-
-    let times = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileTime", move |args, cpu, memory| {
-        let mut objects = times.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get(&args.rcx) else {
-            return times.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & WRITE == 0 {
-            return times.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let mut values = [0; 3];
-        for (slot, address) in values.iter_mut().zip([args.rdx, args.r8, args.r9]) {
-            if address != 0 {
-                match memory.read_u64(address) {
-                    Ok(value) => *slot = value,
-                    Err(_) => return times.fail(cpu.gs_base, ERROR_NOACCESS, 0),
-                }
-            }
-        }
-        if values == [0; 3] {
-            return Ok(1);
-        }
-        let Some(host) = &file.host else {
-            let synthetic = files.get_mut(&file.path).expect("open file exists");
-            for (index, (slot, value)) in synthetic.times.iter_mut().zip(values).enumerate() {
-                match value {
-                    0 => {}
-                    u64::MAX if index != 0 => {
-                        file.instance
-                            .suppressed_times
-                            .fetch_or(1 << index, Ordering::Relaxed);
-                    }
-                    _ => *slot = value,
-                }
-            }
-            return Ok(1);
-        };
-        if values[0] != 0 || values[1..].contains(&u64::MAX) {
-            return times.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        match host_files::set_open_file_times(&host.file, values[1], values[2]) {
-            Ok(()) => Ok(1),
-            Err(error) => times.fail(cpu.gs_base, host_files::win32_error(&error), 0),
-        }
-    });
-
-    let file_type = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileType", move |args, cpu, _| {
-        const FILE_TYPE_DISK: u64 = 1;
-        let objects = file_type.objects.lock().expect("guest object state");
-        if matches!(objects.handles.get(&args.rcx), Some(GuestObject::File(_))) {
-            return Ok(FILE_TYPE_DISK);
-        }
-        file_type.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0)
-    });
-
-    let flush = Arc::clone(state);
-    registry.register(KERNEL32, "FlushFileBuffers", move |args, cpu, _| {
-        let objects = flush.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return flush.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & WRITE == 0 {
-            return flush.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        if let Some(host) = &file.host
-            && let Err(error) = host.file.sync_all()
-        {
-            return flush.fail(cpu.gs_base, host_files::win32_error(&error), 0);
-        }
-        // Synthetic writes update the in-memory file immediately.
-        Ok(1)
-    });
-
-    let seek = Arc::clone(state);
-    registry.register(KERNEL32, "SetFilePointerEx", move |args, cpu, memory| {
-        let mut objects = seek.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
-            return seek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & (READ | WRITE) == 0 {
-            return seek.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let origin = match args.r9 as u32 {
-            0 => None,
-            1 => Some(file.instance.position.load(Ordering::Relaxed)),
-            2 => match file.host_len() {
-                Some(Ok(bytes)) => Some(bytes),
-                Some(Err(error)) => return seek.fail(cpu.gs_base, error, 0),
-                None => Some(files.get(&file.path).expect("open file exists").data.len() as u64),
-            },
-            _ => return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
-        };
-        let position = match origin {
-            None => args.rdx,
-            Some(origin) => {
-                let distance = args.rdx as i64;
-                if distance.is_negative() && distance.unsigned_abs() > origin {
-                    return seek.fail(cpu.gs_base, NEGATIVE_SEEK, 0);
-                }
-                let Some(position) = origin.checked_add_signed(distance) else {
-                    return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                };
-                position
-            }
-        };
-        if args.r8 != 0 && memory.write_u64(args.r8, position).is_err() {
-            return seek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        file.instance.position.store(position, Ordering::Relaxed);
-        Ok(1)
-    });
-
-    let truncate = Arc::clone(state);
-    registry.register(KERNEL32, "SetEndOfFile", move |args, cpu, _| {
-        let mut objects = truncate.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get(&args.rcx) else {
-            return truncate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & WRITE == 0 {
-            return truncate.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let position = file.instance.position.load(Ordering::Relaxed);
-        if let Some(host) = &file.host {
-            if position > host.max_size {
-                return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-            }
-            return match host.set_len(position) {
-                Ok(()) => Ok(1),
-                Err(error) => truncate.fail(cpu.gs_base, error, 0),
-            };
-        }
-        if position > MAX_BYTES as u64 {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        let used = files.values().map(|file| file.data.len()).sum::<usize>();
-        let synthetic = files.get_mut(&file.path).expect("open file exists");
-        let data = &mut synthetic.data;
-        let length = position as usize;
-        let growth = length.saturating_sub(data.len());
-        if growth > MAX_BYTES - used {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        data.try_reserve_exact(growth)
-            .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-        if length < data.len() {
-            data.truncate(length);
-            data.shrink_to_fit();
-        } else {
-            data.resize(length, 0);
-        }
-        if file.updates_time(2) {
-            synthetic.times[2] = truncate.clock.now_filetime();
-        }
-        Ok(1)
-    });
-
-    for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.get(4, memory).map_err(ExitReason::MemoryFault)? != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let count = args.r8 as u32 as usize;
-            if count > MAX_TRANSFER {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut objects = state.objects.lock().expect("guest object state");
-            let super::ObjectState { handles, files, .. } = &mut *objects;
-            let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
-                return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let required = if writing { WRITE } else { READ };
-            if file.access & required == 0 {
-                return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
-                return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            if let Some(host) = file.host.clone() {
-                let position = file.instance.position.load(Ordering::Relaxed);
-                let Some(end) = position.checked_add(count as u64) else {
-                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                };
-                if writing && count != 0 && end > host.max_size {
-                    return state.fail(cpu.gs_base, DISK_FULL, 0);
-                }
-                let mut buffer = vec![0; count];
-                if writing
-                    && count != 0
-                    && (args.rdx == 0 || memory.read_bytes(args.rdx, &mut buffer).is_err())
-                {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                if !writing
-                    && count != 0
-                    && (args.rdx == 0 || memory.check_write(args.rdx, count).is_err())
-                {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                // Charge growth before writing; settle on what the file holds
-                // if the write fails part way.
-                let grown = if writing && count != 0 {
-                    let old = match host.len() {
-                        Ok(old) => old,
-                        Err(error) => return state.fail(cpu.gs_base, error, 0),
-                    };
-                    if let Err(error) = host.budget.resize(old, old.max(end)) {
-                        return state.fail(cpu.gs_base, error, 0);
-                    }
-                    Some((old, old.max(end)))
-                } else {
-                    None
-                };
-                let transferred = match host_transfer(&host.file, position, &mut buffer, writing) {
-                    Ok(transferred) => transferred,
-                    Err(error) => {
-                        if let Some((old, charged)) = grown {
-                            let now = host.len().unwrap_or(old);
-                            let _ = host.budget.resize(charged, now);
-                        }
-                        return state.fail(cpu.gs_base, error, 0);
-                    }
-                };
-                if !writing && transferred != 0 {
-                    memory
-                        .write_bytes(args.rdx, &buffer[..transferred])
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-                memory
-                    .write_u32(args.r9, transferred as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-                file.instance
-                    .position
-                    .store(position + transferred as u64, Ordering::Relaxed);
-                return Ok(1);
-            }
-
-            let used = if writing {
-                files.values().map(|file| file.data.len()).sum::<usize>()
-            } else {
-                0
-            };
-            let synthetic = files.get_mut(&file.path).expect("open file exists");
-            let data = &mut synthetic.data;
-            let position = file.instance.position.load(Ordering::Relaxed);
-            let transferred = if writing {
-                if count == 0 {
-                    0
-                } else {
-                    let Some(end) = position
-                        .checked_add(count as u64)
-                        .filter(|end| *end <= MAX_BYTES as u64)
-                    else {
-                        return state.fail(cpu.gs_base, DISK_FULL, 0);
-                    };
-                    let end = end as usize;
-                    let growth = end.saturating_sub(data.len());
-                    if growth > MAX_BYTES - used {
-                        return state.fail(cpu.gs_base, DISK_FULL, 0);
-                    }
-                    let mut input = vec![0; count];
-                    if args.rdx == 0 || memory.read_bytes(args.rdx, &mut input).is_err() {
-                        return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                    }
-                    if growth != 0 {
-                        data.try_reserve_exact(growth)
-                            .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-                        data.resize(end, 0);
-                    }
-                    data[position as usize..end].copy_from_slice(&input);
-                    count
-                }
-            } else {
-                let start = position.min(data.len() as u64) as usize;
-                let transferred = count.min(data.len() - start);
-                if transferred != 0
-                    && (args.rdx == 0
-                        || memory
-                            .write_bytes(args.rdx, &data[start..start + transferred])
-                            .is_err())
-                {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                transferred
-            };
-            memory
-                .write_u32(args.r9, transferred as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            let time_index = if writing { 2 } else { 1 };
-            if transferred != 0 && file.updates_time(time_index) {
-                synthetic.times[time_index] = state.clock.now_filetime();
-            }
-            file.instance
-                .position
-                .store(position + transferred as u64, Ordering::Relaxed);
-            Ok(1)
-        });
-    }
-
+pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
+    registry.alias(FILE_API, KERNEL32, "GetFileTime");
     for symbol in [
-        "CreateFileA",
-        "CreateFileW",
-        "GetFileSize",
         "GetFileSizeEx",
-        "GetFileType",
-        "GetFileTime",
-        "SetFileTime",
-        "FlushFileBuffers",
-        "ReadFile",
-        "WriteFile",
         "SetFilePointerEx",
         "SetEndOfFile",
         "CreateDirectoryW",
         "RemoveDirectoryW",
-        "DeleteFileA",
         "DeleteFileW",
-        "GetFileAttributesA",
         "GetFileAttributesW",
-        "GetFileAttributesExA",
-        "GetFileAttributesExW",
         "MoveFileW",
-        "MoveFileExW",
-        "FindFirstFileW",
-        "FindNextFileW",
         "FindClose",
+        "CreateDirectoryA",
+        "RemoveDirectoryA",
+        "MoveFileA",
+        "CopyFileW",
+        "CopyFileA",
+        "SetFileAttributesW",
+        "SetFilePointer",
+        "GetTempFileNameA",
+        "AreFileApisANSI",
+        "SetFileApisToANSI",
+        "SetFileApisToOEM",
+        "GetDiskFreeSpaceExW",
+        "GetFileAttributesA",
+        "LockFile",
+        "UnlockFile",
+        "LockFileEx",
+        "UnlockFileEx",
+        "FlushFileBuffers",
+        "GetFileType",
+        "FindVolumeClose",
+        "GetFileAttributesExW",
+        "GetFileAttributesExA",
+        "UnlockFile",
+        "SetFileTime",
+        "DeviceIoControl",
     ] {
         registry.alias(FILE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+}
+
+/// The shared state of one anonymous pipe: the bytes written and not yet read,
+/// plus which ends are still open, so a read can tell a temporary empty pipe
+/// from the end of the stream. The buffer is bounded like every guest object.
+#[derive(Default)]
+pub(crate) struct PipeState {
+    pub buffer: std::collections::VecDeque<u8>,
+    /// The read and wait modes `SetNamedPipeHandleState` recorded. Byte mode
+    /// and blocking mode are zero, the defaults every pipe starts with.
+    pub read_mode: u32,
+    pub wait_mode: u32,
+    pub write_open: bool,
+    /// The mirror of `write_open` on the read side: once the last reference
+    /// to the read end closes anywhere, writes fail broken instead of
+    /// buffering forever, exactly as ERROR_BROKEN_PIPE reaches a Windows
+    /// writer whose reader is gone.
+    pub read_open: bool,
 }
 
 /// What a path names on the drive, for the C runtime's file streams.
@@ -1871,6 +2241,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 pub(super) enum DriveEntry {
     File,
     Directory,
+    /// A symlink holds this name, whatever its target is - even nothing,
+    /// as a dangling link still answers its own name exactly as the
+    /// reparse point of Windows does.
+    Link,
     /// Nothing has this name. `parent` says whether its directory exists.
     Missing {
         parent: bool,
@@ -1882,27 +2256,40 @@ pub(super) enum DriveEntry {
 /// handle: it takes no part in sharing, and a file it has open can be deleted
 /// or moved, after which its operations fail.
 impl super::ObjectState {
-    /// A narrow file name as the drive stores it: ASCII, either slash, any
-    /// case, with or without `C:\`. `None` for a name the drive rejects.
+    /// A narrow file name as the drive stores it: UTF-8 of the process code
+    /// page, either slash, case-folded, with or without `C:\`. `None` for a
+    /// name the drive rejects. Folding is the Unicode lowercase, the drive's
+    /// documented approximation of the case-insensitive comparison NTFS
+    /// applies across the whole range rather than the ASCII letters alone.
     pub(super) fn drive_path(name: &[u8]) -> Option<String> {
-        if !name.is_ascii() {
-            return None;
-        }
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
-            .to_ascii_lowercase();
-        let path = path.strip_prefix("c:\\").unwrap_or(&path).to_owned();
-        path.split('\\').all(valid_component).then_some(path)
-    }
-
-    fn drive_now(&self) -> u64 {
-        self.clock.as_ref().map_or(0, |clock| clock.now_filetime())
+            .to_lowercase();
+        let path = path.strip_prefix("c:\\").unwrap_or(&path);
+        // The empty string is no path at all, while a path of dot components
+        // - or the root anchor itself - resolves to the root, which is valid.
+        if path.is_empty() {
+            return None;
+        }
+        let path = resolve_dots(strip_root_anchor(path));
+        // A trailing separator is the directory marker of the Windows path
+        // grammar: `dir\` names `dir`, as mkdir -p and a hundred shell
+        // idioms depend on. The empty components it leaves are not part of
+        // the key. The file edge - a trailing separator on a file stays
+        // acceptable here where Windows refuses it - is documented rather
+        // than modeled, as no caller depends on the refusal.
+        let path = path.trim_end_matches('\\').to_owned();
+        valid_key(&path).then_some(path)
     }
 
     pub(super) fn drive_entry(&self, path: &str) -> DriveEntry {
-        if self.files.contains_key(path) {
+        if self.symlinks.contains_key(path) {
+            return DriveEntry::Link;
+        }
+        if self.files.contains_key(path) || self.hardlinks.contains_key(path) {
             DriveEntry::File
-        } else if self.directories.contains(path) {
+        } else if path.is_empty() || self.directories.contains(path) {
+            // The empty key is the root, which always exists.
             DriveEntry::Directory
         } else {
             let parent = parent(path);
@@ -1912,54 +2299,254 @@ impl super::ObjectState {
         }
     }
 
+    /// Create a directory, as `_mkdir` does: the parent has to exist, the
+    /// name has to be free, and the drive holds at most its many. The errno
+    /// is the caller's mapping of the false.
+    pub(super) fn drive_mkdir(&mut self, path: &str) -> Result<(), u32> {
+        let parent = parent(path);
+        if !parent.is_empty() && !self.directories.contains(parent) {
+            return Err(ENOENT);
+        }
+        if self.directories.contains(path)
+            || self.files.contains_key(path)
+            || self.hardlinks.contains_key(path)
+            || self.symlinks.contains_key(path)
+        {
+            return Err(EEXIST);
+        }
+        if self.directories.len() >= MAX_DIRECTORIES {
+            return Err(ENOSPC);
+        }
+        self.directories.insert(path.to_owned());
+        Ok(())
+    }
+
+    /// Remove an empty directory, as `_rmdir` does: nothing it holds may
+    /// remain, file or directory.
+    pub(super) fn drive_rmdir(&mut self, path: &str) -> Result<(), u32> {
+        if !self.directories.contains(path) {
+            return Err(ENOENT);
+        }
+        if self.directories.iter().any(|key| parent(key) == path)
+            || self.files.keys().any(|key| parent(key) == path)
+            || self.hardlinks.keys().any(|key| parent(key) == path)
+            || self.symlinks.keys().any(|key| parent(key) == path)
+        {
+            return Err(EEXIST);
+        }
+        self.directories.remove(path);
+        Ok(())
+    }
+
+    /// The time a mutation stamps, as Windows FILETIME: the machine's clock
+    /// inside it, the fixed Unix epoch in a bare drive that has none.
+    fn stamp_now(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or(EPOCH_FILETIME3[0], |clock| clock.now_filetime())
+    }
+
+    /// The write time of a file moves to now, as Windows moves it on every
+    /// write and truncation: creation and access stay as they were, a file
+    /// with no entry yet is born at the same time.
+    fn touch_write_time(&mut self, canonical: &str) {
+        let now = self.stamp_now();
+        let times = self
+            .file_times
+            .entry(canonical.to_owned())
+            .or_insert([now; 3]);
+        times[2] = now;
+    }
+
     /// Create an empty file. False when the drive already holds as many files
     /// as it can.
     pub(super) fn drive_create(&mut self, path: &str) -> bool {
         if self.files.len() >= MAX_FILES {
             return false;
         }
-        let file = SyntheticFile::new(self.drive_now());
-        self.files.insert(path.to_owned(), file);
+        self.files.insert(path.to_owned(), Vec::new());
+        let now = self.stamp_now();
+        self.file_times.insert(path.to_owned(), [now; 3]);
         true
     }
 
     pub(super) fn drive_file(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(SyntheticFile::data)
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
+        self.files.get(canonical).map(Vec::as_slice)
+    }
+
+    pub(super) fn drive_is_readonly(&self, path: &str) -> bool {
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        self.readonly.contains(canonical)
+    }
+
+    /// `_wchmod`: set or clear the read-only mark of a file the drive holds.
+    /// Directories accept the mark exactly as `SetFileAttributes` accepts it
+    /// on Windows: nothing here enforces it against directory operations,
+    /// and a path names a file or a directory but never both, so the one
+    /// mark set serves the two without confusion.
+    pub(super) fn drive_chmod(&mut self, path: &str, readonly: bool) -> bool {
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        if !self.files.contains_key(canonical) && !self.directories.contains(path) {
+            return false;
+        }
+        if readonly {
+            self.readonly.insert(canonical.to_owned());
+        } else {
+            self.readonly.remove(canonical);
+        }
+        true
+    }
+
+    /// Create a directory. False when the parent is missing, the name is
+    /// taken or the drive holds all the directories it can.
+    pub(super) fn drive_create_dir(&mut self, path: &str) -> bool {
+        let parent = parent(path);
+        if self.directories.len() >= MAX_DIRECTORIES
+            || (!parent.is_empty() && !self.directories.contains(parent))
+            || self.directories.contains(path)
+            || self.files.contains_key(path)
+            || self.hardlinks.contains_key(path)
+            || self.symlinks.contains_key(path)
+        {
+            return false;
+        }
+        self.directories.insert(path.to_owned());
+        true
     }
 
     /// Delete a file. False when it does not exist. Streams that have it
-    /// open keep their path, so their operations fail afterwards.
+    /// open keep their path, so their operations fail afterwards. Deleting
+    /// one hard link of several only drops that name, exactly as the file
+    /// on Windows dies with its last name: when the canonical name goes
+    /// while aliases survive, one of them takes over the content.
     pub(super) fn drive_remove(&mut self, path: &str) -> bool {
-        self.files.remove(path).is_some()
+        // Deleting a symlink deletes the link, exactly as unlink on Windows
+        // removes the reparse point rather than anything it names.
+        if self.symlinks.remove(path).is_some() {
+            return true;
+        }
+        if self.drive_is_readonly(path) {
+            return false;
+        }
+        let followed = self
+            .drive_follow(path, false)
+            .unwrap_or_else(|| path.to_owned());
+        let path = followed.as_str();
+        if self.hardlinks.remove(path).is_some() {
+            return true;
+        }
+        let Some(data) = self.files.remove(path) else {
+            return false;
+        };
+        self.file_times.remove(path);
+        // The first surviving alias in order becomes the canonical name,
+        // deterministic so every observer agrees which one.
+        if let Some(heir) = self
+            .hardlinks
+            .iter()
+            .filter(|(_, canonical)| canonical.as_str() == path)
+            .map(|(alias, _)| alias.clone())
+            .min()
+        {
+            self.hardlinks.remove(&heir);
+            self.files.insert(heir.clone(), data);
+            if let Some(times) = self.file_times.remove(path) {
+                self.file_times.insert(heir.clone(), times);
+            }
+            if self.readonly.remove(path) {
+                self.readonly.insert(heir.clone());
+            }
+            if let Some(locks) = self.locks.remove(path) {
+                self.locks.insert(heir.clone(), locks);
+            }
+            for canonical in self.hardlinks.values_mut() {
+                if canonical == path {
+                    *canonical = heir.clone();
+                }
+            }
+        }
+        true
     }
 
     /// Give a file a new name. The caller has checked that `from` is a file
-    /// and that `to` names nothing yet in an existing directory.
+    /// and that `to` names nothing yet in an existing directory. Renaming
+    /// one hard link moves only that name; renaming the canonical name
+    /// carries the aliases along, as they name the file rather than the
+    /// directory entry.
     pub(super) fn drive_rename(&mut self, from: &str, to: &str) {
+        // Renaming a symlink renames the link - the target text travels
+        // unchanged, exactly as the reparse point of Windows moves rather
+        // than anything it names.
+        if let Some(target) = self.symlinks.remove(from) {
+            self.symlinks.insert(to.to_owned(), target);
+            return;
+        }
+        if let Some(canonical) = self.hardlinks.remove(from) {
+            self.hardlinks.insert(to.to_owned(), canonical);
+            return;
+        }
         if let Some(data) = self.files.remove(from) {
             self.files.insert(to.to_owned(), data);
+        }
+        if let Some(times) = self.file_times.remove(from) {
+            self.file_times.insert(to.to_owned(), times);
+        }
+        if self.readonly.remove(from) {
+            self.readonly.insert(to.to_owned());
+        }
+        if let Some(locks) = self.locks.remove(from) {
+            self.locks.insert(to.to_owned(), locks);
+        }
+        for canonical in self.hardlinks.values_mut() {
+            if canonical == from {
+                *canonical = to.to_owned();
+            }
         }
     }
 
     /// Empty a file. False when it does not exist.
     pub(super) fn drive_truncate(&mut self, path: &str) -> bool {
-        let now = self.drive_now();
-        let Some(file) = self.files.get_mut(path) else {
+        if self.drive_is_readonly(path) {
             return false;
-        };
-        file.data.clear();
-        file.times[2] = now;
-        true
+        }
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
+        if self.files.get_mut(canonical).map(Vec::clear).is_some() {
+            let canonical = canonical.to_owned();
+            self.touch_write_time(&canonical);
+            return true;
+        }
+        false
     }
 
     /// Write `bytes` at `position`, growing the file as needed. `None` when
     /// the file does not exist; `Some(false)`, with nothing written, when the
     /// write would pass the drive's size bound.
     pub(super) fn drive_write(&mut self, path: &str, position: u64, bytes: &[u8]) -> Option<bool> {
-        let used: usize = self.files.values().map(|file| file.data.len()).sum();
-        let now = self.drive_now();
-        let file = self.files.get_mut(path)?;
-        let data = &mut file.data;
+        if self.drive_is_readonly(path) {
+            return Some(false);
+        }
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let used: usize = self.files.values().map(Vec::len).sum();
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
+        let data = self.files.get_mut(canonical)?;
         let Some(end) = position
             .checked_add(bytes.len() as u64)
             .filter(|end| *end <= MAX_BYTES as u64)
@@ -1975,34 +2562,1301 @@ impl super::ObjectState {
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
-        if !bytes.is_empty() {
-            file.times[2] = now;
-        }
+        let canonical = canonical.to_owned();
+        self.touch_write_time(&canonical);
         Some(true)
+    }
+
+    /// `CreateSymbolicLink`: point the new name `link` at the target text
+    /// exactly as written. The target needs not exist - a link to a
+    /// missing target is as meaningful as it is on Windows, readable and
+    /// failing only when followed. False when the link name is taken.
+    pub(super) fn drive_symlink(&mut self, target: &str, link: &str) -> bool {
+        if self.files.contains_key(link)
+            || self.directories.contains(link)
+            || self.hardlinks.contains_key(link)
+            || self.symlinks.contains_key(link)
+        {
+            return false;
+        }
+        self.symlinks.insert(link.to_owned(), target.to_owned());
+        true
+    }
+
+    /// The target text of a symlink, exactly as written at creation.
+    pub(super) fn drive_readlink(&self, link: &str) -> Option<&str> {
+        self.symlinks.get(link).map(String::as_str)
+    }
+
+    /// Resolve `path` through the symlinks of the drive, component by
+    /// component exactly as Windows does: a link in any position
+    /// substitutes its target - absolute targets anchoring at the volume
+    /// root, relative ones inside the link's own parent directory - and
+    /// the scan continues over the substituted text, since the target may
+    /// itself pass through links. `follow_final` is the follow matrix:
+    /// content operations resolve a link at the final component too, while
+    /// the operations on the name itself - unlink, rename - resolve only
+    /// the components before it. `None` when the chain cycles past the
+    /// reparse recursion limit Windows enforces.
+    pub(super) fn drive_follow(&self, path: &str, follow_final: bool) -> Option<String> {
+        let mut resolved = path.to_owned();
+        // Each iteration performs at most one substitution; forty of them
+        // cap the cyclic chains, standing in for the reparse recursion
+        // limit whose exact count no guest observes.
+        for _ in 0..40 {
+            let parts: Vec<&str> = resolved.split('\\').collect();
+            let mut prefix = String::new();
+            let mut substitution = None;
+            for (index, part) in parts.iter().enumerate() {
+                if index != 0 {
+                    prefix.push('\\');
+                }
+                prefix.push_str(part);
+                let final_component = index + 1 == parts.len();
+                if final_component && !follow_final {
+                    break;
+                }
+                let Some(target) = self.symlinks.get(&prefix) else {
+                    continue;
+                };
+                // The target resolves its dots lexically after the join,
+                // anchored at the volume root when it starts with a
+                // separator and inside the link's parent otherwise - never
+                // the working directory, exactly as the stored reparse text
+                // of Windows resolves beside the link rather than beside
+                // the caller. The join comes first because a target of
+                // `../sibling` climbs the link's parent, which the isolated
+                // target text cannot express.
+                let normalized = target.replace('/', "\\").to_lowercase();
+                let parent_text = parent(&prefix);
+                let mut base = if normalized.starts_with('\\') {
+                    strip_root_anchor(&normalized).to_owned()
+                } else if parent_text.is_empty() {
+                    normalized
+                } else {
+                    format!("{parent_text}\\{normalized}")
+                };
+                for rest in &parts[index + 1..] {
+                    if !base.is_empty() {
+                        base.push('\\');
+                    }
+                    base.push_str(rest);
+                }
+                substitution = Some(resolve_dots(&base));
+                break;
+            }
+            match substitution {
+                Some(next) => resolved = next,
+                None => return Some(resolved),
+            }
+        }
+        None
+    }
+
+    /// `CreateHardLink`: give the file at `target` the additional name
+    /// `link`. False when the target is no file the drive holds or the
+    /// link name is taken, the cases the caller maps to its errors. The
+    /// new name is an alias for the canonical one; linking a link links
+    /// the file, exactly as the directory entries of Windows name the
+    /// file rather than each other.
+    pub(super) fn drive_hardlink(&mut self, target: &str, link: &str) -> bool {
+        let canonical = self.hardlinks.get(target).map_or(target, String::as_str);
+        if !self.files.contains_key(canonical) {
+            return false;
+        }
+        if self.files.contains_key(link)
+            || self.directories.contains(link)
+            || self.hardlinks.contains_key(link)
+            || self.symlinks.contains_key(link)
+        {
+            return false;
+        }
+        self.hardlinks.insert(link.to_owned(), canonical.to_owned());
+        true
     }
 }
 
-#[cfg(test)]
-#[test]
-fn files_of_c_streams_carry_the_guest_time() {
-    use super::{MockClock, ObjectState};
+pub(super) fn get_drive_type_typed() -> Result<u64, ExitReason> {
+    Ok(3)
+}
 
-    let clock = Arc::new(MockClock::new(1000));
-    let mut drive = ObjectState {
-        clock: Some(clock.clone()),
-        ..ObjectState::default()
+pub(super) fn get_disk_free_space_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    free_to_user: u64,
+    total: u64,
+    total_free: u64,
+) -> Result<u64, ExitReason> {
+    let gig = 1u64 << 30;
+    for pointer in [free_to_user, total, total_free] {
+        if pointer == 0 {
+            continue;
+        }
+        if memory.check_write(pointer, 8).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u64(pointer, gig)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if free_to_user == 0 && total == 0 && total_free == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_logical_drives_typed() -> Result<u64, ExitReason> {
+    Ok(1 << 2)
+}
+
+pub(super) fn set_handle_information_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.handles.contains_key(&handle) {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_INVALID_HANDLE, 0)
+    }
+}
+
+pub(super) fn get_file_size_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
     };
-    assert!(drive.drive_create("a.txt"));
-    assert_eq!(drive.files["a.txt"].times, [1000; 3]);
-    clock.advance(5);
-    assert_eq!(drive.drive_write("a.txt", 0, b""), Some(true));
-    assert_eq!(drive.files["a.txt"].times, [1000; 3]);
-    assert_eq!(drive.drive_write("a.txt", 2, b"x"), Some(true));
-    assert_eq!(drive.drive_file("a.txt"), Some(&b"\0\0x"[..]));
-    assert_eq!(drive.files["a.txt"].times, [1000, 1000, 1005]);
-    clock.advance(5);
-    assert!(drive.drive_truncate("a.txt"));
-    drive.drive_rename("a.txt", "b.txt");
-    assert_eq!(drive.files["b.txt"].times, [1000, 1000, 1010]);
-    assert!(!drive.drive_truncate("a.txt"));
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(Vec::len)
+        .unwrap_or_default() as u64;
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+pub(super) fn get_file_size_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let bytes = objects
+        .files
+        .get(&file.path)
+        .expect("open file exists")
+        .len();
+    if output == 0 || memory.write_u64(output, bytes as u64).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn flush_file_buffers_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let file = match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) => file,
+        _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation_out: u64,
+    access_out: u64,
+    write_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    drop(objects);
+    for (index, pointer) in [creation_out, access_out, write_out]
+        .into_iter()
+        .enumerate()
+    {
+        if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    class: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if class != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw) = reader(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(path) = resolve_bare_path(state, &raw) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
+        (0x10u32, 0u64)
+    } else if objects.symlinks.contains_key(&path) {
+        (0x80u32 | 0x400, 0u64)
+    } else if let Some(content) = objects.files.get(
+        objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str),
+    ) {
+        (0x80u32, content.len() as u64)
+    } else {
+        let parent = parent(&path);
+        let error = if parent.is_empty() || objects.directories.contains(parent) {
+            FILE_NOT_FOUND
+        } else {
+            PATH_NOT_FOUND
+        };
+        return state.fail(teb, error, 0);
+    };
+    memory
+        .write_u32(output, attributes)
+        .map_err(ExitReason::MemoryFault)?;
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str);
+    let times = objects
+        .file_times
+        .get(times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
+        memory
+            .write_u64(output + offset, times[slot])
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    memory
+        .write_u32(output + 28, (size >> 32) as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(output + 32, size as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    attributes: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if attributes != 0x80 && attributes != 0x20 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    if !objects.files.contains_key(&path)
+        && !objects.hardlinks.contains_key(&path)
+        && !objects.directories.contains(&path)
+    {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_ATTRIBUTES);
+    };
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
+    }
+    if objects.symlinks.contains_key(&path) {
+        return Ok(0x80 | 0x400); // normal bits under FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+        return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
+    }
+    let parent = parent(&path);
+    let error = if parent.is_empty() || objects.directories.contains(parent) {
+        FILE_NOT_FOUND
+    } else {
+        PATH_NOT_FOUND
+    };
+    state.fail(teb, error, INVALID_ATTRIBUTES)
+}
+
+pub(super) fn set_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let mut times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    let mut read_error = false;
+    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
+        if pointer == 0 {
+            continue;
+        }
+        match memory.read_u64(pointer) {
+            Ok(value) => times[index] = value,
+            Err(_) => read_error = true,
+        }
+    }
+    if read_error {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    objects.file_times.insert(times_key, times);
+    drop(objects);
+    Ok(1)
+}
+
+pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn find_close_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.handles.remove(&handle);
+    Ok(1)
+}
+
+pub(super) fn create_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match create_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const REPLACE_EXISTING: u64 = 1;
+    const DELAY_UNTIL_REBOOT: u64 = 4;
+    if flags & DELAY_UNTIL_REBOOT != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(source) = resolve_bare_path(state, &raw_source) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if flags & REPLACE_EXISTING != 0 {
+        objects.drive_remove(&target);
+    }
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(source) = reader(state, memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(state, memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn remove_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match remove_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn delete_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    {
+        return state.fail(teb, SHARING_VIOLATION, 0);
+    }
+    if !objects.drive_remove(&path) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let exclusive = flags & 2 != 0;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, exclusive, false) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn unlock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, false, true) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lock_file_plain_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    offset_low: u64,
+    offset_high: u64,
+    length_low: u64,
+    length_high: u64,
+    unlock: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offset = (offset_high as u32 as u64) << 32 | offset_low as u32 as u64;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, true, unlock) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+fn range_lock_validate(objects: &super::ObjectState, handle: u64) -> Result<String, u32> {
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => Ok(file.path.clone()),
+        Some(GuestObject::File(_)) => Err(ERROR_ACCESS_DENIED),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
+pub(super) fn set_file_pointer_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    low: u64,
+    high_ptr: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, u32::MAX as u64);
+    };
+    let low = low as u32;
+    let high_in = if high_ptr == 0 {
+        0i32
+    } else {
+        memory.read_u32(high_ptr).unwrap_or(0) as i32
+    };
+    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
+    let position = file.position.load(Ordering::Relaxed) as i64;
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(|data| data.len() as i64)
+        .unwrap_or(0);
+    let base = match method as u32 {
+        0 => 0,
+        1 => position,
+        2 => length,
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
+    };
+    let Some(new_position) = base.checked_add(distance) else {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    };
+    if new_position < 0 {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    }
+    file.position.store(new_position as u64, Ordering::Relaxed);
+    if high_ptr != 0 {
+        let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
+    }
+    Ok(new_position as u64 & 0xFFFF_FFFF)
+}
+
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn peek_named_pipe_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    buffer: u64,
+    buffer_size: u64,
+    copied_out: u64,
+    total_out: u64,
+    left_out: u64,
+) -> Result<u64, ExitReason> {
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
+            Some(_) => None,
+            None => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let Some((pipe_state, is_write_end)) = pipe_end else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if is_write_end {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let pipe = pipe_state.lock().expect("pipe state");
+    if pipe.buffer.is_empty() {
+        drop(pipe);
+        return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+    }
+    let available = pipe.buffer.len() as u32;
+    let copied = if buffer != 0 && buffer_size != 0 {
+        let take = (buffer_size as u32).min(available) as usize;
+        let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
+        if memory.write_bytes(buffer, &bytes).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        take as u32
+    } else {
+        0
+    };
+    if copied_out != 0 {
+        memory
+            .write_u32(copied_out, copied)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if total_out != 0 {
+        memory
+            .write_u32(total_out, available)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if left_out != 0 {
+        memory
+            .write_u32(left_out, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+pub(super) fn set_end_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let now = state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .stamp_now();
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let position = file.position.load(Ordering::Relaxed);
+    if position > MAX_BYTES as u64 {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    let used = files.values().map(Vec::len).sum::<usize>();
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let length = position as usize;
+    let growth = length.saturating_sub(data.len());
+    if growth > MAX_BYTES - used {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    data.try_reserve_exact(growth)
+        .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+    if length < data.len() {
+        data.truncate(length);
+        data.shrink_to_fit();
+    } else {
+        data.resize(length, 0);
+    }
+    let canonical = hardlinks
+        .get(&file.path)
+        .map_or(file.path.as_str(), String::as_str);
+    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+    times[2] = now;
+    Ok(1)
+}
+
+pub(super) fn set_file_pointer_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    distance: u64,
+    output: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState { handles, files, .. } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & (READ | WRITE) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let origin = match method as u32 {
+        0 => None,
+        1 => Some(file.position.load(Ordering::Relaxed)),
+        2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    let position = match origin {
+        None => distance,
+        Some(origin) => {
+            let distance = distance as i64;
+            if distance.is_negative() && distance.unsigned_abs() > origin {
+                return state.fail(teb, NEGATIVE_SEEK, 0);
+            }
+            let Some(position) = origin.checked_add_signed(distance) else {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            };
+            position
+        }
+    };
+    if output != 0 && memory.write_u64(output, position).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    file.position.store(position, Ordering::Relaxed);
+    Ok(1)
+}
+
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn device_io_control_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    code: u64,
+    out: u64,
+    capacity: u64,
+    returned: u64,
+) -> Result<u64, ExitReason> {
+    let target = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(object) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        if code as u32 != 0x0009_00a8 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let GuestObject::File(file) = object else {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        };
+        if !file.reparse {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(target) = objects.drive_readlink(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        target.to_owned()
+    };
+    let capacity = capacity as usize;
+    // The substitute and print names sit in the path buffer back to back,
+    // both in the target text exactly as the link was written: offset 0
+    // for the substitute, the substitute length for the print.
+    let wide: Vec<u16> = target.encode_utf16().collect();
+    let name_bytes = wide.len() * 2;
+    let total = 20 + name_bytes * 2;
+    if out == 0 || capacity < total {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut block = vec![0u8; total];
+    block[0..4].copy_from_slice(&0xa000_000cu32.to_le_bytes()); // IO_REPARSE_TAG_SYMLINK
+    block[4..6].copy_from_slice(&((total - 8) as u16).to_le_bytes());
+    block[8..10].copy_from_slice(&0u16.to_le_bytes()); // substitute offset
+    block[10..12].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    block[12..14].copy_from_slice(&(name_bytes as u16).to_le_bytes()); // print offset
+    block[14..16].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    let relative = u32::from(!target.starts_with('\\'));
+    block[16..20].copy_from_slice(&relative.to_le_bytes());
+    for (index, unit) in wide.iter().enumerate() {
+        block[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        block[20 + name_bytes + index * 2..22 + name_bytes + index * 2]
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    memory
+        .write_bytes(out, &block)
+        .map_err(ExitReason::MemoryFault)?;
+    if returned != 0 {
+        memory
+            .write_bytes(returned, &(total as u32).to_le_bytes())
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ObjectState;
+    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
+    use crate::memory::GuestMemory;
+    use crate::services::Clock;
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory.write_bytes(address, text.as_bytes()).expect("write");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("terminator");
+    }
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .expect("map");
+        memory
+    }
+
+    /// The write time moves with the clock on creation, writes and
+    /// truncation, exactly as Windows moves it: creation and access stay at
+    /// the birth, and a bare drive without a clock stamps the fixed epoch
+    /// as before. The freshness lattice of `find -newer` and make's
+    /// rebuild decisions reads exactly this.
+    #[test]
+    fn file_times_follow_the_drive_clock() {
+        use std::sync::Arc;
+        let clock = Arc::new(crate::services::MockClock::new(
+            EPOCH_FILETIME3[0] + 10_000_000,
+        ));
+        let mut objects = ObjectState {
+            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
+            ..ObjectState::default()
+        };
+        let born = clock.now_filetime();
+        assert!(objects.drive_create("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
+        // A write later moves only the write time.
+        clock.advance(10_000_000);
+        let written = clock.now_filetime();
+        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
+        // Truncation is a write: the write time moves again.
+        clock.advance(10_000_000);
+        let truncated = clock.now_filetime();
+        assert!(objects.drive_truncate("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
+        // A bare drive stamps the fixed epoch exactly as before.
+        let mut bare = ObjectState::default();
+        assert!(bare.drive_create("plain.txt"));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+    }
+
+    /// Unicode names are the names NTFS holds: the narrow path arrives as
+    /// the UTF-8 of the process code page, and the folding is the Unicode
+    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
+    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
+    /// point rejected every non-ASCII name outright (#1510).
+    #[test]
+    fn unicode_names_fold_like_the_ascii_ones() {
+        assert_eq!(
+            ObjectState::drive_path("fünf.txt".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // The uppercase form folds onto the same key, accented letters
+        // included - pure ASCII folding would leave the Ü untouched.
+        assert_eq!(
+            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // ASCII folding is unchanged.
+        assert_eq!(
+            ObjectState::drive_path(b"PLAIN.TXT"),
+            Some("plain.txt".to_owned())
+        );
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create("fünf.txt"));
+        objects.drive_write("fünf.txt", 0, "données".as_bytes());
+        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
+    }
+
+    /// Hard links share the one file under several names, exactly as the
+    /// directory entries of Windows do: content written through either name
+    /// reads back through both, deleting one name keeps the file alive
+    /// through the other - with the first surviving alias taking over the
+    /// canonical entry when the canonical name goes - and renaming a link
+    /// moves only that name.
+    #[test]
+    fn hard_links_share_one_file_under_several_names() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"one");
+
+        // The link is a second name of the same file, not a copy.
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
+        // A write through either name is visible through both.
+        objects.drive_write("d\\alias", 3, b"two");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
+        objects.drive_write("d\\orig", 6, b"three");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Linking a link links the file rather than chaining.
+        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
+        assert_eq!(
+            objects.hardlinks.get("d\\second").map(String::as_str),
+            Some("d\\orig")
+        );
+
+        // Deleting an alias only drops that name.
+        assert!(objects.drive_remove("d\\second"));
+        assert_eq!(
+            objects.drive_file("d\\orig"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Deleting the canonical name promotes a surviving alias, and the
+        // file lives on under it.
+        assert!(objects.drive_remove("d\\orig"));
+        assert_eq!(objects.drive_file("d\\orig"), None);
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+        assert!(!objects.hardlinks.contains_key("d\\alias"));
+
+        // A further write through the survivor keeps the file growing.
+        objects.drive_write("d\\alias", 11, b"!");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree!".as_slice())
+        );
+        // The last name dying ends the file.
+        assert!(objects.drive_remove("d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+    }
+
+    /// Hard link naming rules: the target must be a file, the link name
+    /// must be free, and chmod through either name marks the one file.
+    #[test]
+    fn hard_link_names_follow_the_one_file_rules() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        // A missing target cannot be linked, nor can a directory.
+        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
+        assert!(objects.drive_mkdir("d\\sub").is_ok());
+        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
+        // A taken name cannot become a link.
+        assert!(objects.drive_create("d\\taken"));
+        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // The alias name is taken now: nothing else may claim it.
+        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
+        // chmod through the alias marks the one file behind both names.
+        assert!(objects.drive_chmod("d\\alias", true));
+        assert!(objects.drive_is_readonly("d\\orig"));
+        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
+        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
+        // A read-only file keeps its names, exactly as Windows refuses the
+        // deletion of the file rather than of one directory entry.
+        assert!(!objects.drive_remove("d\\orig"));
+        assert!(!objects.drive_remove("d\\alias"));
+        assert!(objects.drive_chmod("d\\orig", false));
+        assert!(!objects.drive_is_readonly("d\\alias"));
+    }
+
+    /// Symlinks resolve relatively to their own parent directory, anchor
+    /// absolute targets at the volume root, and answer their missing target
+    /// when dangling - while removal, renaming and cycles keep the shapes
+    /// Windows reparse points keep.
+    #[test]
+    fn symlinks_resolve_survive_and_terminate() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("dir".to_owned());
+        objects
+            .files
+            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
+        // A link beside its target resolves relatively to its own parent.
+        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\link.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // An absolute target anchors at the volume root.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\abs.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A dangling link still answers its missing target.
+        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dang.txt", true).as_deref(),
+            Some("dir\\missing.txt")
+        );
+        // Removing the link itself leaves the target untouched.
+        assert!(objects.drive_remove("dir\\link.txt"));
+        assert!(objects.files.contains_key("dir\\real.txt"));
+        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
+        // Cycles terminate at the reparse limit rather than looping.
+        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
+        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
+        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
+        // Renaming the link carries its target text with the name.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
+        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
+        assert_eq!(
+            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
+            Some("\\dir\\real.txt")
+        );
+        // Dot segments inside the link text resolve lexically.
+        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dots.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A `..` climbing out of the link's parent resolves after the
+        // join: the target text alone cannot express the climb.
+        objects.directories.insert("dir\\sub".to_owned());
+        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+    }
+
+    /// Renaming a hard link moves only that name; renaming the canonical
+    /// name carries the aliases along to the file's new home.
+    #[test]
+    fn hard_link_renames_move_names_not_files() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"data");
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // Moving the alias leaves the canonical name and content alone.
+        objects.drive_rename("d\\alias", "d\\renamed");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+        // Moving the canonical name carries the alias along.
+        objects.drive_rename("d\\orig", "d\\moved");
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(
+            objects.hardlinks.get("d\\renamed").map(String::as_str),
+            Some("d\\moved")
+        );
+    }
+
+    /// A drive-rooted path keeps its anchor through the kernel32 path
+    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
+    /// reads as the rooted `\f` rather than the relative `f` - which would
+    /// resolve against the working directory and stop resolving the moment
+    /// the process leaves its start directory. busybox-w32 stats its own
+    /// executable through this very path before every spawn, and the spawn
+    /// broke after `cd` because the absolute answer of GetModuleFileName
+    /// lost its anchor here (#1342).
+    #[test]
+    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        narrow_at(&mut memory, 0x1100, "C:/d/f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1100).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // A relative name keeps no anchor, so the working directory still
+        // reaches it.
+        narrow_at(&mut memory, 0x1200, "d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1200).expect("read"),
+            Some("d\\f".to_owned())
+        );
+        // An already-rooted name is unchanged, as is a drive-relative one.
+        narrow_at(&mut memory, 0x1300, "\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1300).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // The wide reader canonicalises the same way.
+        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
+        for (index, unit) in wide.iter().enumerate() {
+            memory
+                .write_u16(0x1400 + index as u64 * 2, *unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
+            .expect("terminator");
+        assert_eq!(
+            read_guest_path(&memory, 0x1400).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+    }
+
+    /// The trailing separator of the Windows path grammar: `dir/` names
+    /// `dir`, as the shell's mkdir -p idiom depends on when it creates
+    /// parents through the slashed form (#1270).
+    #[test]
+    fn drive_path_collapses_trailing_separators_to_the_directory_key() {
+        assert_eq!(
+            ObjectState::drive_path(b"u/").as_deref(),
+            ObjectState::drive_path(b"u").as_deref()
+        );
+        assert_eq!(
+            ObjectState::drive_path(b"a/b/").as_deref(),
+            ObjectState::drive_path(b"a\\b").as_deref()
+        );
+        // A bare separator resolves to the root rather than vanishing into
+        // an invalid key.
+        assert_eq!(ObjectState::drive_path(b"/").as_deref(), Some(""));
+    }
+
+    /// mkdir of an existing directory is EEXIST, as the CRT contract busybox
+    /// keys its -p continuation on (#1270).
+    #[test]
+    fn drive_mkdir_of_an_existing_directory_is_eexist() {
+        let mut drive = ObjectState::default();
+        drive.drive_mkdir("u").expect("first mkdir");
+        assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
+    }
 }

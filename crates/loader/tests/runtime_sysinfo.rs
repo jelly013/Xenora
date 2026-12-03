@@ -17,10 +17,13 @@ use xenora_loader::services::{MockClock, ServicesState};
 
 const KERNEL32: &str = "kernel32.dll";
 const SYSINFO: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
+const PROCESS_THREADS_1: &str = "api-ms-win-core-processthreads-l1-1-1.dll";
 
 const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetLastError"),
     (SYSINFO, "GetSystemInfo"),
+    (SYSINFO, "GetLogicalProcessorInformation"),
+    (PROCESS_THREADS_1, "IsProcessorFeaturePresent"),
     ("api-ms-win-core-sysinfo-l1-2-0.dll", "GetNativeSystemInfo"),
     (SYSINFO, "GlobalMemoryStatusEx"),
     (SYSINFO, "GetSystemTime"),
@@ -103,6 +106,60 @@ fn system_info_reports_the_simulated_guest_machine() {
     let host = HostCapabilities::detect();
     assert!(host.page_size.is_some() && host.logical_processors.is_some());
     assert_eq!(guest.u32_at(info + 4), 4096);
+}
+
+#[test]
+fn processor_features_follow_the_guest_cpuid_table() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // PF_COMPARE_EXCHANGE_DOUBLE (2), PF_RDTSC (8) and
+    // PF_COMPARE_EXCHANGE128 (14) are the CPUID bits the synthetic guest
+    // advertises. The answer is independent of the Apple host.
+    for feature in [2, 8, 14] {
+        assert_eq!(
+            guest.call("IsProcessorFeaturePresent", &[feature]),
+            1,
+            "feature {feature}"
+        );
+    }
+    // SSE, SSE2, AVX and AVX2 are deliberately not advertised by CPUID;
+    // an unknown feature must also answer false rather than read the host.
+    for feature in [6, 10, 39, 40, 9999] {
+        assert_eq!(
+            guest.call("IsProcessorFeaturePresent", &[feature]),
+            0,
+            "feature {feature}"
+        );
+    }
+}
+
+#[test]
+fn legacy_processor_topology_reports_one_node_core_and_package() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let size = SCRATCH;
+    guest.memory.write_u32(size, 0).unwrap();
+    assert_eq!(guest.call("GetLogicalProcessorInformation", &[0, size]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 122);
+    assert_eq!(guest.u32_at(size), 96); // three 32-byte x64 records
+
+    let buffer = SCRATCH + 0x100;
+    guest.memory.write_u32(size, 96).unwrap();
+    assert_eq!(
+        guest.call("GetLogicalProcessorInformation", &[buffer, size]),
+        1
+    );
+    assert_eq!(guest.u32_at(size), 96);
+    for (index, relationship) in [1u32, 0, 3].into_iter().enumerate() {
+        let record = buffer + index as u64 * 32;
+        assert_eq!(guest.u64_at(record), 1); // processor 0
+        assert_eq!(guest.u32_at(record + 8), relationship);
+    }
+    assert_eq!(guest.u32_at(buffer + 16), 0); // NUMA node zero
+    let mut flags = [1u8];
+    guest
+        .memory
+        .read_bytes(buffer + 32 + 16, &mut flags)
+        .unwrap();
+    assert_eq!(flags[0], 0); // core has no SMT sibling
 }
 
 #[test]
@@ -251,136 +308,98 @@ fn sleeping_advances_the_injected_clock() {
     assert_eq!(guest.call("GetTickCount64", &[]), 255);
 }
 
-/// `IsProcessorFeaturePresent` must agree with what translated guest code sees
-/// when it executes `CPUID`, bit for bit, per the CPUID feature flags in the
-/// public Intel and AMD manuals and the `PF_*` numbers in winnt.h.
+// Package 9d: version, directories, name, processors and topology.
 #[test]
-fn processor_features_agree_with_guest_cpuid() {
-    const FEATURES: &[(&str, &str)] = &[
-        ("kernel32.dll", "IsProcessorFeaturePresent"),
-        (
-            "api-ms-win-core-processthreads-l1-1-0.dll",
-            "IsProcessorFeaturePresent",
-        ),
+fn version_directories_name_and_processors_describe_the_simulated_machine() {
+    const IMPORTS_9D: &[(&str, &str)] = &[
+        (KERNEL32, "GetLastError"),
+        (KERNEL32, "GetVersionExA"),
+        (KERNEL32, "GetVersionExW"),
+        (KERNEL32, "GetWindowsDirectoryA"),
+        (KERNEL32, "GetSystemDirectoryA"),
+        (KERNEL32, "GetComputerNameA"),
+        (KERNEL32, "GetActiveProcessorCount"),
+        (KERNEL32, "GetProcessAffinityMask"),
+        (KERNEL32, "SetThreadAffinityMask"),
+        (KERNEL32, "GetLogicalProcessorInformationEx"),
     ];
-    // mov eax, leaf; xor ecx, ecx; cpuid; hlt
-    let leaf = |n: u8| vec![0xB8, n, 0, 0, 0, 0x31, 0xC9, 0x0F, 0xA2, 0xF4];
-    let mut guest = Guest::new(FEATURES, &[leaf(1), leaf(7)]);
-    let registers = |guest: &mut Guest, index| {
-        use xenora_loader::cpu::{ExitReason, Register};
-        let (cpu, exit) = guest.execute(routine(index), 16);
-        assert_eq!(exit, ExitReason::Halt);
-        (
-            cpu.get(Register::Rbx) as u32,
-            cpu.get(Register::Rcx) as u32,
-            cpu.get(Register::Rdx) as u32,
-        )
-    };
-    let (_, ecx1, edx1) = registers(&mut guest, 0);
-    let (ebx7, _, _) = registers(&mut guest, 1);
-    let cases = [
-        (2, edx1 & (1 << 8) != 0),
-        (3, edx1 & (1 << 23) != 0),
-        (6, edx1 & (1 << 25) != 0),
-        (8, edx1 & (1 << 4) != 0),
-        (10, edx1 & (1 << 26) != 0),
-        (13, ecx1 & 1 != 0),
-        (14, ecx1 & (1 << 13) != 0),
-        (17, ecx1 & (3 << 26) == 3 << 26),
-        (28, ecx1 & (1 << 30) != 0),
-        (36, ecx1 & (1 << 9) != 0),
-        (37, ecx1 & (1 << 19) != 0),
-        (38, ecx1 & (1 << 20) != 0),
-        (39, ecx1 & (1 << 28) != 0),
-        (40, ebx7 & (1 << 5) != 0),
-    ];
-    for (feature, expected) in cases {
-        let answer = guest.call("IsProcessorFeaturePresent", &[feature]);
-        assert_eq!(answer, u64::from(expected), "PF {feature}");
-    }
-    // No CPUID test exists for these, so they are not claimed:
-    // PF_NX_ENABLED (12), PF_FASTFAIL_AVAILABLE (23), and unknown numbers.
-    for feature in [12, 23, 9999, u32::MAX as u64] {
-        assert_eq!(guest.call("IsProcessorFeaturePresent", &[feature]), 0);
-    }
-}
+    let mut guest = Guest::new(IMPORTS_9D, &[]);
 
-/// `TIME_ZONE_INFORMATION` (172 bytes) and `TIME_ZONE_ID_UNKNOWN` per the
-/// public GetTimeZoneInformation page: a zone without daylight saving.
-#[test]
-fn time_zone_is_utc_without_daylight_saving() {
-    const ZONE: &[(&str, &str)] = &[
-        (
-            "api-ms-win-core-timezone-l1-1-0.dll",
-            "GetTimeZoneInformation",
-        ),
-        ("kernel32.dll", "GetLastError"),
-    ];
-    let mut guest = Guest::new(ZONE, &[]);
-    guest.memory.write_bytes(SCRATCH, &[0xCC; 176]).unwrap();
-    assert_eq!(guest.call("GetTimeZoneInformation", &[SCRATCH]), 0);
-    let name = |offset: u64| {
-        let units: Vec<u16> = (0..32)
-            .map(|i| guest.u16_at(SCRATCH + offset + 2 * i))
-            .collect();
-        String::from_utf16(&units[..units.iter().position(|&u| u == 0).unwrap()]).unwrap()
-    };
-    assert_eq!(name(4), "Coordinated Universal Time");
-    assert_eq!(name(88), "Coordinated Universal Time");
-    assert_eq!(guest.u32_at(SCRATCH), 0, "Bias");
-    for (offset, length) in [(68, 20), (152, 20)] {
-        for byte in 0..length {
-            assert_eq!(guest.memory.read_u8(SCRATCH + offset + byte).unwrap(), 0);
-        }
-    }
-    assert_eq!(
-        guest.u32_at(SCRATCH + 172),
-        0xCCCC_CCCC,
-        "nothing past the struct"
-    );
-    assert_eq!(guest.call("GetTimeZoneInformation", &[0]), u32::MAX as u64);
-    assert_eq!(guest.error(), 998);
-}
+    // GetVersionExA with the narrow core structure: 148 bytes, Windows 10.
+    guest.memory.write_u32(SCRATCH, 148).unwrap();
+    assert_eq!(guest.call("GetVersionExA", &[SCRATCH]), 1);
+    assert_eq!(guest.u32_at(SCRATCH + 4), 10);
+    assert_eq!(guest.u32_at(SCRATCH + 12), 19041);
+    assert_eq!(guest.u32_at(SCRATCH + 16), 2);
+    // A wrong declared size fails with the invalid-parameter error.
+    guest.memory.write_u32(SCRATCH, 10).unwrap();
+    assert_eq!(guest.call("GetVersionExA", &[SCRATCH]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 87);
 
-/// SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries are 32 bytes on x64; a short
-/// buffer fails with ERROR_INSUFFICIENT_BUFFER and the required length.
-#[test]
-fn processor_topology_follows_the_guest_profile() {
-    const TOPOLOGY: &[(&str, &str)] = &[
-        (
-            "api-ms-win-core-sysinfo-l1-1-0.dll",
-            "GetLogicalProcessorInformation",
-        ),
-        ("kernel32.dll", "GetLastError"),
-    ];
-    let length = SCRATCH + 0x800;
-    let mut state = ServicesState::new(Arc::new(MockClock::new(0)));
-    state.guest_profile = GuestSystemProfile { processors: 2 };
-    let mut guest = Guest::with_state(TOPOLOGY, &[], state);
-    guest.memory.write_u32(length, 0).unwrap();
+    // The directories, with the documented size answers.
+    let len = guest.call("GetWindowsDirectoryA", &[SCRATCH + 0x100, 64]);
+    assert_eq!(len, 10);
+    let mut four = [0u8; 4];
+    guest.memory.read_bytes(SCRATCH + 0x100, &mut four).unwrap();
+    assert_eq!(&four, b"c:\\w");
+    let len = guest.call("GetSystemDirectoryA", &[SCRATCH + 0x100, 64]);
+    assert_eq!(len, 19);
+    // A small buffer answers the required size, terminator included.
     assert_eq!(
-        guest.call("GetLogicalProcessorInformation", &[0, length]),
-        0
+        guest.call("GetWindowsDirectoryA", &[SCRATCH + 0x100, 4]),
+        11
     );
-    assert_eq!(guest.error(), 122);
-    // Two cores and one package.
-    assert_eq!(guest.u32_at(length), 3 * 32);
+
+    // The computer name counts its terminator in the in-out capacity.
+    guest.memory.write_u32(SCRATCH, 16).unwrap();
     assert_eq!(
-        guest.call("GetLogicalProcessorInformation", &[SCRATCH, length]),
+        guest.call("GetComputerNameA", &[SCRATCH + 0x100, SCRATCH]),
         1
     );
-    let entry = |index: u64| {
-        (
-            guest.u64_at(SCRATCH + 32 * index),
-            guest.u32_at(SCRATCH + 32 * index + 8),
-        )
-    };
-    assert_eq!(entry(0), (0b01, 0), "RelationProcessorCore");
-    assert_eq!(entry(1), (0b10, 0), "RelationProcessorCore");
-    assert_eq!(entry(2), (0b11, 3), "RelationProcessorPackage");
+    assert_eq!(guest.u32_at(SCRATCH), 6);
+    assert_eq!(guest.u32_at(SCRATCH + 0x100), u32::from_le_bytes(*b"XENO"));
+    // Too small: failure, the overflow error, the required count updated.
+    guest.memory.write_u32(SCRATCH, 3).unwrap();
     assert_eq!(
-        guest.call("GetLogicalProcessorInformation", &[SCRATCH, 0]),
+        guest.call("GetComputerNameA", &[SCRATCH + 0x100, SCRATCH]),
         0
     );
-    assert_eq!(guest.error(), 998);
+    assert_eq!(guest.call("GetLastError", &[]), 111);
+    assert_eq!(guest.u32_at(SCRATCH), 7);
+
+    // Processors: one, in one group.
+    assert_eq!(guest.call("GetActiveProcessorCount", &[0]), 1);
+    assert_eq!(guest.call("GetActiveProcessorCount", &[0xffff]), 1);
+    assert_eq!(guest.call("GetActiveProcessorCount", &[7]), 0);
+    assert_eq!(
+        guest.call("GetProcessAffinityMask", &[u64::MAX, SCRATCH, SCRATCH + 8]),
+        1
+    );
+    assert_eq!(guest.u64_at(SCRATCH), 1);
+    assert_eq!(guest.u64_at(SCRATCH + 8), 1);
+    assert_eq!(guest.call("SetThreadAffinityMask", &[0, 1]), 1);
+    assert_eq!(guest.call("SetThreadAffinityMask", &[0, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 87);
+    assert_eq!(guest.call("SetThreadAffinityMask", &[0, 2]), 0);
+
+    // The topology: core then package entries of 48 bytes each.
+    guest.memory.write_u32(SCRATCH, 0).unwrap();
+    assert_eq!(
+        guest.call("GetLogicalProcessorInformationEx", &[0xffff, 0, SCRATCH]),
+        0
+    );
+    assert_eq!(guest.call("GetLastError", &[]), 122);
+    assert_eq!(guest.u32_at(SCRATCH), 96);
+    guest.memory.write_u32(SCRATCH, 128).unwrap();
+    assert_eq!(
+        guest.call(
+            "GetLogicalProcessorInformationEx",
+            &[0xffff, SCRATCH + 0x100, SCRATCH]
+        ),
+        1
+    );
+    assert_eq!(guest.u32_at(SCRATCH + 0x100), 0); // core first
+    assert_eq!(guest.u32_at(SCRATCH + 0x104), 48);
+    assert_eq!(guest.u64_at(SCRATCH + 0x100 + 32), 1);
+    assert_eq!(guest.u32_at(SCRATCH + 0x100 + 48), 3); // package second
 }

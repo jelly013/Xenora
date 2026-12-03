@@ -10,7 +10,8 @@
 //! the state unchanged. Flags that the architecture leaves undefined keep their
 //! previous value, which is permitted but not something guests may rely on.
 
-use crate::cpu::{CpuState, ExitReason, RFlags, Register, X87State, cpuid};
+use crate::cpu::xstate::PointerFormat;
+use crate::cpu::{CpuState, ExitReason, RFlags, Register, cpuid};
 use crate::memory::GuestMemory;
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment};
 use crate::x86_simd;
@@ -69,13 +70,21 @@ pub(crate) fn canonical_access(address: u64, size: u8) -> bool {
         .is_none_or(is_canonical)
 }
 
-/// Effective address without a segment base, as LEA computes it.
+/// Effective address without a segment base, as LEA computes it. A 67H
+/// address-size override truncates the computed address to 32 bits and
+/// zero-extends it, before any segment base is added (Intel SDM Vol. 1,
+/// section 3.3.7.1 and Vol. 2A, 2.2.1.6).
 fn offset(cpu: &CpuState, operand: &MemOperand) -> u64 {
     let base = operand.base.map_or(0, |index| cpu.gpr[usize::from(index)]);
     let index = operand
         .index
         .map_or(0, |(index, scale)| cpu.gpr[usize::from(index)] << scale);
-    base.wrapping_add(index).wrapping_add_signed(operand.disp)
+    let address = base.wrapping_add(index).wrapping_add_signed(operand.disp);
+    if operand.addr32 {
+        address & 0xFFFF_FFFF
+    } else {
+        address
+    }
 }
 
 pub(crate) fn read_reg(cpu: &CpuState, reg: RegOperand, size: u8) -> u64 {
@@ -197,6 +206,35 @@ fn result_flags(flags: &mut RFlags, value: u64, size: u8) {
     flags.zf = value & mask(size) == 0;
     flags.sf = value & sign_bit(size) != 0;
     flags.pf = (value as u8).count_ones().is_multiple_of(2);
+}
+
+/// Bits of RFLAGS the guest CPU models, plus the architecturally fixed bit 1.
+/// Interrupt, privilege, resume and other system flags are not modelled and
+/// are always read as zero (Intel SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ).
+fn rflags_word(cpu: &CpuState) -> u64 {
+    let f = cpu.flags;
+    (1 << 1)
+        | u64::from(f.cf)
+        | u64::from(f.pf) << 2
+        | u64::from(f.af) << 4
+        | u64::from(f.zf) << 6
+        | u64::from(f.sf) << 7
+        | u64::from(cpu.df) << 10
+        | u64::from(f.of) << 11
+}
+
+/// Restore only the modelled flags from a popped RFLAGS word. Bit 1 is fixed
+/// and unmodelled system bits do not change guest state.
+fn load_rflags(cpu: &mut CpuState, value: u64) {
+    cpu.flags = RFlags {
+        cf: value & (1 << 0) != 0,
+        pf: value & (1 << 2) != 0,
+        af: value & (1 << 4) != 0,
+        zf: value & (1 << 6) != 0,
+        sf: value & (1 << 7) != 0,
+        of: value & (1 << 11) != 0,
+    };
+    cpu.df = value & (1 << 10) != 0;
 }
 
 /// `a + b + carry` with every arithmetic flag.
@@ -370,6 +408,13 @@ fn double_shift(
     Some((result, flags))
 }
 
+/// One byte of a CRC-32C, the polynomial 11EDC6F41H with its bits reflected.
+fn crc32c(crc: u32, byte: u8) -> u32 {
+    (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+        crc >> 1 ^ if crc & 1 != 0 { 0x82F6_3B78 } else { 0 }
+    })
+}
+
 fn push(cpu: &mut CpuState, memory: &mut GuestMemory, value: u64) -> Result<(), ExitReason> {
     let sp = cpu.gpr[RSP]
         .checked_sub(8)
@@ -447,6 +492,20 @@ pub fn execute(
             Encoding::OpRegImm => write_reg(cpu, insn.reg, size, insn.imm),
             _ => write_rm(cpu, memory, insn, insn.imm & mask(size))?,
         },
+        Op::Movbe => {
+            let shift = 64 - 8 * u32::from(size);
+            match insn.encoding {
+                Encoding::RmReg => {
+                    let value = read_reg(cpu, insn.reg, size).swap_bytes() >> shift;
+                    write_rm(cpu, memory, insn, value)?;
+                }
+                Encoding::RegRm => {
+                    let value = read_rm(cpu, memory, insn)?.swap_bytes() >> shift;
+                    write_reg(cpu, insn.reg, size, value);
+                }
+                _ => unreachable!("MOVBE has only memory register forms"),
+            }
+        }
         // A non-temporal store is an ordinary store: there is no cache to bypass.
         Op::Movnti => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
         Op::Movzx => {
@@ -504,6 +563,7 @@ pub fn execute(
             }
             cpu.flags = flags;
         }
+        Op::Cmpxchg8b => compare_exchange_pair(cpu, memory, insn)?,
         Op::Bswap => {
             let value = read_reg(cpu, insn.reg, size).swap_bytes() >> (64 - 8 * u32::from(size));
             write_reg(cpu, insn.reg, size, value);
@@ -642,6 +702,16 @@ pub fn execute(
                 ..RFlags::default()
             };
         }
+        // CRC32 of the source bytes, low first, continuing from the low half of
+        // the destination; the rest of the destination is cleared.
+        Op::Crc32 => {
+            let value = read_rm(cpu, memory, insn)?;
+            let mut crc = cpu.gpr[usize::from(insn.reg.index)] as u32;
+            for byte in &value.to_le_bytes()[..usize::from(insn.rm_size)] {
+                crc = crc32c(crc, *byte);
+            }
+            write_reg(cpu, insn.reg, size.max(4), u64::from(crc));
+        }
         Op::Tzcnt | Op::Lzcnt => {
             let value = read_rm(cpu, memory, insn)?;
             let bits = 8 * u32::from(size);
@@ -653,6 +723,217 @@ pub fn execute(
             write_reg(cpu, insn.reg, size, u64::from(count));
             cpu.flags.cf = value == 0;
             cpu.flags.zf = count == 0;
+        }
+        Op::Andn => {
+            // VEX.vvvv names the first source of every BMI form here.
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let a = read_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+            );
+            let b = read_rm(cpu, memory, insn)?;
+            let value = !a & b & mask(size);
+            write_reg(cpu, insn.reg, size, value);
+            cpu.flags.cf = false;
+            cpu.flags.of = false;
+            cpu.flags.zf = value == 0;
+            cpu.flags.sf = value & sign_bit(size) != 0;
+        }
+        Op::Blsi | Op::Blsmsk | Op::Blsr => {
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let source = read_rm(cpu, memory, insn)? & mask(size);
+            let zero = source == 0;
+            let value = match insn.op {
+                Op::Blsi => source.isolate_lowest_one(),
+                Op::Blsmsk => source.wrapping_sub(1) ^ source,
+                _ => source.wrapping_sub(1) & source,
+            } & mask(size);
+            write_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+                value,
+            );
+            cpu.flags.cf = if insn.op == Op::Blsi { !zero } else { zero };
+            cpu.flags.of = false;
+            // BLSMSK clears ZF; the other two write it from the result.
+            cpu.flags.zf = insn.op != Op::Blsmsk && value == 0;
+            cpu.flags.sf = value & sign_bit(size) != 0;
+        }
+        Op::Bextr | Op::Bzhi => {
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let source = read_rm(cpu, memory, insn)? & mask(size);
+            let control = read_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+            );
+            let bits = u64::from(8 * size);
+            let field = |width: u64| {
+                if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                }
+            };
+            if insn.op == Op::Bextr {
+                // START in control[7:0], LEN in control[15:8]; the extraction
+                // window saturates against the zero-extended source.
+                let start = control & 0xFF;
+                let len = (control >> 8) & 0xFF;
+                let value = if len == 0 || start >= bits {
+                    0
+                } else {
+                    (source >> start) & field(len.min(bits - start))
+                };
+                write_reg(cpu, insn.reg, size, value);
+                cpu.flags.cf = false;
+                cpu.flags.of = false;
+                cpu.flags.zf = value == 0;
+            } else {
+                // The low control byte is the index above which bits clear;
+                // CF reports an index outside the operand.
+                let index = control & 0xFF;
+                let value = if index < bits {
+                    source & field(index)
+                } else {
+                    source
+                };
+                write_reg(cpu, insn.reg, size, value);
+                cpu.flags.cf = index >= bits;
+                cpu.flags.of = false;
+                cpu.flags.zf = value == 0;
+                cpu.flags.sf = value & sign_bit(size) != 0;
+            }
+        }
+        Op::Shlx | Op::Shrx | Op::Sarx => {
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let value = read_rm(cpu, memory, insn)? & mask(size);
+            let count = read_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+            ) & u64::from(8 * size - 1);
+            let bits = 8 * u32::from(size);
+            let result = match insn.op {
+                Op::Shlx => value.wrapping_shl(count as u32),
+                Op::Shrx => value.wrapping_shr(count as u32),
+                _ => {
+                    let signed = (value as i64) << (64 - bits) >> (64 - bits);
+                    (signed.wrapping_shr(count as u32) as u64) & mask(size)
+                }
+            } & mask(size);
+            write_reg(cpu, insn.reg, size, result);
+        }
+        Op::Rorx => {
+            let value = read_rm(cpu, memory, insn)? & mask(size);
+            let bits = 8 * u32::from(size);
+            let count = (insn.imm as u32) & (bits - 1);
+            let result = if count == 0 {
+                value
+            } else {
+                (value >> count) | (value << (bits - count))
+            } & mask(size);
+            write_reg(cpu, insn.reg, size, result);
+        }
+        Op::Pdep | Op::Pext => {
+            // Intel SDM Vol. 2A/2B: VEX.vvvv names the bit source (the first
+            // register operand in Intel syntax) and the ModRM operand is the
+            // mask. LLVM's own builtin lowering agrees: PDEP/PEXT of (a, mask)
+            // encodes a in VEX.vvvv and mask in ModRM. PDEP consumes
+            // consecutive low source bits for the set mask positions; PEXT
+            // compresses the set source bits into low destination positions.
+            // Neither writes flags.
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let source = read_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+            );
+            let control = read_rm(cpu, memory, insn)? & mask(size);
+            let bits = 8 * u32::from(size);
+            let mut result = 0u64;
+            if insn.op == Op::Pdep {
+                let mut source_index = 0u32;
+                for destination in 0..bits {
+                    if control >> destination & 1 != 0 {
+                        if source >> source_index & 1 != 0 {
+                            result |= 1u64 << destination;
+                        }
+                        source_index += 1;
+                    }
+                }
+            } else {
+                let mut destination = 0u32;
+                for source_index in 0..bits {
+                    if control >> source_index & 1 != 0 {
+                        if source >> source_index & 1 != 0 {
+                            result |= 1u64 << destination;
+                        }
+                        destination += 1;
+                    }
+                }
+            }
+            write_reg(cpu, insn.reg, size, result);
+        }
+        Op::Mulx => {
+            // Intel SDM Vol. 2B MULX: the ModRM r/m operand is the unsigned
+            // multiplicand, RDX is the implicit unsigned multiplier, the
+            // ModRM register receives the high product and VEX.vvvv receives
+            // the low product. Read both sources before either destination
+            // so aliasing cannot change the product. The low write comes
+            // first: when the first two operands are the same register the
+            // SDM says that register holds the high half. No flag is written.
+            let Some(vvvv) = insn.vex.and_then(|vex| vex.source) else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let source = read_rm(cpu, memory, insn)? & mask(size);
+            let multiplier = read_reg(
+                cpu,
+                RegOperand {
+                    index: RDX as u8,
+                    high: false,
+                },
+                size,
+            );
+            let product = u128::from(source) * u128::from(multiplier);
+            let bits = 8 * u32::from(size);
+            write_reg(
+                cpu,
+                RegOperand {
+                    index: vvvv,
+                    high: false,
+                },
+                size,
+                product as u64,
+            );
+            write_reg(cpu, insn.reg, size, (product >> bits) as u64);
         }
         Op::Push => {
             let value = match insn.encoding {
@@ -674,6 +955,16 @@ pub fn execute(
                 return Err(fault);
             }
         }
+        Op::Pushfq => {
+            let value = rflags_word(cpu);
+            push(cpu, memory, value)?;
+        }
+        Op::Popfq => {
+            let value = read_mem(memory, cpu.gpr[RSP], 8)?;
+            // Commit neither RFLAGS nor RSP until the whole read succeeds.
+            load_rflags(cpu, value);
+            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(8);
+        }
         Op::Leave => {
             let frame = cpu.gpr[RBP];
             cpu.gpr[RBP] = read_mem(memory, frame, 8)?;
@@ -690,11 +981,21 @@ pub fn execute(
                 next = insn.imm;
             }
         }
-        // The count is RCX, decremented without changing any flag; LOOPE and
-        // LOOPNE also test ZF (Intel SDM Vol. 2A, LOOP/LOOPcc).
+        // The count is RCX, or ECX when the address-size override selects
+        // the 32-bit attribute, decremented without changing any flag; the
+        // bits above the count register are not part of it and keep their
+        // values. LOOPE and LOOPNE also test ZF (Intel SDM Vol. 2A,
+        // LOOP/LOOPcc).
         Op::Loop | Op::Loope | Op::Loopne => {
-            let count = cpu.gpr[RCX].wrapping_sub(1);
-            cpu.gpr[RCX] = count;
+            let count = if insn.addr32 {
+                let count = (cpu.gpr[RCX] as u32).wrapping_sub(1);
+                cpu.gpr[RCX] = (cpu.gpr[RCX] & 0xFFFF_FFFF_0000_0000) | u64::from(count);
+                u64::from(count)
+            } else {
+                let count = cpu.gpr[RCX].wrapping_sub(1);
+                cpu.gpr[RCX] = count;
+                count
+            };
             let zf_holds = match insn.op {
                 Op::Loope => cpu.flags.zf,
                 Op::Loopne => !cpu.flags.zf,
@@ -704,9 +1005,16 @@ pub fn execute(
                 next = insn.imm;
             }
         }
-        // JRCXZ reads RCX and changes nothing (Intel SDM Vol. 2A, Jcc).
+        // JRCXZ reads RCX, or ECX when the address-size override selects the
+        // 32-bit attribute - the same instruction is JECXZ then - and changes
+        // nothing (Intel SDM Vol. 2A, Jcc).
         Op::Jrcxz => {
-            if cpu.gpr[RCX] == 0 {
+            let count = if insn.addr32 {
+                u64::from(cpu.gpr[RCX] as u32)
+            } else {
+                cpu.gpr[RCX]
+            };
+            if count == 0 {
                 next = insn.imm;
             }
         }
@@ -720,12 +1028,37 @@ pub fn execute(
         // instruction starts, on one host thread, so guest accesses are already
         // totally ordered and a fence has nothing further to enforce.
         Op::Lfence | Op::Mfence | Op::Sfence => {}
-        // The control, status and tag words take their initial values. The
-        // no-wait form checks no pending exception, and the data registers,
-        // which Xenora does not model, are left alone and only tagged empty
-        // (Intel SDM Vol. 2A, "FINIT/FNINIT"). FNINIT also clears the x87
-        // instruction and data pointers and last opcode, which are not modelled.
-        Op::Fninit => cpu.x87 = X87State::INIT,
+        // PREFETCHh only moves data closer to the processor when the
+        // implementation chooses to do so. It fetches no architectural state
+        // and an unmapped address is silently ignored (Intel SDM Vol. 2,
+        // PREFETCHh), so executing one here changes no guest state and raises
+        // no guest fault. The address bytes are consumed by the decoder.
+        Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
+        // FNINIT is a no-wait reset of the x87 environment; the physical
+        // data registers retain their payloads and are only tagged empty.
+        Op::Fninit => {
+            let mut state = cpu.extended_state();
+            state.fninit();
+            cpu.restore_extended_state(state);
+        }
+        Op::Fxsave | Op::Fxrstor => {
+            let RmOperand::Mem(operand) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let location = address(cpu, &operand);
+            let format = if insn.rex_w {
+                PointerFormat::Pointer64
+            } else {
+                PointerFormat::Legacy32
+            };
+            let mut state = cpu.extended_state();
+            if insn.op == Op::Fxsave {
+                state.fxsave_guest(memory, location, format)?;
+            } else {
+                state.fxrstor_guest(memory, location, format)?;
+                cpu.restore_extended_state(state);
+            }
+        }
         Op::Cpuid => {
             // The leaf is EAX and the subleaf ECX. Each result is a 32-bit
             // register write, so the upper halves are cleared.
@@ -734,31 +1067,93 @@ pub fn execute(
                 cpu.gpr[register] = u64::from(value);
             }
         }
-        Op::Movs | Op::Stos => {
-            // One element per execution. A REP form with elements left keeps
-            // RIP on itself, so every element is a step of its own: it counts
-            // against the step budget, and a fault keeps the elements already
-            // done, with RSI, RDI and RCX at the element that faulted.
+        Op::Rdtsc | Op::Rdtscp => {
+            // EDX takes the high 32 bits of the counter and EAX the low 32,
+            // and bits 63:32 of RAX and RDX are cleared. No flag changes
+            // (Intel SDM Vol. 2B, "RDTSC" and "RDTSCP"). The counter is the
+            // guest's own (`GuestMemory::time_stamp_counter`), never a host
+            // timer, so both engines read the same sequence. CR4.TSD is not
+            // modelled; both instructions behave as with that flag clear.
+            let value = memory.read_time_stamp_counter();
+            cpu.gpr[RAX] = value & 0xFFFF_FFFF;
+            cpu.gpr[RDX] = value >> 32;
+            if insn.op == Op::Rdtscp {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora is the
+                // privileged environment and fixes that synthetic value to zero;
+                // with no MSR write interface, every read is zero and bits
+                // 63:32 of RCX are cleared.
+                cpu.gpr[RCX] = 0;
+            }
+        }
+        Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => {
+            // One element per execution. A repeated form with elements left
+            // keeps RIP on itself, so every element is a step of its own: it
+            // counts against the step budget, and a fault keeps the elements
+            // already done, with RSI, RDI and RCX at the element that faulted.
+            // A repeated CMPS or SCAS that faults gets back the flags it began
+            // with. A zero count touches nothing.
             if !(insn.rep && cpu.gpr[RCX] == 0) {
-                let value = if insn.op == Op::Movs {
-                    read_rm(cpu, memory, insn)?
-                } else {
-                    cpu.gpr[RAX] & mask(size)
+                // The source [RSI] may carry FS or GS; [RDI] takes no
+                // override. Every access precedes every register write.
+                let destination = cpu.gpr[RDI];
+                let began = match cpu.repeat_flags {
+                    Some((rip, flags)) if rip == insn.rip => flags,
+                    _ => cpu.flags,
                 };
-                write_mem(memory, cpu.gpr[RDI], size, value)?;
+                match insn.op {
+                    Op::Movs => {
+                        let value = read_rm(cpu, memory, insn)?;
+                        write_mem(memory, destination, size, value)?;
+                    }
+                    Op::Stos => write_mem(memory, destination, size, cpu.gpr[RAX] & mask(size))?,
+                    Op::Lods => {
+                        let value = read_rm(cpu, memory, insn)?;
+                        write_reg(cpu, accumulator(RAX), size, value);
+                    }
+                    // SCAS compares the accumulator with [RDI] and CMPS
+                    // compares [RSI] with [RDI], each as CMP would.
+                    _ => {
+                        let source = if insn.op == Op::Scas {
+                            Ok(cpu.gpr[RAX] & mask(size))
+                        } else {
+                            read_rm(cpu, memory, insn)
+                        };
+                        match source.and_then(|a| Ok((a, read_mem(memory, destination, size)?))) {
+                            Ok((a, b)) => cpu.flags = sub(a, b, false, size).1,
+                            // A fault restores the flags the repeat began with;
+                            // the elements already done stay done.
+                            Err(fault) => {
+                                if insn.rep {
+                                    cpu.flags = began;
+                                    cpu.repeat_flags = None;
+                                }
+                                return Err(fault);
+                            }
+                        }
+                    }
+                }
                 let step = if cpu.df {
                     u64::from(size).wrapping_neg()
                 } else {
                     u64::from(size)
                 };
-                if insn.op == Op::Movs {
+                if matches!(insn.op, Op::Movs | Op::Lods | Op::Cmps) {
                     cpu.gpr[RSI] = cpu.gpr[RSI].wrapping_add(step);
                 }
-                cpu.gpr[RDI] = cpu.gpr[RDI].wrapping_add(step);
+                if insn.op != Op::Lods {
+                    cpu.gpr[RDI] = cpu.gpr[RDI].wrapping_add(step);
+                }
                 if insn.rep {
                     cpu.gpr[RCX] -= 1;
-                    if cpu.gpr[RCX] != 0 {
+                    // REPE stops once an element clears ZF and REPNE once one
+                    // sets it (Intel SDM Vol. 2B, "REP/REPE/REPZ/REPNE/REPNZ").
+                    let stopped =
+                        matches!(insn.op, Op::Scas | Op::Cmps) && cpu.flags.zf == insn.repne;
+                    if cpu.gpr[RCX] != 0 && !stopped {
                         next = insn.rip;
+                    }
+                    if matches!(insn.op, Op::Scas | Op::Cmps) {
+                        cpu.repeat_flags = (next == insn.rip).then_some((insn.rip, began));
                     }
                 }
             }
@@ -802,6 +1197,57 @@ pub fn execute(
     }
     cpu.rip = next;
     Ok(None)
+}
+
+/// CMPXCHG8B, and CMPXCHG16B under REX.W (Intel SDM Vol. 2A,
+/// CMPXCHG8B/CMPXCHG16B). The memory operand holds two halves of the operand
+/// size. It is compared with rDX:rAX and replaced by rCX:rBX when they match;
+/// otherwise its halves are loaded into rDX:rAX, which a 32-bit write
+/// zero-extends. ZF says whether they matched and no other flag changes.
+fn compare_exchange_pair(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<(), ExitReason> {
+    // The form is memory-only, so the decoder never supplies a register.
+    let operand = insn.memory().ok_or(ExitReason::IllegalInstruction(0))?;
+    let at = address(cpu, &operand);
+    let half = usize::from(insn.size);
+    let width = 2 * half;
+    if width == 16 && !at.is_multiple_of(16) {
+        return Err(ExitReason::GeneralProtection);
+    }
+    if !canonical_access(at, 2 * insn.size) {
+        return Err(ExitReason::GeneralProtection);
+    }
+    let mut old = [0; 16];
+    memory
+        .read_bytes(at, &mut old[..width])
+        .map_err(ExitReason::MemoryFault)?;
+    let part = |bytes: &[u8]| {
+        let mut value = [0; 8];
+        value[..half].copy_from_slice(bytes);
+        u64::from_le_bytes(value)
+    };
+    let (low, high) = (part(&old[..half]), part(&old[half..width]));
+    let reg = |index: usize| cpu.gpr[index] & mask(insn.size);
+    let matched = (low, high) == (reg(RAX), reg(RDX));
+    // As for CMPXCHG, the destination is written whether or not the values
+    // match, so a mismatch on memory that cannot be written still faults.
+    let mut new = old;
+    if matched {
+        new[..half].copy_from_slice(&reg(RBX).to_le_bytes()[..half]);
+        new[half..width].copy_from_slice(&reg(RCX).to_le_bytes()[..half]);
+    }
+    memory
+        .write_bytes(at, &new[..width])
+        .map_err(ExitReason::MemoryFault)?;
+    if !matched {
+        write_reg(cpu, accumulator(RAX), insn.size, low);
+        write_reg(cpu, accumulator(RDX), insn.size, high);
+    }
+    cpu.flags.zf = matched;
+    Ok(())
 }
 
 fn accumulator(index: usize) -> RegOperand {

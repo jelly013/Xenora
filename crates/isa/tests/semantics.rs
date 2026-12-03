@@ -6,8 +6,11 @@ use xenora_isa::semantics::{
     Signedness, Wave,
 };
 use xenora_isa::{
-    CompareRelation, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op,
+    CompareRelation, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
+    ScalarImmediateOp, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
+    VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp,
+    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
+    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorTernaryVop3Op, VectorUnaryVop3Op,
 };
 
 #[test]
@@ -74,8 +77,16 @@ fn scalar_compare_dispatch_selects_exactly_the_registry_sopc_forms() {
         assert_eq!(row.name.to_ascii_lowercase(), op.mnemonic());
         assert_eq!(row.relation, Some(op.relation()));
     }
+    for op in ScalarBitTestOp::ALL {
+        let row = op.semantics();
+        assert_eq!(row.family, EncodingFamily::Sopc);
+        assert_eq!(row.name.to_ascii_lowercase(), op.mnemonic());
+        assert_eq!(row.relation, None);
+    }
     dispatch_selects_exactly(EncodingFamily::Sopc, |word| {
-        ScalarCompareOp::from_word(word).map(|op| op.semantics().name)
+        ScalarCompareOp::from_word(word)
+            .map(|op| op.semantics().name)
+            .or_else(|| ScalarBitTestOp::from_word(word).map(|op| op.semantics().name))
     });
 }
 
@@ -195,6 +206,10 @@ fn vector_compare_dispatch_selects_exactly_the_registry_vopc_forms() {
                 Wave::Wave32
             )
         );
+        if row.signedness == Signedness::Float {
+            check_binary32_compare(op);
+            continue;
+        }
         // The per-lane test is the declared relation over the declared
         // signedness, with SRC0 on the left.
         let operands = match row.width {
@@ -226,6 +241,7 @@ fn vector_compare_dispatch_selects_exactly_the_registry_vopc_forms() {
                     CompareRelation::GreaterOrEqual => ordering.is_ge(),
                     CompareRelation::False => false,
                     CompareRelation::True => true,
+                    relation => panic!("{}: float relation {relation:?}", row.name),
                 };
                 assert_eq!(
                     op.test_bits(src0, src1),
@@ -236,7 +252,7 @@ fn vector_compare_dispatch_selects_exactly_the_registry_vopc_forms() {
             }
         }
     }
-    // v_cmpx and the float compares must not be dispatched.
+    // v_cmpx, V_CMP_CLASS and the other float widths must not be dispatched.
     dispatch_selects_exactly(EncodingFamily::Vopc, |word| {
         VectorCompareOp::from_word(word).map(|op| op.semantics().name)
     });
@@ -267,15 +283,38 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
         let mut variants = VectorCompareVop3Op::ALL
             .into_iter()
             .filter(|op| op.base() == base_op);
-        if base.width != 32 {
+        let mut pair_variants = VectorCompareVop3PairOp::ALL
+            .into_iter()
+            .filter(|op| op.base() == base_op);
+        // The implemented VOP3A compare batches are the ordered binary32
+        // opcodes 1-14 (#976/#1862), signed 16-bit opcodes 137-142 (#1868),
+        // unsigned 16-bit opcodes 169-174 (#1872), the 32-bit integer ranges
+        // 128-135/192-199, the 64-bit ranges 160-167/224-231 (#1889/#1893),
+        // and the binary32 constants 0/15 (#1895).
+        let pair = matches!(base.opcode, 160..=167 | 224..=231);
+        if !matches!(
+            base.opcode,
+            0..=15 | 128..=135 | 137..=142 | 160..=167 | 169..=174 | 192..=199 | 224..=231
+        ) {
             assert_eq!(variants.next(), None, "{}", base.name);
+            assert_eq!(pair_variants.next(), None, "{}", base.name);
             continue;
         }
-        let op = variants
-            .next()
-            .expect("32-bit VOPC form must have a VOP3A encoding");
-        assert_eq!(variants.next(), None);
-        let row = op.semantics();
+        let (row, assembly) = if pair {
+            assert_eq!(variants.next(), None, "{}", base.name);
+            let op = pair_variants
+                .next()
+                .expect("64-bit VOPC form must have a VOP3A pair encoding");
+            assert_eq!(pair_variants.next(), None);
+            (op.semantics(), op.assembly_name())
+        } else {
+            assert_eq!(pair_variants.next(), None, "{}", base.name);
+            let op = variants
+                .next()
+                .expect("VOPC form must have a VOP3A encoding");
+            assert_eq!(variants.next(), None);
+            (op.semantics(), op.assembly_name())
+        };
         assert_eq!((row.name, row.family), (base.name, EncodingFamily::Vop3));
         assert_eq!(row.operation, base.operation);
         assert_eq!(row.signedness, base.signedness);
@@ -283,17 +322,68 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
         assert_eq!(row.scc, SccEffect::Unchanged);
         assert_eq!(row.exec, MaskEffect::Unchanged);
         assert_eq!(row.wave, Wave::Wave32);
-        assert_eq!(row.width, 32);
+        assert_eq!(row.width, base.width);
         assert_eq!(row.vcc, MaskEffect::SdstLaneMask);
-        assert_eq!(row.operands, OperandRule::Vop3CmpVgpr2);
-        assert_eq!(op.assembly_name(), format!("{}_e64", base_op.mnemonic()));
+        assert_eq!(
+            row.operands,
+            if pair {
+                OperandRule::Vop3CmpPair
+            } else {
+                OperandRule::Vop3CmpVgpr2
+            }
+        );
+        assert_eq!(assembly, format!("{}_e64", base_op.mnemonic()));
+    }
+    for op in VectorBinaryVop3Op::ALL {
+        let row = op.semantics();
+        assert_eq!(row.family, EncodingFamily::Vop3);
+        assert_eq!(row.name.to_ascii_lowercase(), op.assembly_name());
+        assert_eq!(row.operands, OperandRule::Vop3Int2Vgpr);
+        assert_eq!(row.scc, SccEffect::Unchanged);
+        assert_eq!(row.vcc, MaskEffect::Unchanged);
+        assert_eq!(row.exec, MaskEffect::Unchanged);
     }
     dispatch_selects_exactly(EncodingFamily::Vop3, |word| {
         let alu = VectorAluVop3Op::from_word(word);
+        let binary = VectorBinaryVop3Op::from_word(word);
+        let cndmask = VectorCndmaskVop3Op::from_word(word);
         let compare = VectorCompareVop3Op::from_word(word);
-        assert!(alu.is_none() || compare.is_none(), "{word:#x}");
+        let pair_compare = VectorCompareVop3PairOp::from_word(word);
+        let float = VectorFloatAluVop3Op::from_word(word);
+        let ternary = VectorTernaryVop3Op::from_word(word);
+        let unary = VectorUnaryVop3Op::from_word(word);
+        let integer_ternary = VectorIntegerTernaryVop3Op::from_word(word);
+        let f16 = VectorF16Vop3Op::from_word(word);
+        let f16_ternary = VectorF16TernaryVop3Op::from_word(word);
+        let ldexp_f16 = VectorLdexpF16Vop3Op::from_word(word);
+        let pack_f16 = VectorPackF16Vop3Op::from_word(word);
+        let selected = usize::from(alu.is_some())
+            + usize::from(binary.is_some())
+            + usize::from(cndmask.is_some())
+            + usize::from(compare.is_some())
+            + usize::from(pair_compare.is_some())
+            + usize::from(float.is_some())
+            + usize::from(ternary.is_some())
+            + usize::from(unary.is_some())
+            + usize::from(integer_ternary.is_some())
+            + usize::from(f16.is_some())
+            + usize::from(f16_ternary.is_some())
+            + usize::from(ldexp_f16.is_some())
+            + usize::from(pack_f16.is_some());
+        assert!(selected <= 1, "{word:#x}");
         alu.map(|op| op.semantics().name)
+            .or_else(|| binary.map(|op| op.semantics().name))
+            .or_else(|| cndmask.map(|op| op.semantics().name))
             .or_else(|| compare.map(|op| op.semantics().name))
+            .or_else(|| pair_compare.map(|op| op.semantics().name))
+            .or_else(|| float.map(|op| op.semantics().name))
+            .or_else(|| ternary.map(|op| op.semantics().name))
+            .or_else(|| unary.map(|op| op.semantics().name))
+            .or_else(|| integer_ternary.map(|op| op.semantics().name))
+            .or_else(|| f16.map(|op| op.semantics().name))
+            .or_else(|| f16_ternary.map(|op| op.semantics().name))
+            .or_else(|| ldexp_f16.map(|op| op.semantics().name))
+            .or_else(|| pack_f16.map(|op| op.semantics().name))
     });
     // No first word of the other 64-bit families (VOP3B shares VOP3's
     // encoding bits) selects a variant.
@@ -308,10 +398,80 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
             meta.name
         );
         assert_eq!(
+            VectorCndmaskVop3Op::from_word(meta.bits as u32),
+            None,
+            "{}",
+            meta.name
+        );
+        assert_eq!(
             VectorCompareVop3Op::from_word(meta.bits as u32),
             None,
             "{}",
             meta.name
         );
+        assert_eq!(
+            VectorCompareVop3PairOp::from_word(meta.bits as u32),
+            None,
+            "{}",
+            meta.name
+        );
+    }
+}
+
+/// VOPC binary32 compares (#786): the per-lane test against IEEE 754 order on
+/// NaNs (quiet, signalling, either sign), both zeros, both infinities,
+/// subnormals and ordinary values; guide 12.9 Table 61, pages 152-153.
+fn check_binary32_compare(op: VectorCompareOp) {
+    use std::cmp::Ordering;
+    const VALUES: [u32; 14] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0000,
+        0xffc0_0001,
+        0x7f80_0001,
+        0xffbf_ffff,
+        0x0000_0001,
+        0x8000_0001,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0x3f80_0001,
+    ];
+    let row = op.semantics();
+    assert_eq!(row.operands, OperandRule::VopcVccF32, "{}", row.name);
+    assert_eq!(row.width, 32);
+    assert!(!op.signed());
+    for a in VALUES {
+        for b in VALUES {
+            let order = f32::from_bits(a).partial_cmp(&f32::from_bits(b));
+            let unordered = order.is_none();
+            let is = |o: Ordering| order == Some(o);
+            let (lt, eq, gt) = (
+                is(Ordering::Less),
+                is(Ordering::Equal),
+                is(Ordering::Greater),
+            );
+            let expected = match op.relation() {
+                CompareRelation::False => false,
+                CompareRelation::Less => lt,
+                CompareRelation::Equal => eq,
+                CompareRelation::LessOrEqual => lt || eq,
+                CompareRelation::Greater => gt,
+                CompareRelation::NotEqual => lt || gt,
+                CompareRelation::GreaterOrEqual => gt || eq,
+                CompareRelation::Ordered => !unordered,
+                CompareRelation::Unordered => unordered,
+                CompareRelation::NotGreaterOrEqual => !(gt || eq),
+                CompareRelation::NotLessOrGreater => !(lt || gt),
+                CompareRelation::NotGreater => !gt,
+                CompareRelation::NotLessOrEqual => !(lt || eq),
+                CompareRelation::NotEqualOrUnordered => !eq,
+                CompareRelation::NotLess => !lt,
+                CompareRelation::True => true,
+            };
+            assert_eq!(op.test(a, b), expected, "{} {a:#x} {b:#x}", row.name);
+        }
     }
 }

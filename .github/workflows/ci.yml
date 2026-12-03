@@ -52,19 +52,27 @@ jobs:
           python3 crates/isa/generate_semantics.py --check
           python3 scripts/audit/semantic_coverage.py --check
           python3 scripts/audit/status.py --check
+          python3 scripts/audit/runtime_inventory.py --check
           # The generated status check must not depend on the host locale encoding.
           LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0 python3 scripts/audit/status.py --check
-          for fixture in x2 x3 x4; do
-            python3 "experiments/x1/fixtures/$fixture.py" --check || exit 1
+          for fixture in x2 x3 x4 x5 x6; do
+            python3 "fixtures/pe/x1-legacy/$fixture.py" --check || exit 1
           done
       - name: Test agent task queue
         run: |
           PYTHONPATH=scripts python3 -m unittest discover -s tests/agent_queue
-          sh -n scripts/agent-queue.sh scripts/agent-sync.sh
+          sh -n scripts/agent-queue.sh
+          sh -n scripts/agent-sync.sh
       - name: Test pull request template check
         run: PYTHONPATH=scripts python3 -m unittest discover -s tests/pr_template
       - name: Test native audit JSON decoding
         run: python3 -m unittest discover -s tests/audit
+      - name: Test QA and release tooling
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python3 -m unittest discover -s tests/qa
+          python3 -m unittest discover -s tests/release
       - name: Test semantic registry generator and coverage report
         run: |
           python3 -m unittest discover -s tests/semantics_generator
@@ -75,12 +83,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo fmt --manifest-path experiments/x1/Cargo.toml -- --check
-          cargo clippy --locked --manifest-path experiments/x1/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Run CPU tests and dependency checks
         run: |
           cargo test --locked --workspace
-          cargo test --locked --manifest-path experiments/x1/Cargo.toml
           scripts/audit/dependencies.sh
           LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0 scripts/audit/claims.sh
       - name: Inspect native CLI
@@ -90,6 +95,35 @@ jobs:
           file "$binary"
           test "$(lipo -archs "$binary")" = arm64
           otool -L "$binary"
+
+  rdna-fixtures:
+    name: Verify RDNA fixtures on ARM64
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install and inspect native LLVM
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(sysctl -n sysctl.proc_translated)" = 0
+          brew install llvm
+          llvm_bin="$(brew --prefix llvm)/bin"
+          for tool in llvm-mc llvm-objcopy; do
+            file -L "$llvm_bin/$tool"
+            test "$(lipo -archs "$llvm_bin/$tool")" = arm64
+            otool -L "$llvm_bin/$tool"
+          done
+          "$llvm_bin/llvm-mc" --version
+          printf 'LLVM_BIN=%s\n' "$llvm_bin" >> "$GITHUB_ENV"
+      - name: Check checked-in fixture bytes
+        run: |
+          scripts/assemble-fixture.sh --check
+          python3 crates/loader/tests/x86/assemble.py --check
 
   native-app:
     name: Native app build and smoke
@@ -117,6 +151,6 @@ jobs:
           swift --version
       # Builds the locked C ABI library and the Swift app together, checks the
       # executable is arm64-only and links only system libraries, and runs
-      # `--smoke`. This is an app build and smoke result, not GPU verification.
-      - name: Build Xenora.app and run its smoke check
-        run: scripts/build-app.sh
+      # the Swift test target and GPU-free app smoke checks.
+      - name: Build and test Xenora.app
+        run: scripts/build-app.sh --test

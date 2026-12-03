@@ -4,6 +4,7 @@
 //! The caller supplies monotonic time, allowing deterministic dispatch in tests.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -62,6 +63,12 @@ struct Pending<T, E> {
     work: Work<T, E>,
     callback: Callback<T, E>,
     cancellation: Option<CancellationToken>,
+}
+
+impl<T, E> Pending<T, E> {
+    fn is_expired(&self, now: Duration) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
 }
 
 struct Completion<T, E> {
@@ -182,18 +189,23 @@ impl<T, E> TaskQueue<T, E> {
     }
 
     /// Run one queued operation. An expired operation completes without running.
+    /// Unwinding work completes as `WorkerPanicked`, like background work.
     pub fn dispatch_work(&mut self, now: Duration) -> bool {
-        self.advance_time(now);
+        self.observe_worker_deadline(now);
         if self.worker.is_some() {
             return false;
         }
         let Some(task) = self.pending.pop_front() else {
             return false;
         };
-        let result = if task.deadline.is_some_and(|deadline| now >= deadline) {
+        let result = if task.is_expired(now) {
             TaskResult::TimedOut
         } else {
-            TaskResult::Finished((task.work)())
+            // The operation is consumed and won't be retried after a panic.
+            match catch_unwind(AssertUnwindSafe(task.work)) {
+                Ok(result) => TaskResult::Finished(result),
+                Err(_) => TaskResult::WorkerPanicked,
+            }
         };
         self.completions.push_back(Completion {
             id: task.id,
@@ -213,16 +225,35 @@ impl<T, E> TaskQueue<T, E> {
         true
     }
 
-    /// Advance the queue's clock and request cooperative exit from expired work.
-    /// A completion already available when the clock is sampled keeps its result.
+    /// Record deadlines at `now` without dispatching work or invoking callbacks.
+    /// Expired queued operations enter the completion port in submission order.
+    /// Results already available when the clock is sampled are preserved.
+    /// Active work keeps its slot until exit, with a cooperative exit request when supported.
     pub fn advance_time(&mut self, now: Duration) {
+        self.observe_worker_deadline(now);
+        for _ in 0..self.pending.len() {
+            let task = self.pending.pop_front().expect("unexamined pending task");
+            if task.is_expired(now) {
+                self.completions.push_back(Completion {
+                    id: task.id,
+                    result: TaskResult::TimedOut,
+                    callback: task.callback,
+                });
+            } else {
+                self.pending.push_back(task);
+            }
+        }
+    }
+
+    fn observe_worker_deadline(&mut self, now: Duration) {
+        // Work already finished when sampled keeps the outcome collected here.
         self.collect_worker();
         if let Some(worker) = &mut self.worker
             && worker.deadline.is_some_and(|deadline| now >= deadline)
             && worker
                 .cancellation
                 .as_ref()
-                .is_some_and(CancellationToken::request)
+                .is_none_or(CancellationToken::request)
         {
             worker.timed_out = true;
         }
@@ -260,14 +291,14 @@ impl<T, E> TaskQueue<T, E> {
 impl<T: Send + 'static, E: Send + 'static> TaskQueue<T, E> {
     /// Start one background operation. At most one worker runs per queue.
     pub fn dispatch_background(&mut self, now: Duration) -> std::io::Result<bool> {
-        self.advance_time(now);
+        self.observe_worker_deadline(now);
         if self.worker.is_some() {
             return Ok(false);
         }
         let Some(task) = self.pending.front() else {
             return Ok(false);
         };
-        if task.deadline.is_some_and(|deadline| now >= deadline) {
+        if task.is_expired(now) {
             return Ok(self.dispatch_work(now));
         }
         let (send, receive) = std::sync::mpsc::channel::<Work<T, E>>();
@@ -396,6 +427,212 @@ fn background_worker_preserves_capacity_and_manual_completion() {
         results.try_recv().unwrap(),
         (id, TaskResult::Finished(Ok(17)))
     );
+    assert!(!queue.dispatch_completion());
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_deadline_applies_to_a_plain_worker_until_it_exits() {
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
+    let mut queue = TaskQueue::<u32, u32>::new(1);
+    let (release, gate) = channel();
+    let (completed, results) = channel();
+    let deadline = Duration::from_millis(5);
+    let id = queue
+        .submit(
+            Some(deadline),
+            move || {
+                gate.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(17)
+            },
+            move |id, result| completed.send((id, result)).unwrap(),
+        )
+        .unwrap();
+    assert!(queue.dispatch_background(Duration::ZERO).unwrap());
+    queue.advance_time(deadline);
+    assert!(!queue.dispatch_completion());
+    assert_eq!(
+        queue.submit(None, || Ok(0), |_, _| {}),
+        Err(SubmitError::Full)
+    );
+
+    release.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while !queue.dispatch_completion() {
+        assert!(Instant::now() < until, "worker did not complete");
+        std::thread::yield_now();
+    }
+    assert_eq!(results.try_recv().unwrap(), (id, TaskResult::TimedOut));
+    assert!(!queue.dispatch_completion());
+    assert!(queue.submit(None, || Ok(0), |_, _| {}).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn clock_sample_completes_expired_pending_work_while_the_worker_is_busy() {
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
+    let mut queue = TaskQueue::<u32, u32>::new(5);
+    let (release, gate) = channel();
+    let (completed, results) = channel();
+    let callback = || {
+        let completed = completed.clone();
+        move |id, result| completed.send((id, result)).unwrap()
+    };
+    let worker = queue
+        .submit(
+            None,
+            move || {
+                gate.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(11)
+            },
+            callback(),
+        )
+        .unwrap();
+    assert!(queue.dispatch_background(Duration::ZERO).unwrap());
+    let deadline = Duration::from_millis(10);
+    let first = queue.submit(None, || Ok(22), callback()).unwrap();
+    let expired_first = queue
+        .submit(Some(deadline), || panic!("expired work ran"), callback())
+        .unwrap();
+    let second = queue
+        .submit(
+            Some(deadline + Duration::from_millis(1)),
+            || Ok(33),
+            callback(),
+        )
+        .unwrap();
+    let expired_second = queue
+        .submit(
+            Some(deadline - Duration::from_millis(1)),
+            || panic!("expired work ran"),
+            callback(),
+        )
+        .unwrap();
+
+    queue.advance_time(deadline - Duration::from_millis(2));
+    assert!(!queue.dispatch_completion());
+    queue.advance_time(deadline);
+    queue.advance_time(deadline);
+    assert_eq!(
+        queue.submit(None, || Ok(44), callback()),
+        Err(SubmitError::Full)
+    );
+    assert!(!queue.cancel(expired_first));
+    for expired in [expired_first, expired_second] {
+        assert!(queue.dispatch_completion());
+        assert_eq!(results.try_recv().unwrap(), (expired, TaskResult::TimedOut));
+    }
+    assert!(!queue.dispatch_completion());
+    assert!(!queue.dispatch_work(deadline));
+
+    release.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while !queue.dispatch_completion() {
+        assert!(Instant::now() < until, "worker did not complete");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        results.try_recv().unwrap(),
+        (worker, TaskResult::Finished(Ok(11)))
+    );
+    for (id, value) in [(first, 22), (second, 33)] {
+        assert!(queue.dispatch_work(deadline));
+        assert!(queue.dispatch_completion());
+        assert_eq!(
+            results.try_recv().unwrap(),
+            (id, TaskResult::Finished(Ok(value)))
+        );
+    }
+    assert!(!queue.dispatch_work(deadline));
+    assert!(!queue.dispatch_completion());
+}
+
+#[cfg(test)]
+#[test]
+fn either_work_port_retires_only_one_expired_task_per_dispatch() {
+    use std::sync::mpsc::channel;
+
+    let deadline = Duration::from_millis(5);
+    for background in [false, true] {
+        let mut queue = TaskQueue::<u32, u32>::new(2);
+        let (completed, results) = channel();
+        let ids: [_; 2] = std::array::from_fn(|_| {
+            let completed = completed.clone();
+            queue
+                .submit(
+                    Some(deadline),
+                    || panic!("expired work ran"),
+                    move |id, result| completed.send((id, result)).unwrap(),
+                )
+                .unwrap()
+        });
+        for id in ids {
+            let dispatched = if background {
+                queue.dispatch_background(deadline).unwrap()
+            } else {
+                queue.dispatch_work(deadline)
+            };
+            assert!(dispatched);
+            assert!(queue.dispatch_completion());
+            assert_eq!(results.try_recv().unwrap(), (id, TaskResult::TimedOut));
+            assert!(!queue.dispatch_completion());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn synchronous_work_panic_keeps_its_completion_slot_and_order() {
+    use std::sync::mpsc::channel;
+
+    let mut queue = TaskQueue::<u32, u32>::new(2);
+    let (sender, receiver) = channel();
+    let callback = || {
+        let sender = sender.clone();
+        move |id, result| sender.send((id, result)).unwrap()
+    };
+    let panicked = queue
+        .submit(None, || panic!("work failed"), callback())
+        .unwrap();
+    let succeeded = queue.submit(None, || Ok(7), callback()).unwrap();
+    assert!(queue.dispatch_work(Duration::ZERO));
+    assert!(queue.dispatch_work(Duration::ZERO));
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        queue.submit(None, || Ok(0), callback()),
+        Err(SubmitError::Full)
+    );
+
+    assert!(queue.dispatch_completion());
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        (panicked, TaskResult::WorkerPanicked)
+    );
+    let next = queue.submit(None, || Ok(8), callback()).unwrap();
+    assert!(queue.dispatch_work(Duration::ZERO));
+    for (id, value) in [(succeeded, 7), (next, 8)] {
+        assert!(queue.dispatch_completion());
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            (id, TaskResult::Finished(Ok(value)))
+        );
+    }
+    assert!(!queue.dispatch_completion());
+}
+
+#[cfg(test)]
+#[test]
+fn completion_callback_panics_still_unwind_on_the_callers_thread() {
+    let mut queue = TaskQueue::<u32, u32>::new(1);
+    queue
+        .submit(None, || Ok(7), |_, _| panic!("callback failed"))
+        .unwrap();
+    assert!(queue.dispatch_work(Duration::ZERO));
+    assert!(catch_unwind(AssertUnwindSafe(|| queue.dispatch_completion())).is_err());
     assert!(!queue.dispatch_completion());
 }
 

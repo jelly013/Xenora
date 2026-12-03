@@ -1,71 +1,18 @@
-# Synthetic PE32+ import fixtures
+# Synthetic PE32+ fixtures
 
-Run `tests/compat_fixtures/build.sh` on ARM64 macOS with native LLVM and LLD.
-The script writes two x86-64 guest executables and their import listings under
-`artifacts/compat-fixtures/`. Both variants come from the original C source
-and are linked without the C runtime. The generated import library supplies
-linker metadata for a synthetic DLL.
+This directory holds the original source and native build scripts used by the
+production loader, CLI and Metal integration tests. Every script requires
+native ARM64 tools; no built executable is committed.
 
-## Expected runtime behavior
-
-The synthetic guest service resolver binds these imports from `XENORA-TEST.dll`.
-
-- `xenora_transform` receives a writable guest range of three unsigned
-  32-bit words. It doubles each word and returns the number written.
-  The input `[2, 5, 11]` must become `[4, 10, 22]`.
-- `xenora_report` reads three unsigned 32-bit words and returns their sum.
-  The expected guest exit status is 36. Exit status 91 indicates that the
-  transform did not return the expected word count.
-- The second executable imports `xenora_missing` in place of
-  `xenora_report`. The resolver must reject it before entering the guest.
-
-The build script checks import metadata using LLVM. Run
-`tests/compat_fixtures/verify.sh` to build both images, execute the positive
-guest, compare the service trace and exit value, and check pre-entry rejection
-of the unresolved symbol. Relocation and thread-local storage initialization
-are outside this fixture's scope.
-
-## Guest compute acceptance
-
-Run `tests/compat_fixtures/verify-compute.sh` on native Apple Silicon with
-LLVM and Metal. It builds the original `compute_guest.c` and exercises the
-named-import runner with the Metal feature. The positive guest submits a
-three-word resource and reports the Metal readback twice in separate runs.
-The gate checks the guest's returned sum and the Metal validation banners.
-The negative variants cover the command, handle, binding, count, unmapped
-buffer and stale one-shot handle.
-
-## Persistent resources and translated drawing
-
-Run `tests/compat_fixtures/verify-resources.sh` on native Apple Silicon
-with LLVM, Python and Metal. It builds the source-compiled
-`resource_guest.c` PE32+ variants, runs each positive fixture twice and
-checks the exact native readback, guest memory report and guest exit status.
-Each run has a 15-second timeout. Metal API and shader validation must be
-enabled.
-
-- Compute submits a three-word view after a guard word. It updates the live
-  buffer before completion, dispatches again, and queues work that completes
-  from the old snapshot after release and slot reuse.
-- Draw submits an original full-coverage triangle to the translated
-  vertex and pixel stages in a 4×3 viewport. The guest directly loads and
-  compares all 12 pixel words for each of the constant and interpolated
-  draws. The verification script separately derives the interpolated
-  values at the pixel centers. A control changes the guest's expected
-  interior pixel and checks that the guest returns 93 even though the same
-  native draw bytes are returned.
-- BC1 selects the base or smaller mip from the second array layer of a
-  pitched upload and reads the native texture through an authored Metal
-  kernel. The smaller mip checks that the guest guard word after the
-  output is preserved.
-- Invalid and stale handles, bounds, offset overflow, a read-only output,
-  an occupied or empty submission slot, malformed draw input and
-  malformed or read-only texture operations fail before Metal execution.
-  The abandoned submission returns 73 without executing the queued work.
-
-The runner prints the guest's exit value and returns a nonzero host status
-for load or interpreter faults. The gate compares both outcomes. These
-fixtures exercise synthetic commands and local Apple Silicon readback.
+The earlier X7 named-import, X8 compute and X9 resource prototype guests and
+their three dedicated verify scripts were removed with the standalone
+`experiments/x1` workspace. Their historical results and production coverage
+are recorded in [X1 retirement](../../docs/testing/x1-retirement.md). Current
+named-import coverage is in `crates/loader/tests/module_binding.rs` and
+`crates/cli/tests/run_program.rs`; compute and persistent resource coverage is
+in `crates/metal/tests/native_compute.rs`,
+`crates/loader/tests/shared_resource_lifecycle.rs`,
+`crates/loader/tests/guest_textured_path.rs` and `crates/ffi/tests/resources.rs`.
 
 ## Module programs
 
@@ -82,6 +29,18 @@ a class and uses the Windows headers' `MODULEINFO` and the `psapi.dll` export.
 `MODULES_PIN` pins a module, and one build imports from API sets and KernelBase.
 `cargo test -p xenora-loader --test modules` runs the script and the programs, and
 fails when the compiler is missing. No executable is committed.
+
+## Streaming archive program
+
+`stream_archive.c` is an original freestanding C program with no external
+archive input. It writes and rereads 1,600,500 compressed payload bytes and
+the archive header through explicit-offset overlapped file operations,
+checks that the completion queue is drained, and
+decompresses four disjoint 512 KiB chunks into a paging-backed shared mapping
+on four guest threads before checking independent FNV-1a checksums.
+`build-stream-archive.sh <output directory>` builds it with native ARM64
+clang/LLD. `cargo test -p xenora-loader --test guest_stream_archive` builds and
+runs it at scheduler quanta 1 and 64. No executable is committed.
 
 ## Process startup programs
 
@@ -126,7 +85,7 @@ Compiler configuration:
 
 | Step | Command |
 | --- | --- |
-| Compile and link | `x86_64-w64-mingw32-g++ -O<level> -fno-rtti -fno-exceptions -fno-threadsafe-statics -o <name>.exe guest_cpp.cpp` |
+| Compile and link | `x86_64-w64-mingw32-g++ -O<level> -fno-rtti -fno-exceptions -o <name>.exe guest_cpp.cpp` |
 
 It is built at `-O0`, `-O1`, `-O2` and `-Os`, and once more as a control that
 imports a service no Xenora service provides, so the loader must refuse the
@@ -146,6 +105,24 @@ otherwise to the `x86_64-w64-mingw32-g++` on `PATH`. As with the other
 mingw-built fixtures, the script requires the compiler driver, the compiler
 proper, the assembler and the linker, and every library they load that is a
 file on disk, to be ARM64, and checks each with `file` and `lipo -archs`.
+
+## A C++ guard-variable program
+
+`cxx_guard.cpp` is an original no-CRT C++ program for the Itanium C++ ABI
+guard services (#934). A function-local static with a noinline initializer
+makes the compiler emit `__cxa_guard_acquire` and `__cxa_guard_release`; the
+program also calls all three guard services directly with its own aligned
+guards. It checks that release sets the ABI's initialized byte, abort clears
+ownership, a second acquire reports completion, and null, unaligned and
+unmapped guards return -1. It reports the observed values in a `.gate` section
+and exits with zero when every check passes.
+
+`build-cxx-guard.sh [output directory]` builds four optimization levels from
+that one source, plus controls for recursive acquisition and for release and
+abort by a non-owner. `cargo test -p xenora-loader --test guest_cxx_guard_abi`
+builds the fixtures and runs them through the loader, the standard services and
+the DBT. The test fails, and does not skip, when the native ARM64 clang++ or
+LLD is missing. No executable is committed.
 
 ## A C++ program that throws
 
@@ -313,6 +290,31 @@ the standard, legacy and secure forms, the guards before and after the
 buffer included. It is built at `-O0` and `-O2`, and once at `-O1` with
 `CRT_SPRINTF_BREAK`, which expects a wrong length on purpose as a control.
 `crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+
+## The encoding conversions
+
+`tests/compat_fixtures/crt_codepages.c` (package 7 of #459) is a hosted C
+program that converts between bytes and wide characters with
+`MultiByteToWideChar` and `WideCharToMultiByte` in UTF-8 and in
+Windows-1252, queries the pages with `GetACP`, `GetOEMCP`,
+`IsValidCodePage` and `GetCPInfo`, and checks the documented error codes
+of the strict and small-buffer failures. Built by `build-crt-codepages.sh`
+with mingw-w64, the calls are imports of `kernel32.dll`. It is built at
+`-O0` and `-O2`, and once at `-O1` with `CRT_CODEPAGES_BREAK`, which
+expects a wrong count on purpose as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+
+## The locale identity
+
+`tests/compat_fixtures/crt_locale.c` (package 7 of #459) is a hosted C
+program that asks the runtime for its one locale with the LCID, LANGID and
+locale-name getters and for the en-US strings of `GetLocaleInfo` in its
+three forms, checking the documented failures for other locales, unknown
+types and small buffers. Built by `build-crt-locale.sh` with mingw-w64,
+the calls are imports of `kernel32.dll`. It is built at `-O0` and `-O2`,
+and once at `-O1` with `CRT_LOCALE_BREAK`, which expects a wrong count on
+purpose as a control. `crates/cli/tests/run_program.rs` runs all three
+through `xenora run`.
 Provenance is as for Gate A2: the source and script are Xenora's, and the
 executables are test output that contains mingw-w64 startup code.
 
@@ -332,6 +334,27 @@ count as a control. `crates/cli/tests/run_program.rs` runs all three through
 `xenora run`, and feeds one 1 MiB + 1 byte to check the refusal. Provenance
 is as for Gate A2.
 
+## Formatted input
+
+`tests/compat_fixtures/crt_scanf.c` (#605) is a hosted C program that reads
+formatted input with `sscanf`, `sscanf_s`, `scanf`, `scanf_s`, `fscanf` and
+`fscanf_s`. Built by `build-crt-scanf.sh` with mingw-w64 (UCRT flavour) and
+`-fno-builtin`, the six functions are mingw-w64 wrappers that call the
+imports `__stdio_common_vsscanf` and `__stdio_common_vfscanf` of
+`api-ms-win-crt-stdio-l1-1-0.dll`. The checks cover integers in each base and
+size, widths, strings, characters, scansets, decimal and hexadecimal floating
+point, `%%`, `%n`, suppression, matching and input failures, and the buffer
+sizes of the secure forms. The host pipes a fixed input in CR LF, which the
+program reads with `scanf` and `getchar`; it then writes a file in text mode
+and reads it back with `fscanf` in text and binary mode, checking each
+position with `_ftelli64`. Every expected value follows from the input and
+from ISO C 7.21.6.2 or Microsoft's pages; it exits with the number of the
+first failed check, or 0. It is built at `-O0` and `-O2`, and once at `-O1`
+with `CRT_SCANF_BREAK`, which expects the carriage return of a CR LF pair to
+survive, so check 17 fails, as a control. `crates/cli/tests/run_program.rs`
+runs all three through `xenora run`. Provenance is as for Gate A2. Nothing
+here has been compared with Windows.
+
 ## C runtime file positions
 
 `tests/compat_fixtures/crt_files.c` (#493) is a hosted C program that writes
@@ -344,10 +367,96 @@ with `CRT_FILES_BREAK`, which expects a text position without the carriage
 returns, so check 17 fails, as a control. `crates/cli/tests/run_program.rs`
 runs all three through `xenora run`. Provenance is as for Gate A2.
 
+## Temporary files
+
+`tests/compat_fixtures/crt_tmp.c` (#493, last part) is a hosted C program
+that asks `tmpnam` for names, checks they differ and hold no file, and
+writes and reads a stream `tmpfile` opened. `build-crt-tmp.sh` builds it
+with mingw-w64 (UCRT flavour) at `-O0` and `-O2`, and once at `-O1` with
+`CRT_TMP_BREAK`, whose control check must fail.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+Provenance is as for Gate A2.
+
+## The descriptor layer
+
+`tests/compat_fixtures/crt_fds.c` (#493, third part) is a hosted C program
+that opens files with `_open`, moves through them with `_lseek`, reads and
+writes with `_read` and `_write` in binary and text mode, takes the
+descriptor of a stream with `_fileno` and writes through it so the stream's
+position moves, and checks `_isatty`, `_access` and `_unlink`. Every
+expected value follows from the bytes it writes and the Microsoft pages for
+each function. `build-crt-fds.sh` builds it with mingw-w64 (UCRT flavour)
+at `-O0` and `-O2`, and once at `-O1` with `CRT_FDS_BREAK`, whose control
+check must fail. `crates/cli/tests/run_program.rs` runs all three through
+`xenora run`. Provenance is as for Gate A2.
+
+## The secure open and stream indicators
+
+`tests/compat_fixtures/crt_secure.c` (#493, second part) is a hosted C
+program that opens with `fopen_s`, reads a file to its end so the end-of-file
+indicator is set, and clears it with `clearerr`. Every expected value follows
+from the bytes it writes and the Microsoft pages for `fopen_s`, `feof` and
+`clearerr`; it exits with the number of the first failed check, or 0.
+`build-crt-secure.sh` builds it with mingw-w64 (UCRT flavour) at `-O0` and
+`-O2`, and once at `-O1` with `CRT_SECURE_BREAK`, whose control check must
+fail. `crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+Provenance is as for Gate A2.
+
+## The C clock
+
+`tests/compat_fixtures/crt_clock.c` (#459, package 5) is a hosted C program
+that breaks down and composes known seconds since the epoch, checks the
+CRT's string forms and `strftime`, and verifies `mktime`'s normalization.
+`build-crt-clock.sh` builds it with mingw-w64 (UCRT flavour) at `-O0` and
+`-O2`, and once at `-O1` with `CRT_CLOCK_BREAK`, whose control check must
+fail. `crates/cli/tests/run_program.rs` runs all three through
+`xenora run`. Provenance is as for Gate A2.
+
+## Wide characters
+
+`tests/compat_fixtures/crt_wide.c` (#459, package 6, first part) is a
+hosted C program that converts between multibyte and wide strings in both
+directions, checks the failure above character 255, the pointer advance
+of the restartable forms, and the ASCII classification.
+`build-crt-wide.sh` builds it with mingw-w64 (UCRT flavour) at `-O0` and
+`-O2`, and once at `-O1` with `CRT_WIDE_BREAK`, whose control check must
+fail. `crates/cli/tests/run_program.rs` runs all three through
+`xenora run`. Provenance is as for Gate A2.
+
+## C runtime wide stream io
+
+`tests/compat_fixtures/crt_wstream.c` (#459) is a hosted C program that writes
+and reads wide strings on file streams with `fputws` and `fgetws` in the C
+locale, checks the C orientation both ways — byte io refused on a
+wide-oriented stream, wide io refused on a byte-oriented one — and writes one
+wide character to stdout with `putwchar`. Diagnostics go to stderr so stdout
+stays unoriented until `putwchar` fixes it wide. Every expected value follows
+from the bytes it writes; it exits with the number of the first failed check,
+or 0. `build-crt-wstream.sh` builds it with mingw-w64 (UCRT flavour) at `-O0`
+and `-O2`, and once at `-O1` with `CRT_WSTREAM_BREAK`, which expects `fputws`
+to fail where it succeeds, so check 2 fails, as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+Provenance is as for Gate A2.
+
+## C runtime wide buffer formatting
+
+`tests/compat_fixtures/crt_swprintf.c` (#459) is a hosted C program that
+formats into wide buffers with `swprintf`: both string kinds and both
+character kinds, padding, bases, a width from the arguments, a precision on
+a wide string, and the CRT's default truncation behavior — count characters
+without a terminator and -1, no size query. `build-crt-swprintf.sh` builds
+it with mingw-w64 (UCRT flavour) at `-O0` and `-O2`, and once at `-O1` with
+`CRT_SWPRINTF_BREAK`, which expects the integer conversion to fail, so check
+1 fails, as a control. `crates/cli/tests/run_program.rs` runs all three
+through `xenora run`. Provenance is as for Gate A2.
+
 ## C runtime mathematics
 
-`tests/compat_fixtures/crt_math.c` (#468) is a hosted C program that calls the
-49 `math.h` functions Xenora serves beyond `sqrt` and `fabs`. Built by
+`tests/compat_fixtures/crt_math.c` (#468, #986) is a hosted C program that
+calls 53 `math.h` functions. Its binary32 checks cover the Windows `long`
+result from `lroundf`, the adjacent words around the `modff` output, the
+next representable value from `nextafterf`, and quotient ties in
+`remainderf`. Built by
 `build-crt-math.sh` with mingw-w64 (UCRT flavour) and `-fno-builtin`, each call
 is an import of `api-ms-win-crt-math-l1-1-0.dll`; the arguments are volatile so
 no call is folded at compile time. The program compares every result with a
@@ -356,6 +465,133 @@ Functions that IEC 60559 fixes exactly must match to the bit; the others may be
 one unit in the last place from a reference computed with mpmath at 200 bits by
 `crt_math_reference.py`. It is built at `-O0` and `-O2`, and once at `-O1` with
 `CRT_MATH_BREAK`, which expects a wrong value for check 67, as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+
+## The Windows file services
+
+`tests/compat_fixtures/crt_winfiles.c` (package 8 of #459) is a hosted C
+program that creates, copies, moves, enumerates and describes files on the
+synthetic drive through the narrow and wide services, checking the sharing
+between widths, the failures and the unique temporary names. Built by
+`build-crt-winfiles.sh` with mingw-w64, the calls are imports of
+`kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1` with
+`CRT_WINFILES_BREAK` as a control. `crates/cli/tests/run_program.rs` runs
+all three through `xenora run`.
+
+## The legacy memory services
+
+`tests/compat_fixtures/crt_winmemory.c` (package 9 of #459) is a hosted C
+program that allocates, writes, zero-checks and frees memory through the
+legacy `GlobalAlloc`/`LocalAlloc` family, checking the null free, the
+documented failure answers and the sharing with the process heap. Built by
+`build-crt-winmemory.sh` with mingw-w64, the calls are imports of
+`kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1` with
+`CRT_WINMEMORY_BREAK` as a control. `crates/cli/tests/run_program.rs` runs
+all three through `xenora run`.
+
+## The error, environment and system services
+
+`tests/compat_fixtures/crt_winsys.c` (package 9 of #459) is a hosted C
+program that formats error messages in both widths, exchanges the error
+mode, expands strings over the empty environment, walks the environment
+block and reads the version, directories, computer name and processor
+topology of the simulated machine. Built by `build-crt-winsys.sh` with
+mingw-w64, the calls are imports of `kernel32.dll`. It is built at `-O0`
+and `-O2`, and once at `-O1` with `CRT_WINSYS_BREAK` as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+Provenance is as for Gate A2: the source and scripts are Xenora's, and the
+executables are test output that contains mingw-w64 startup code.
+
+## Byte-range locks and the file-mode services
+
+`tests/compat_fixtures/crt_winlocks.c` is a hosted C program for the
+kernel32 services that a database engine such as sqlite3 imports besides
+plain file I/O. It takes and releases exclusive locks with `LockFile` and
+shared and exclusive locks with `LockFileEx` through an `OVERLAPPED`,
+checks the conflict and unlock errors, switches the file-API code page
+mode, reads the free space of the current root, validates the process
+heap, flushes a mapped view and compares `_getpid` with
+`GetCurrentProcessId`. Built by `build-crt-winlocks.sh` with mingw-w64, it
+is built at `-O0` and `-O2`, and once at `-O1` with `CRT_WINLOCKS_BREAK` as
+a control. `crates/cli/tests/run_program.rs` runs all three through
+`xenora run`. Provenance is as for Gate A2.
+
+`tests/compat_fixtures/crt_crtutils.c` (the survey residue of #459) is a
+hosted C program that exercises the small CRT utilities: narrow string
+copying and concatenation, `strrchr`, `_strdup`, the in-place case
+conversions and reversal, the C-locale collation forms, the Annex K copy
+constraints, the character classes, the integer formatting family and
+`getenv_s` over the empty environment. Built by `build-crt-crtutils.sh`
+with mingw-w64, the calls are imports of `ucrtbase.dll`. It is built at
+`-O0` and `-O2`, and once at `-O1` with `CRT_CRTUTILS_BREAK` as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+
+## String comparison and case mapping
+
+`tests/compat_fixtures/crt_compare.c` (package 7 of #459) is a hosted C
+program that compares, classifies and case-maps strings with the `lstrcmp`
+family, `CompareString`, `GetStringTypeW` and `LCMapStringW`, checking the
+byte order, the ASCII fold, the terminator counting and each documented
+failure. Built by `build-crt-compare.sh` with mingw-w64, the calls are
+imports of `kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1`
+with `CRT_COMPARE_BREAK`, which expects a wrong count on purpose as a
+control. `crates/cli/tests/run_program.rs` runs all three through
+`xenora run`.
+
+## The console
+
+`tests/compat_fixtures/crt_console.c` (package 8 of #459) is a hosted C
+program that asks for the standard handles, the console code pages and the
+modes, writes narrow and wide text interleaved with `printf` to prove the
+one capture, reads an input line, and checks each documented failure.
+Built by `build-crt-console.sh` with mingw-w64, the calls are imports of
+`kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1` with
+`CRT_CONSOLE_BREAK` as a control. `crates/cli/tests/run_program.rs` runs
+all three through `xenora run`.
+
+## The Windows file services
+
+`tests/compat_fixtures/crt_winfiles.c` (package 8 of #459) is a hosted C
+program that creates, copies, moves, enumerates and describes files on the
+synthetic drive through the narrow and wide services, checking the sharing
+between widths, the failures and the unique temporary names. Built by
+`build-crt-winfiles.sh` with mingw-w64, the calls are imports of
+`kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1` with
+`CRT_WINFILES_BREAK` as a control. `crates/cli/tests/run_program.rs` runs
+all three through `xenora run`.
+
+## The legacy memory services
+
+`tests/compat_fixtures/crt_winmemory.c` (package 9 of #459) is a hosted C
+program that allocates, writes, zero-checks and frees memory through the
+legacy `GlobalAlloc`/`LocalAlloc` family, checking the null free, the
+documented failure answers and the sharing with the process heap. Built by
+`build-crt-winmemory.sh` with mingw-w64, the calls are imports of
+`kernel32.dll`. It is built at `-O0` and `-O2`, and once at `-O1` with
+`CRT_WINMEMORY_BREAK` as a control. `crates/cli/tests/run_program.rs` runs
+all three through `xenora run`.
+
+## The error, environment and system services
+
+`tests/compat_fixtures/crt_winsys.c` (package 9 of #459) is a hosted C
+program that formats error messages in both widths, exchanges the error
+mode, expands strings over the empty environment, walks the environment
+block and reads the version, directories, computer name and processor
+topology of the simulated machine. Built by `build-crt-winsys.sh` with
+mingw-w64, the calls are imports of `kernel32.dll`. It is built at `-O0`
+and `-O2`, and once at `-O1` with `CRT_WINSYS_BREAK` as a control.
+`crates/cli/tests/run_program.rs` runs all three through `xenora run`.
+Provenance is as for Gate A2: the source and scripts are Xenora's, and the
+executables are test output that contains mingw-w64 startup code.
+
+`tests/compat_fixtures/crt_crtutils.c` (the survey residue of #459) is a
+hosted C program that exercises the small CRT utilities: narrow string
+copying and concatenation, `strrchr`, `_strdup`, the in-place case
+conversions and reversal, the C-locale collation forms, the Annex K copy
+constraints, the character classes, the integer formatting family and
+`getenv_s` over the empty environment. Built by `build-crt-crtutils.sh`
+with mingw-w64, the calls are imports of `ucrtbase.dll`. It is built at
+`-O0` and `-O2`, and once at `-O1` with `CRT_CRTUTILS_BREAK` as a control.
 `crates/cli/tests/run_program.rs` runs all three through `xenora run`.
 Provenance is as for Gate A2: the source and scripts are Xenora's, and the
 executables are test output that contains mingw-w64 startup code.

@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! CRT services that call guest functions: sorting, searching and the
-//! initializer tables run during C and C++ static initialization.
+//! CRT services that can call guest functions during sorting, searching,
+//! initialization, cleanup and invalid-parameter handling.
 //!
-//! Each service is a callback task. The comparator or initializer runs as
-//! ordinary translated guest code, and the service continues when it returns.
+//! Callback tasks run comparators and initializers as ordinary translated
+//! guest code, then continue the service when that code returns.
 
 use super::ServicesState;
+use super::crt::{EINVAL, set_errno};
 use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
 
 const UCRT: &str = "ucrtbase.dll";
-const CRT_UTILITY_API: &str = "api-ms-win-crt-utility-l1-1-0.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+/// The legacy CRT, served with the ucrtbase implementations as the
+/// compatibility mapping documented in `xenora-import-gen`'s `apiset.rs`.
+const MSVCRT: &str = "msvcrt.dll";
 /// Largest array, in bytes, that sorting may permute.
 const SORT_BUDGET: u64 = 1_048_576;
 /// Largest initializer table, in entries.
 const MAX_INITIALIZERS: u64 = 65_536;
 
-/// An invalid argument would reach the CRT invalid-parameter handler, which
-/// the runtime does not model.
+/// These callers do not dispatch the invalid-parameter handler implicitly.
 fn unsupported<T>() -> Result<T, ExitReason> {
     Err(ExitReason::IllegalInstruction(0xFE))
 }
@@ -55,40 +57,86 @@ impl Comparator {
     }
 }
 
-/// Binary insertion sort over element indices. Elements stay in place while
-/// the comparator runs and are permuted once at the end.
+/// Bottom-up stable merge sort over original element indices. Each pass
+/// appends at most one index per element, without shifting an existing run.
+/// Elements stay at their original guest addresses until the final write.
 struct Sort {
     base: u64,
     width: u64,
-    count: u64,
     compare: Comparator,
-    sorted: Vec<u64>,
-    next: u64,
-    low: usize,
-    high: usize,
+    indices: Vec<u32>,
+    merged: Vec<u32>,
+    run_len: usize,
+    left: usize,
+    middle: usize,
+    right: usize,
+    end: usize,
 }
 
 impl Sort {
-    fn element(&self, index: u64) -> u64 {
-        self.base + index * self.width
+    fn element(&self, index: u32) -> u64 {
+        self.base + u64::from(index) * self.width
     }
 
     fn probe(&self) -> CallbackStep {
-        let middle = (self.low + self.high) / 2;
-        self.compare
-            .call(self.element(self.next), self.element(self.sorted[middle]))
+        self.compare.call(
+            self.element(self.indices[self.left]),
+            self.element(self.indices[self.right]),
+        )
     }
 
     fn permute(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
-        let mut original = vec![0; (self.count * self.width) as usize];
-        memory.read_bytes(self.base, &mut original).map_err(fault)?;
         let width = self.width as usize;
+        let len = self.indices.len() * width;
+        // The comparator has finished and may have changed the mapping.
+        // Preserve the original read/write path if either check fails.
+        if self
+            .indices
+            .iter()
+            .copied()
+            .eq(0..self.indices.len() as u32)
+            && memory.can_read(self.base, len)
+            && memory.can_write(self.base, len)
+        {
+            return Ok(());
+        }
+
+        let mut original = vec![0; len];
+        memory.read_bytes(self.base, &mut original).map_err(fault)?;
         let mut ordered = Vec::with_capacity(original.len());
-        for &index in &self.sorted {
+        for &index in &self.indices {
             let start = index as usize * width;
             ordered.extend_from_slice(&original[start..start + width]);
         }
         memory.write_bytes(self.base, &ordered).map_err(fault)
+    }
+
+    /// Finish pairs with an exhausted run, then prepare the next comparison.
+    fn advance(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        let count = self.indices.len();
+        while self.left == self.middle || self.right == self.end {
+            self.merged
+                .extend_from_slice(&self.indices[self.left..self.middle]);
+            self.merged
+                .extend_from_slice(&self.indices[self.right..self.end]);
+
+            let mut start = self.end;
+            if start == count {
+                std::mem::swap(&mut self.indices, &mut self.merged);
+                self.run_len *= 2;
+                if self.run_len >= count {
+                    self.permute(memory)?;
+                    return Ok(CallbackStep::Return(0));
+                }
+                self.merged.clear();
+                start = 0;
+            }
+            self.left = start;
+            self.middle = (start + self.run_len).min(count);
+            self.right = self.middle;
+            self.end = (self.middle + self.run_len).min(count);
+        }
+        Ok(self.probe())
     }
 }
 
@@ -99,25 +147,15 @@ impl CallbackTask for Sort {
         _: u64,
         memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
-        let middle = (self.low + self.high) / 2;
-        // Inserting after equal elements keeps equal keys in input order.
-        if ordering(result) < 0 {
-            self.high = middle;
+        // Earlier runs win ties, preserving the order of equal keys.
+        let cursor = if ordering(result) <= 0 {
+            &mut self.left
         } else {
-            self.low = middle + 1;
-        }
-        if self.low < self.high {
-            return Ok(self.probe());
-        }
-        self.sorted.insert(self.low, self.next);
-        self.next += 1;
-        if self.next == self.count {
-            self.permute(memory)?;
-            return Ok(CallbackStep::Return(0));
-        }
-        self.low = 0;
-        self.high = self.sorted.len();
-        Ok(self.probe())
+            &mut self.right
+        };
+        self.merged.push(self.indices[*cursor]);
+        *cursor += 1;
+        self.advance(memory)
     }
 }
 
@@ -146,12 +184,15 @@ fn start_sort(
     let sort = Sort {
         base,
         width,
-        count,
         compare,
-        sorted: vec![0],
-        next: 1,
-        low: 0,
-        high: 1,
+        // The byte budget and positive width also bound the index count.
+        indices: (0..count as u32).collect(),
+        merged: Vec::with_capacity(count as usize),
+        run_len: 1,
+        left: 0,
+        middle: 1,
+        right: 1,
+        end: 2,
     };
     let CallbackStep::Call { entry, args } = sort.probe() else {
         unreachable!("a probe always calls the comparator");
@@ -416,6 +457,19 @@ struct Exit {
 
 impl Exit {
     fn next(&mut self) -> Result<CallbackStep, ExitReason> {
+        let tls = self
+            .state
+            .exe_tls_exit
+            .lock()
+            .expect("EXE TLS exit callback")
+            .1
+            .take();
+        if let Some(entry) = tls {
+            return Ok(CallbackStep::Call {
+                entry,
+                args: [0; 4],
+            });
+        }
         let function = self
             .state
             .atexit
@@ -451,7 +505,190 @@ impl CallbackTask for Exit {
     }
 }
 
+struct InvalidParameter {
+    state: Arc<ServicesState>,
+    noreturn: bool,
+}
+
+impl InvalidParameter {
+    fn terminate(state: &ServicesState) -> ExitReason {
+        // Model the documented termination fallback without running Watson.
+        const STATUS_INVALID_CRUNTIME_PARAMETER: u32 = 0xC000_0417;
+        ExitReason::ProcessExit(state.exit_process(STATUS_INVALID_CRUNTIME_PARAMETER))
+    }
+}
+
+impl CallbackTask for InvalidParameter {
+    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        if self.noreturn {
+            return Err(Self::terminate(&self.state));
+        }
+        Ok(CallbackStep::Return(0))
+    }
+}
+
+/// Invalid-parameter continuation for pointer-valued CRT functions such as
+/// `_expand`: when the handler returns, the CRT sets errno to EINVAL and
+/// answers a null pointer.
+struct InvalidParameterNull {
+    error: u32,
+}
+
+impl CallbackTask for InvalidParameterNull {
+    fn resume(
+        &mut self,
+        _: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        set_errno(memory, teb, self.error)?;
+        Ok(CallbackStep::Return(0))
+    }
+}
+
+/// Invalid-parameter continuation for errno-valued secure CRT functions. The
+/// handler's own return value is irrelevant; when it returns, the CRT sets
+/// errno and returns the same error number.
+struct InvalidParameterErrno {
+    error: u32,
+}
+
+impl CallbackTask for InvalidParameterErrno {
+    fn resume(
+        &mut self,
+        _: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        set_errno(memory, teb, self.error)?;
+        Ok(CallbackStep::Return(u64::from(self.error)))
+    }
+}
+
+pub(super) fn start_invalid_parameter(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+    noreturn: bool,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    // The scratch area starts at callback RSP + 40, the Win64
+    // stack slot for the fifth argument (reserved).
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameter {
+            state: Arc::clone(state),
+            noreturn,
+        }),
+        entry,
+        args: [0; 4],
+    })
+}
+
+/// The same global invalid-parameter dispatch, for a secure CRT service whose
+/// documented continuation is an errno value rather than plain zero/void.
+pub(super) fn start_invalid_parameter_errno(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+    error: u32,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameterErrno { error }),
+        entry,
+        args: [0; 4],
+    })
+}
+
+/// The same global invalid-parameter dispatch, for a pointer-valued CRT
+/// service whose documented continuation is errno EINVAL plus a null answer.
+pub(super) fn start_invalid_parameter_null(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameterNull { error: EINVAL }),
+        entry,
+        args: [0; 4],
+    })
+}
+
+fn register_invalid_parameter(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    for (symbol, noreturn) in [
+        ("_invalid_parameter_noinfo", false),
+        ("_invalid_parameter_noinfo_noreturn", true),
+    ] {
+        let state = Arc::clone(state);
+        registry.register_callback_task(
+            UCRT,
+            symbol,
+            ServiceStatus::Partial,
+            move |_, _, memory, scratch| start_invalid_parameter(&state, memory, scratch, noreturn),
+        );
+        registry.alias(CRT_RUNTIME_API, UCRT, symbol);
+    }
+}
+
+struct Wave12Cexit {
+    state: Arc<ServicesState>,
+    pending: Option<ExitFunctions>,
+}
+impl Wave12Cexit {
+    fn next(&mut self) -> Result<CallbackStep, ExitReason> {
+        let functions = self.pending.get_or_insert_with(|| ExitFunctions {
+            pending: std::mem::take(
+                &mut *self.state.atexit.lock().expect("guest atexit functions"),
+            ),
+        });
+        Ok(functions.next())
+    }
+}
+impl CallbackTask for Wave12Cexit {
+    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        self.next()
+    }
+}
+
 fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    // UCRT allows one EXE TLS destructor callback per process. It is called
+    // before normal atexit handlers with (nullptr, DLL_PROCESS_DETACH, nullptr).
+    let wave12_state = Arc::clone(state);
+    registry.register_with_status(
+        UCRT,
+        "_register_thread_local_exe_atexit_callback",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut slot = wave12_state
+                .exe_tls_exit
+                .lock()
+                .expect("EXE TLS exit callback");
+            if args.rcx == 0 || slot.0 {
+                return unsupported();
+            }
+            *slot = (true, Some(args.rcx));
+            Ok(0)
+        },
+    );
+    registry.alias(
+        CRT_RUNTIME_API,
+        UCRT,
+        "_register_thread_local_exe_atexit_callback",
+    );
+
     registry.register(UCRT, "_initialize_onexit_table", |args, _, mem| {
         let table = args.rcx;
         if table == 0 {
@@ -518,29 +755,27 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
         });
     }
 
-    let s = Arc::clone(state);
-    registry.register_callback_task(UCRT, "_cexit", ServiceStatus::Partial, move |_, _, _, _| {
-        let pending = std::mem::take(&mut *s.atexit.lock().expect("guest atexit functions"));
-        Ok(ExitFunctions { pending }.start())
-    });
-
-    // exit does not return. It is partial: no stream is flushed, because
-    // there are none, and thread-local destructors are not run.
-    let s = Arc::clone(state);
-    registry.register_callback_task(
-        UCRT,
-        "exit",
-        ServiceStatus::Partial,
-        move |args, _, _, _| {
-            // The status is an int, the low half of the first argument.
-            Exit {
-                state: Arc::clone(&s),
-                status: args.rcx as u32,
+    // `_onexit` is the same registration with the legacy contract: the
+    // answer is the function pointer itself on success and zero on failure,
+    // as the Microsoft page documents. busybox links it from msvcrt.dll;
+    // the Universal CRT exports it as well.
+    for module in [UCRT, "msvcrt.dll"] {
+        let s = Arc::clone(state);
+        registry.register(module, "_onexit", move |args, _, _| {
+            let mut functions = s.atexit.lock().expect("guest atexit functions");
+            if args.rcx == 0 || functions.len() as u64 >= MAX_ONEXIT_ENTRIES {
+                return Ok(0);
             }
-            .start()
-        },
-    );
-    registry.alias(CRT_RUNTIME_API, UCRT, "exit");
+            functions.push(args.rcx);
+            Ok(args.rcx)
+        });
+    }
+    registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, "_onexit");
+
+    // The void quick-cleanup form returns with exit registrations and open
+    // streams intact. The hosted CRT has no additional quick-cleanup state.
+    registry.register(UCRT, "_c_exit", |_, _, _| Ok(0));
+    registry.alias(CRT_RUNTIME_API, UCRT, "_c_exit");
 
     for symbol in [
         "_initialize_onexit_table",
@@ -555,69 +790,246 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
         "_register_onexit_function",
         "_execute_onexit_table",
         "_crt_atexit",
-        "_cexit",
     ] {
         registry.alias(CRT_RUNTIME_API, UCRT, symbol);
     }
     registry.alias(CRT_RUNTIME_API, UCRT, "atexit");
+    registry.alias(MSVCRT, UCRT, "atexit");
+}
+
+fn reject_search_sort_parameter(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    set_errno(memory, teb, EINVAL)?;
+    start_invalid_parameter(state, memory, scratch, false)
+}
+
+/// `_cexit`: run the registered exit functions in reverse order through the
+/// task machinery, leaving the process alive.
+pub(super) fn cexit_typed(state: &Arc<ServicesState>) -> Result<CallbackStart, ExitReason> {
+    let tls = state
+        .exe_tls_exit
+        .lock()
+        .expect("EXE TLS exit callback")
+        .1
+        .take();
+    if let Some(entry) = tls {
+        return Ok(CallbackStart::Call {
+            task: Box::new(Wave12Cexit {
+                state: Arc::clone(state),
+                pending: None,
+            }),
+            entry,
+            args: [0; 4],
+        });
+    }
+    let pending = std::mem::take(&mut *state.atexit.lock().expect("guest atexit functions"));
+    Ok(ExitFunctions { pending }.start())
+}
+
+/// `exit`: run the exit functions and end the process. Partial: no stream is
+/// flushed, and only the registered EXE TLS cleanup callback is run.
+pub(super) fn exit_typed(
+    state: &Arc<ServicesState>,
+    status: u32,
+) -> Result<CallbackStart, ExitReason> {
+    // The status is an int, the low half of the first argument.
+    Exit {
+        state: Arc::clone(state),
+        status,
+    }
+    .start()
+}
+
+/// `_initterm`/`_initterm_e`: walk the initializer table through the task
+/// machinery, the `_e` form stopping at the first failure.
+pub(super) fn initterm_typed(
+    memory: &mut GuestMemory,
+    first: u64,
+    last: u64,
+    stop_on_error: bool,
+) -> Result<CallbackStart, ExitReason> {
+    start_initializers(memory, first, last, stop_on_error)
+}
+
+/// `qsort`: sort in place through the caller's comparator, run inside the
+/// task machinery. The null shapes the CRT leaves undefined stay exactly as
+/// the handwritten service treated them.
+pub(super) fn qsort_typed(
+    memory: &mut GuestMemory,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let compare = Comparator {
+        entry: compare,
+        context: None,
+    };
+    start_sort(memory, base, count, width, compare)
+}
+
+/// `qsort_s`: the context-carrying form, rejecting the documented null
+/// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
+pub(super) fn qsort_s_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+    context: u64,
+) -> Result<CallbackStart, ExitReason> {
+    if (base == 0 && count != 0) || width == 0 || compare == 0 {
+        return reject_search_sort_parameter(state, memory, teb, scratch);
+    }
+    let compare = Comparator {
+        entry: compare,
+        context: Some(context),
+    };
+    start_sort(memory, base, count, width, compare)
+}
+
+/// `bsearch`: the binary search through the caller's comparator.
+pub(super) fn bsearch_typed(
+    _memory: &mut GuestMemory,
+    key: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let compare = Comparator {
+        entry: compare,
+        context: None,
+    };
+    start_search(key, base, count, width, compare)
+}
+
+/// `bsearch_s`: the context-carrying form, rejecting the documented null
+/// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
+pub(super) fn bsearch_s_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    key: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+    context: u64,
+) -> Result<CallbackStart, ExitReason> {
+    if key == 0 || (base == 0 && count != 0) || width == 0 || compare == 0 {
+        return reject_search_sort_parameter(state, memory, teb, scratch);
+    }
+    let compare = Comparator {
+        entry: compare,
+        context: Some(context),
+    };
+    start_search(key, base, count, width, compare)
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     register_exit_tables(registry, state);
-    registry.register_callback_task(UCRT, "qsort", ServiceStatus::Partial, |args, _, mem, _| {
-        let compare = Comparator {
-            entry: args.r9,
-            context: None,
+    register_invalid_parameter(registry, state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    const BASE: u64 = 0x1_0000;
+    const COMPARE: Comparator = Comparator {
+        entry: 0x2_0000,
+        context: None,
+    };
+    const RECORDS: [u8; 8] = [7, 0, 0x12, 0x34, 7, 0, 0x56, 0x78];
+
+    #[test]
+    fn qsort_identity_keeps_equal_records_in_original_order() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, RECORDS.len(), MemoryPermissions::READ_WRITE, &RECORDS)
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start_sort(&mut memory, BASE, 2, 4, COMPARE).unwrap()
+        else {
+            panic!("qsort must call the comparator");
         };
-        start_sort(mem, args.rcx, args.rdx, args.r8, compare)
-    });
-    registry.register_callback_task(
-        UCRT,
-        "qsort_s",
-        ServiceStatus::Partial,
-        |args, _, mem, _| {
-            let context = args.get(4, mem).map_err(fault)?;
-            let compare = Comparator {
-                entry: args.r9,
-                context: Some(context),
-            };
-            start_sort(mem, args.rcx, args.rdx, args.r8, compare)
-        },
-    );
-    registry.register_callback_task(
-        UCRT,
-        "bsearch",
-        ServiceStatus::Partial,
-        |args, _, mem, _| {
-            let compare = Comparator {
-                entry: args.get(4, mem).map_err(fault)?,
-                context: None,
-            };
-            start_search(args.rcx, args.rdx, args.r8, args.r9, compare)
-        },
-    );
-    registry.register_callback_task(
-        UCRT,
-        "bsearch_s",
-        ServiceStatus::Partial,
-        |args, _, mem, _| {
-            let compare = Comparator {
-                entry: args.get(4, mem).map_err(fault)?,
-                context: Some(args.get(5, mem).map_err(fault)?),
-            };
-            start_search(args.rcx, args.rdx, args.r8, args.r9, compare)
-        },
-    );
-    for (symbol, stop_on_error) in [("_initterm", false), ("_initterm_e", true)] {
-        registry.register_callback_task(
-            UCRT,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, mem, _| start_initializers(mem, args.rcx, args.rdx, stop_on_error),
-        );
-        registry.alias(CRT_RUNTIME_API, UCRT, symbol);
+        assert_eq!(entry, COMPARE.entry);
+        assert_eq!(args, [BASE, BASE + 4, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
+        let mut actual = [0; RECORDS.len()];
+        memory.read_bytes(BASE, &mut actual).unwrap();
+        assert_eq!(actual, RECORDS);
     }
-    for symbol in ["qsort", "qsort_s", "bsearch", "bsearch_s"] {
-        registry.alias(CRT_UTILITY_API, UCRT, symbol);
+
+    #[test]
+    fn qsort_identity_still_faults_when_the_final_read_is_denied() {
+        let mut memory = GuestMemory::new();
+        let write_only = MemoryPermissions {
+            write: true,
+            ..MemoryPermissions::NO_ACCESS
+        };
+        memory
+            .map_region_with_data(BASE, RECORDS.len(), write_only, &RECORDS)
+            .unwrap();
+        let CallbackStart::Call { mut task, .. } =
+            start_sort(&mut memory, BASE, 2, 4, COMPARE).unwrap()
+        else {
+            panic!("qsort must call the comparator");
+        };
+
+        // A comparator can report a tie without reading the records.
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Err(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: BASE,
+                required: "read",
+            }))
+        ));
+    }
+
+    #[test]
+    fn qsort_identity_still_faults_when_the_comparator_revokes_write_access() {
+        const PAGE_BYTES: usize = 4096;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, PAGE_BYTES, MemoryPermissions::READ_WRITE, &RECORDS)
+            .unwrap();
+        let CallbackStart::Call { mut task, .. } =
+            start_sort(&mut memory, BASE, 2, 4, COMPARE).unwrap()
+        else {
+            panic!("qsort must call the comparator");
+        };
+
+        memory
+            .protect_committed_range(BASE, BASE + PAGE_BYTES as u64, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Err(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: BASE,
+                required: "write",
+            }))
+        ));
+        let mut actual = [0; RECORDS.len()];
+        memory.read_bytes(BASE, &mut actual).unwrap();
+        assert_eq!(actual, RECORDS);
     }
 }

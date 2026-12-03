@@ -86,25 +86,300 @@ impl fmt::Display for MemoryError {
 impl std::error::Error for MemoryError {}
 
 pub(crate) const PROCESS_HEAP: u64 = u64::MAX - 2;
+
+/// Page-granular commit size for a heap allocation of `size` requested
+/// bytes. A zero request stays a zero-length marker, as before: no byte of
+/// it is ever legimiately accessible, so the arena slack means nothing to
+/// it, and the empty-marker layouts the memory model supports stay
+/// representable.
+fn heap_commit(size: usize) -> usize {
+    if size == 0 {
+        return 0;
+    }
+    size.checked_add(4095)
+        .map(|padded| padded / 4096 * 4096)
+        .unwrap_or(size)
+}
 const MAX_DYNAMIC_BYTES: usize = 64 * 1024 * 1024;
 /// Host storage bound for each dynamic allocation kind.
 pub(crate) const DYNAMIC_BUDGET: u64 = MAX_DYNAMIC_BYTES as u64;
+/// How many regions at the front of the table a lookup checks in order before
+/// it searches: a program's image and the first mappings are usually there,
+/// and a short scan is faster than a search over a small table. Four was the
+/// fastest of 0, 4 and 8 in `region_lookup_timing` on an Apple M1 Max (#102).
+const FRONT_SCAN: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationKind {
     ImageOrStatic,
     Virtual,
+    /// Memory returned by `xmem.dll!XMemAlloc`; it shares the virtual-memory
+    /// budget but has a distinct ownership domain from `VirtualAlloc`.
+    Xmem,
+    Wave49Committed,
     Heap(u64),
     /// Stack, guard or TEB of a guest thread; only the scheduler frees it.
     Thread,
+    /// Immutable non-executable LoadLibraryEx view.
+    ModuleData,
+    /// Persistently mapped upload or readback buffer of the synthetic frame
+    /// pipeline; only `xenora_graphics.dll` frees it.
+    Graphics,
+}
+
+// Demand-backed software pages. Ordinary mappings retain their original Vec.
+// The logical span participates in the existing overlap and permission checks;
+// absent backing pages read as zero. Clone owns independent page copies.
+const W49_PAGE: usize = 4096;
+const W49_ALIGN: u64 = 2 * 1024 * 1024;
+const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
+const W50_MIB: u64 = 1024 * 1024;
+
+/// Logical guest commitment is independent of host physical memory. Only
+/// materialized private software page payloads count toward the resident cap.
+#[derive(Clone, Copy)]
+struct Wave50Budget {
+    logical: u64,
+    resident: u64,
+}
+
+fn wave50_env_mib(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| (min..=max).contains(v))
+        .map(|v| v * W50_MIB)
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "macos")]
+fn wave50_host_ram() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is NUL terminated; output and length point to live
+    // writable values. No input buffer is provided for this read-only query.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && bytes != 0).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wave50_host_ram() -> Option<u64> {
+    None
+}
+
+impl Wave50Budget {
+    fn from_host() -> Self {
+        let logical = wave50_env_mib("XENORA_XMEM_LOGICAL_MIB", W49_MAX_COMMITTED, 64, 65536);
+        let default_resident = wave50_host_ram()
+            .map(|ram| (ram / 4).clamp(256 * W50_MIB, 8 * 1024 * W50_MIB))
+            .unwrap_or(1024 * W50_MIB);
+        let resident =
+            wave50_env_mib("XENORA_XMEM_RESIDENT_MIB", default_resident, 16, 32768).min(logical);
+        Self { logical, resident }
+    }
+}
+const W49_MAX_REGIONS: usize = 16;
+
+#[derive(Clone)]
+enum RegionData {
+    Dense(Vec<u8>),
+    Wave49 {
+        len: usize,
+        pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+    },
+}
+
+impl RegionData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(bytes) => bytes.len(),
+            Self::Wave49 { len, .. } => *len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn read(&self, offset: usize, dst: &mut [u8]) {
+        debug_assert!(offset <= self.len() && dst.len() <= self.len() - offset);
+        match self {
+            Self::Dense(bytes) => {
+                let len = dst.len();
+                dst.copy_from_slice(&bytes[offset..offset + len]);
+            }
+            Self::Wave49 { pages, .. } => {
+                let mut done = 0;
+                while done < dst.len() {
+                    let pos = offset + done;
+                    let within = pos % W49_PAGE;
+                    let take = (W49_PAGE - within).min(dst.len() - done);
+                    let out = &mut dst[done..done + take];
+                    if let Some(page) = pages.get(&(pos / W49_PAGE)) {
+                        out.copy_from_slice(&page[within..within + take]);
+                    } else {
+                        out.fill(0);
+                    }
+                    done += take;
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, offset: usize, src: &[u8]) {
+        debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+        match self {
+            Self::Dense(bytes) => bytes[offset..offset + src.len()].copy_from_slice(src),
+            Self::Wave49 { pages, .. } => {
+                let mut done = 0;
+                while done < src.len() {
+                    let pos = offset + done;
+                    let within = pos % W49_PAGE;
+                    let take = (W49_PAGE - within).min(src.len() - done);
+                    let key = pos / W49_PAGE;
+                    let input = &src[done..done + take];
+                    // Do not instantiate untouched all-zero pages. Full-page
+                    // zeroing also releases already materialized backing.
+                    if input.iter().all(|&b| b == 0) {
+                        if within == 0 && take == W49_PAGE {
+                            pages.remove(&key);
+                        } else if let Some(page) = pages.get_mut(&key) {
+                            page[within..within + take].fill(0);
+                        }
+                    } else {
+                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                        page[within..within + take].copy_from_slice(input);
+                    }
+                    done += take;
+                }
+            }
+        }
+    }
+
+    /// Count backing pages that would need allocation. Zero writes to absent
+    /// pages are free. Conservatively do not credit pages reclaimed by this
+    /// same write until the write completes.
+    fn wave50_new_pages(&self, offset: usize, src: &[u8]) -> u64 {
+        let Self::Wave49 { pages, .. } = self else {
+            return 0;
+        };
+        let mut done = 0;
+        let mut new_pages = 0u64;
+        while done < src.len() {
+            let pos = offset + done;
+            let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
+            if !pages.contains_key(&(pos / W49_PAGE))
+                && src[done..done + take].iter().any(|&b| b != 0)
+            {
+                new_pages += 1;
+            }
+            done += take;
+        }
+        new_pages
+    }
+
+    /// Count additional page payloads for a constant fill without building a buffer.
+    fn wave51_fill_new_pages(&self, offset: usize, len: usize, byte: u8) -> u64 {
+        if len == 0 || byte == 0 {
+            return 0;
+        }
+        match self {
+            Self::Dense(_) => 0,
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (offset + len - 1) / W49_PAGE;
+                (last - first + 1 - pages.range(first..=last).count()) as u64
+            }
+        }
+    }
+
+    /// Called only after complete address, permission and backing-budget checks.
+    fn wave51_fill(&mut self, offset: usize, len: usize, byte: u8) {
+        debug_assert!(offset <= self.len() && len <= self.len() - offset);
+        if len == 0 {
+            return;
+        }
+        let end = offset + len;
+        match self {
+            Self::Dense(bytes) => bytes[offset..end].fill(byte),
+            Self::Wave49 { pages, .. } if byte == 0 => {
+                // Inspect existing pages only. An untouched gigabyte of zeros
+                // needs neither a temporary buffer nor new backing pages.
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                pages.retain(|&key, page| {
+                    if key < first || key > last {
+                        return true;
+                    }
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    if lo == 0 && hi == W49_PAGE {
+                        return false;
+                    }
+                    page[lo..hi].fill(0);
+                    page.iter().any(|&b| b != 0)
+                });
+            }
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                for key in first..=last {
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                    page[lo..hi].fill(byte);
+                }
+            }
+        }
+    }
+
+    fn dense_mut(&mut self) -> &mut Vec<u8> {
+        match self {
+            Self::Dense(bytes) => bytes,
+            Self::Wave49 { .. } => unreachable!("only ordinary heap allocations can resize"),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct MappedRegion {
     base: u64,
-    data: Vec<u8>,
+    data: RegionData,
     permissions: MemoryPermissions,
     allocation: AllocationKind,
+    /// Base of the initial allocation this region came from. Splitting a
+    /// region for `VirtualProtect` preserves it, so adjacent but independent
+    /// allocations remain distinct ownership domains.
+    allocation_base: u64,
+}
+
+/// Why a requested protection change was not made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProtectionError {
+    Overflow,
+    Unmapped(u64),
+    CrossesAllocations,
+    UnsupportedAllocation,
+}
+
+/// Committed-memory attributes exposed to the virtual-memory services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedRegionInfo {
+    pub(crate) base: u64,
+    pub(crate) end: u64,
+    pub(crate) allocation_base: u64,
+    pub(crate) permissions: MemoryPermissions,
+    pub(crate) image: bool,
 }
 
 impl MappedRegion {
@@ -126,15 +401,42 @@ pub(crate) struct MainImage {
     pub(crate) entry_point: u64,
 }
 
+/// Per-thread ownership of a runtime module's static TLS slot. The guest
+/// slot contains a pointer, but releasing the allocation uses the loader's
+/// own address, even if guest code changed the slot.
+#[derive(Clone, Copy)]
+struct RuntimeTlsSlot {
+    owner: u64,
+    array: u64,
+    index: u32,
+    storage: Option<u64>,
+}
+
 /// Guest virtual memory address space.
 #[derive(Default, Clone)]
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
+    /// Exact requested size of each live heap allocation, keyed by owning
+    /// heap and base. Heap commits are page granular (see
+    /// `map_heap_allocation`), so the region length is the commit, not the
+    /// size the guest asked for; the Win32 heap APIs report the requested
+    /// size. The heap is part of the key so a release attempt on the wrong
+    /// heap cannot erase another heap's size record.
+    heap_exact_bytes: std::collections::HashMap<(u64, u64), usize>,
+    /// Complete `[base, end)` spans retained for explicit module images. The
+    /// committed headers and sections remain ordinary regions inside these
+    /// spans; the records themselves cost no per-byte backing and exist so
+    /// later allocations cannot reuse the uncommitted holes.
+    module_reservations: Vec<(u64, u64)>,
+    wave48_sparse: Vec<(u64, u64)>,
+    wave48_gpu_count: Option<u32>,
+    wave50_limits: Option<Wave50Budget>,
+    runtime_tls_slots: Vec<RuntimeTlsSlot>,
+    initial_tls_indexes: std::collections::BTreeSet<u32>,
     private_heaps: std::collections::BTreeSet<u64>,
     private_heap_serial: u64,
     // Stable errno pointers indexed by the guest thread's TEB address.
     crt_errno: std::collections::BTreeMap<u64, u64>,
-    pub(crate) crt_token_cursors: std::collections::BTreeMap<u64, u64>,
     pub(crate) callback_frames:
         std::collections::BTreeMap<(u64, u64), crate::imports::CallbackFrame>,
     /// The program's image, for module services.
@@ -147,16 +449,54 @@ pub struct GuestMemory {
     /// `__C_specific_handler` calls waiting for a guest filter or termination
     /// handler, by TEB and stack slot.
     pub(crate) scope_frames: std::collections::BTreeMap<(u64, u64), crate::exceptions::ScopeWalk>,
+    /// Microsoft C++ EH3 funclet calls waiting to return, by TEB and stack slot.
+    pub(crate) eh3_frames: std::collections::BTreeMap<(u64, u64), crate::exceptions::Eh3Frame>,
+    /// EH3 catch plans that survive the unwind to their catch frame, by TEB
+    /// and establisher frame.
+    pub(crate) eh3_catches: std::collections::BTreeMap<(u64, u64), crate::exceptions::Eh3Catch>,
+    /// Standard-library exception objects constructed by the recovered MSVC
+    /// `_Throw_C_error` and `_X...` helpers, by their guest object address.
+    /// These are private Xenora objects, not guest-programmed class objects.
+    pub(crate) msvc_exceptions:
+        std::collections::BTreeMap<u64, crate::exceptions::RuntimeClassException>,
     /// The unmapped address the last failed checked write stopped at. A data
     /// fault at this address was a write, which an access-violation record
     /// reports; [`MemoryError::UnmappedAddress`] does not say.
     pub(crate) write_fault: Option<u64>,
+    /// The filter `SetUnhandledExceptionFilter` stored, or 0 for none. One
+    /// filter serves every guest thread of the process.
+    pub(crate) unhandled_filter: u64,
+    /// The guest time-stamp counter: the value the next RDTSC/RDTSCP reads. One
+    /// counter serves every guest thread of the process. It lives here, not in
+    /// `CpuState`, because exception dispatch restores earlier register
+    /// snapshots, which would move a per-register counter backward.
+    time_stamp_counter: u64,
 }
 
 impl GuestMemory {
     /// Create a new empty guest address space.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The value the next RDTSC/RDTSCP reads. It is 0 when the address space is
+    /// created. Only those instructions and
+    /// [`GuestMemory::advance_time_stamp_counter_to`] change it; no host timer is read.
+    pub fn time_stamp_counter(&self) -> u64 {
+        self.time_stamp_counter
+    }
+
+    /// Move the guest time-stamp counter forward to `value`. A value at or
+    /// below the current one changes nothing, so this never moves it backward.
+    pub fn advance_time_stamp_counter_to(&mut self, value: u64) {
+        self.time_stamp_counter = self.time_stamp_counter.max(value);
+    }
+
+    /// The counter for one RDTSC/RDTSCP, which then advances it by one, modulo 2^64.
+    pub(crate) fn read_time_stamp_counter(&mut self) -> u64 {
+        let value = self.time_stamp_counter;
+        self.time_stamp_counter = value.wrapping_add(1);
+        value
     }
 
     /// Map a new region into guest virtual memory.
@@ -205,22 +545,345 @@ impl GuestMemory {
                 });
             }
         }
+        let empty_in_reservation = size_u64 == 0
+            && self
+                .module_reservations
+                .iter()
+                .chain(self.wave48_sparse.iter())
+                .any(|&(reservation_base, reservation_end)| {
+                    reservation_base <= base && base < reservation_end
+                });
+        if self.reservation_overlaps(base, end) || empty_in_reservation {
+            return Err(MemoryError::OverlappingRegion {
+                base,
+                size: size_u64,
+            });
+        }
 
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| MemoryError::AllocationFailed)?;
-        data.resize(size, 0);
-        let copy_len = size.min(initial_data.len());
-        data[..copy_len].copy_from_slice(&initial_data[..copy_len]);
+        let data = if allocation == AllocationKind::Wave49Committed {
+            if !initial_data.is_empty() {
+                return Err(MemoryError::AllocationFailed);
+            }
+            RegionData::Wave49 {
+                len: size,
+                pages: std::collections::BTreeMap::new(),
+            }
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| MemoryError::AllocationFailed)?;
+            bytes.resize(size, 0);
+            let copy_len = size.min(initial_data.len());
+            bytes[..copy_len].copy_from_slice(&initial_data[..copy_len]);
+            RegionData::Dense(bytes)
+        };
 
-        self.regions.push(MappedRegion {
-            base,
-            data,
-            permissions,
-            allocation,
-        });
-        self.regions.sort_by_key(|r| r.base);
+        // The table is already sorted. Insert at the sorted position instead
+        // of pushing and sorting the whole table again; use the end of any
+        // equal-base empty markers to preserve the stable ordering the sort
+        // provided.
+        let position = self.regions.partition_point(|region| region.base <= base);
+        self.regions.insert(
+            position,
+            MappedRegion {
+                base,
+                data,
+                permissions,
+                allocation,
+                allocation_base: base,
+            },
+        );
         Ok(())
+    }
+
+    /// The first committed region intersecting `[base, end)`. An empty region
+    /// inside the span counts because it can later be grown in place.
+    pub(crate) fn first_region_overlap(&self, base: u64, end: u64) -> Option<(u64, u64)> {
+        self.regions
+            .iter()
+            .map(|region| (region.base, region.base + region.data.len() as u64))
+            .find(|&(region_base, region_end)| {
+                (base < region_end && region_base < end)
+                    || (region_base == region_end && base <= region_base && region_base < end)
+            })
+    }
+
+    fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
+        self.module_reservations
+            .iter()
+            .chain(self.wave48_sparse.iter())
+            .any(|&(reservation_base, reservation_end)| {
+                base < reservation_end && reservation_base < end
+            })
+    }
+
+    /// Retain a complete explicit-module image span without committing its
+    /// holes. Module batch mapping calls this only after the image's own
+    /// headers and sections have been inserted, so those committed regions are
+    /// deliberately allowed to lie inside the retained span.
+    pub(crate) fn reserve_module_image_span(
+        &mut self,
+        base: u64,
+        end: u64,
+    ) -> Result<(), MemoryError> {
+        if end <= base {
+            return Err(MemoryError::Overflow);
+        }
+        if self.reservation_overlaps(base, end) {
+            return Err(MemoryError::OverlappingRegion {
+                base,
+                size: end - base,
+            });
+        }
+        self.module_reservations.push((base, end));
+        self.module_reservations.sort_unstable();
+        Ok(())
+    }
+
+    /// Release one retained explicit-module image span: every committed
+    /// region inside `[base, end)` goes away together with the reservation
+    /// itself, so the holes become allocatable again. The image's function
+    /// table goes with it — unwind metadata must never outlive the memory it
+    /// describes. Exception frames are keyed by thread and stack, not by
+    /// image, so nothing here rekeys them. Reservations refuse overlaps at creation
+    /// and allocations avoid retained holes, so no unrelated region can lie
+    /// inside the span. True when the reservation existed.
+    pub(crate) fn release_module_image(&mut self, base: u64) -> bool {
+        let Some(index) = self
+            .module_reservations
+            .iter()
+            .position(|&(reservation_base, _)| reservation_base == base)
+        else {
+            return false;
+        };
+        let (base, end) = self.module_reservations.remove(index);
+        // Runtime static TLS storage belongs jointly to the module and the
+        // thread. Module unload clears each of its still-live slots before
+        // releasing the corresponding independently owned storage.
+        let released: Vec<_> = self
+            .runtime_tls_slots
+            .extract_if(.., |slot| slot.owner == base)
+            .collect();
+        for slot in released {
+            self.release_runtime_tls_slot(slot);
+        }
+        self.regions
+            .retain(|region| !(base <= region.base && region.base < end));
+        self.function_tables
+            .retain(|table| table.image_base() != base);
+        true
+    }
+
+    /// Configure a synthetic, guest-only GPU VA aperture. No host pointer,
+    /// Metal resource, physical page or CPU/GPU alias is created here.
+    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+        if !matches!(count, 3 | 4) {
+            return Err(0x80004001);
+        }
+        if self.wave48_gpu_count.is_some_and(|old| old != count) {
+            return Err(0x800700aa);
+        }
+        self.wave48_gpu_count = Some(count);
+        // A deliberately bounded software address domain below 40 bits.
+        // These are guest VAs, not Metal GPU addresses or host allocations.
+        Ok((0x10_0000_0000, 0x20_0000_0000 - 1))
+    }
+
+    /// Reserve a half-open span without committing any backing bytes.
+    /// Uses the same collision authority as module and heap placement.
+    pub(crate) fn wave48_reserve_gpu_va(
+        &mut self,
+        requested: u64,
+        size: u64,
+    ) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        const ALIGN: u64 = 0x1_0000;
+        let max = match self.wave48_gpu_count {
+            Some(3) => 16u64 << 30,
+            Some(4) => 24u64 << 30,
+            _ => return Err(MemoryError::AllocationFailed),
+        };
+        if size == 0 || !size.is_multiple_of(ALIGN) || size > max || self.wave48_sparse.len() >= 32
+        {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let intervals = self.occupied_intervals();
+        let base = if requested != 0 {
+            if !requested.is_multiple_of(ALIGN) || requested < LOW {
+                return Err(MemoryError::AllocationFailed);
+            }
+            requested
+        } else {
+            let mut candidate = LOW;
+            for (lo, hi) in intervals.iter().copied() {
+                let stop = candidate.checked_add(size).ok_or(MemoryError::Overflow)?;
+                if stop <= lo {
+                    break;
+                }
+                if candidate < hi {
+                    candidate = hi
+                        .checked_next_multiple_of(ALIGN)
+                        .ok_or(MemoryError::Overflow)?;
+                }
+            }
+            candidate
+        };
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if base < LOW
+            || end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::OverlappingRegion { base, size });
+        }
+        self.wave48_sparse.push((base, end));
+        self.wave48_sparse.sort_unstable();
+        Ok(base)
+    }
+
+    /// Explicit fixture-only teardown of an uncommitted reservation. Do not
+    /// conflate the as-yet-unverified native free contract with this operation.
+    pub(crate) fn wave48_release_gpu_va(&mut self, base: u64) -> bool {
+        let Some(i) = self.wave48_sparse.iter().position(|&(lo, _)| lo == base) else {
+            return false;
+        };
+        self.wave48_sparse.remove(i);
+        true
+    }
+
+    /// Experimental reserve+commit subset. Guest-visible bytes are demand-backed
+    /// by private 4 KiB software pages, not physical Xbox pages or Metal storage.
+    /// Limits are sampled once per address space and are independent of guest VA size.
+    fn wave50_budget(&mut self) -> Wave50Budget {
+        *self
+            .wave50_limits
+            .get_or_insert_with(Wave50Budget::from_host)
+    }
+
+    /// Logical bytes and materialized page payload bytes, not total process RSS.
+    pub(crate) fn wave50_xmem_usage(&self) -> (u64, u64) {
+        let mut logical = 0u64;
+        let mut resident = 0u64;
+        for region in &self.regions {
+            if let RegionData::Wave49 { len, pages } = &region.data {
+                logical += *len as u64;
+                resident += pages.len() as u64 * W49_PAGE as u64;
+            }
+        }
+        (logical, resident)
+    }
+
+    /// Preflight the entire write before any guest bytes change. A write
+    /// needing new pages over budget must fail atomically. This is a per-address
+    /// space payload cap; dense regions and cloned address spaces cost extra.
+    fn wave50_check_new_pages(&mut self, new_pages: u64) -> Result<(), MemoryError> {
+        if new_pages == 0 {
+            return Ok(());
+        }
+        let cap = self.wave50_budget().resident;
+        let (_, used) = self.wave50_xmem_usage();
+        let added = new_pages
+            .checked_mul(W49_PAGE as u64)
+            .ok_or(MemoryError::Overflow)?;
+        if added > cap.saturating_sub(used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        Ok(())
+    }
+
+    /// Reserve and commit a bounded guest-only span.
+    pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        if self.wave48_gpu_count.is_none()
+            || size == 0
+            || !size.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let mut used = 0u64;
+        let mut count = 0;
+        for region in &self.regions {
+            if region.allocation == AllocationKind::Wave49Committed {
+                used = used
+                    .checked_add(region.data.len() as u64)
+                    .ok_or(MemoryError::Overflow)?;
+                count += 1;
+            }
+        }
+        let cap = self.wave50_budget().logical;
+        if count >= W49_MAX_REGIONS || size > cap.saturating_sub(used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let mut base = LOW;
+        for (lo, hi) in self.occupied_intervals() {
+            if base.checked_add(size).ok_or(MemoryError::Overflow)? <= lo {
+                break;
+            }
+            if base < hi {
+                base = hi
+                    .checked_next_multiple_of(W49_ALIGN)
+                    .ok_or(MemoryError::Overflow)?;
+            }
+        }
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let len = usize::try_from(size).map_err(|_| MemoryError::AllocationFailed)?;
+        self.insert_region(
+            base,
+            len,
+            MemoryPermissions::READ_WRITE,
+            &[],
+            AllocationKind::Wave49Committed,
+        )?;
+        Ok(base)
+    }
+
+    /// Explicit fixture release only; native Xbox release flags remain unknown.
+    pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::Wave49Committed)
+    }
+
+    pub(crate) fn map_module_data(&mut self, bytes: &[u8]) -> Result<u64, MemoryError> {
+        let size = bytes.len();
+        if size == 0 || size > MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::ModuleData) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let base = self.find_dynamic_base_aligned(size, ALLOCATION_GRANULARITY)?;
+        self.insert_region(
+            base,
+            size,
+            MemoryPermissions::READ_ONLY,
+            bytes,
+            AllocationKind::ModuleData,
+        )?;
+        Ok(base)
+    }
+
+    pub(crate) fn release_module_data(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::ModuleData)
+    }
+
+    /// Commit zeroed read-write pages for a mapped frame-pipeline buffer. The
+    /// guest cannot release or reprotect them with the virtual-memory APIs.
+    pub(crate) fn map_graphics_allocation(&mut self, size: usize) -> Result<u64, MemoryError> {
+        self.map_dynamic_allocation(
+            0,
+            heap_commit(size),
+            MemoryPermissions::READ_WRITE,
+            AllocationKind::Graphics,
+        )
+    }
+
+    pub(crate) fn release_graphics_allocation(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::Graphics)
     }
 
     pub(crate) fn map_virtual_allocation(
@@ -230,6 +893,15 @@ impl GuestMemory {
         permissions: MemoryPermissions,
     ) -> Result<u64, MemoryError> {
         self.map_dynamic_allocation(requested_base, size, permissions, AllocationKind::Virtual)
+    }
+
+    pub(crate) fn map_xmem_allocation(
+        &mut self,
+        requested_base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<u64, MemoryError> {
+        self.map_dynamic_allocation(requested_base, size, permissions, AllocationKind::Xmem)
     }
 
     /// Bytes mapped in total, held by virtual allocations, and held by heap
@@ -281,23 +953,43 @@ impl GuestMemory {
         }
         self.regions
             .retain(|region| region.allocation != AllocationKind::Heap(heap));
+        self.heap_exact_bytes.retain(|&(owner, _), _| owner != heap);
         true
     }
 
+    /// Heap commits are page granular, reproducing the Windows CRT heap,
+    /// which carves allocations out of page-committed arenas: bytes just
+    /// past a small block stay committed, and guest code that strays a few
+    /// bytes past the exact size - the mingw CRT stdio macros do - completes
+    /// instead of faulting. The exact requested size is tracked separately
+    /// so `heap_allocation_size` keeps answering what the guest asked for.
     pub(crate) fn map_heap_allocation(
         &mut self,
         heap: u64,
         size: usize,
     ) -> Result<u64, MemoryError> {
-        if !self.has_heap(heap) {
+        self.map_heap_allocation_aligned(heap, size, ALLOCATION_GRANULARITY)
+    }
+
+    pub(crate) fn map_heap_allocation_aligned(
+        &mut self,
+        heap: u64,
+        size: usize,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        if !self.has_heap(heap) || alignment == 0 || !alignment.is_power_of_two() {
             return Err(MemoryError::AllocationFailed);
         }
-        self.map_dynamic_allocation(
+        let commit = heap_commit(size);
+        let base = self.map_dynamic_allocation_aligned(
             0,
-            size,
+            commit,
             MemoryPermissions::READ_WRITE,
             AllocationKind::Heap(heap),
-        )
+            alignment,
+        )?;
+        self.heap_exact_bytes.insert((heap, base), size);
+        Ok(base)
     }
 
     fn map_dynamic_allocation(
@@ -306,6 +998,23 @@ impl GuestMemory {
         size: usize,
         permissions: MemoryPermissions,
         allocation: AllocationKind,
+    ) -> Result<u64, MemoryError> {
+        self.map_dynamic_allocation_aligned(
+            requested_base,
+            size,
+            permissions,
+            allocation,
+            ALLOCATION_GRANULARITY,
+        )
+    }
+
+    fn map_dynamic_allocation_aligned(
+        &mut self,
+        requested_base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        allocation: AllocationKind,
+        alignment: u64,
     ) -> Result<u64, MemoryError> {
         // Bound retained host storage independently for each allocation kind.
         let allocated = self.dynamic_bytes(allocation);
@@ -322,7 +1031,7 @@ impl GuestMemory {
         }
 
         let base = if requested_base == 0 {
-            self.find_dynamic_base(size)?
+            self.find_dynamic_base_aligned(size, alignment)?
         } else {
             requested_base
         };
@@ -335,6 +1044,10 @@ impl GuestMemory {
             .iter()
             .filter(|region| match allocation {
                 AllocationKind::Heap(_) => matches!(region.allocation, AllocationKind::Heap(_)),
+                AllocationKind::Virtual | AllocationKind::Xmem => matches!(
+                    region.allocation,
+                    AllocationKind::Virtual | AllocationKind::Xmem
+                ),
                 _ => region.allocation == allocation,
             })
             .map(|region| region.data.len())
@@ -342,17 +1055,60 @@ impl GuestMemory {
     }
 
     fn find_dynamic_base(&self, size: usize) -> Result<u64, MemoryError> {
-        let mut base = 0x0000_0003_0000_0000u64;
-        for region in &self.regions {
+        self.find_dynamic_base_aligned(size, ALLOCATION_GRANULARITY)
+    }
+
+    fn find_dynamic_base_aligned(&self, size: usize, alignment: u64) -> Result<u64, MemoryError> {
+        let granularity = ALLOCATION_GRANULARITY.max(alignment);
+        let mut base = 0x0000_0003_0000_0000u64
+            .checked_next_multiple_of(granularity)
+            .ok_or(MemoryError::Overflow)?;
+        let mut region_index = 0;
+        let mut reservation_index = 0;
+        let combined;
+        let reservations = if self.wave48_sparse.is_empty() {
+            self.module_reservations.as_slice()
+        } else {
+            combined = {
+                let mut all = self.module_reservations.clone();
+                all.extend_from_slice(&self.wave48_sparse);
+                all.sort_unstable();
+                all
+            };
+            combined.as_slice()
+        };
+        loop {
+            let region = self
+                .regions
+                .get(region_index)
+                .map(|region| (region.base, region.base + region.data.len() as u64));
+            let reservation = reservations.get(reservation_index).copied();
+            let Some((interval_base, interval_end)) = (match (region, reservation) {
+                (Some(region), Some(reservation)) => Some(if region.0 <= reservation.0 {
+                    region
+                } else {
+                    reservation
+                }),
+                (Some(region), None) => Some(region),
+                (None, Some(reservation)) => Some(reservation),
+                (None, None) => None,
+            }) else {
+                break;
+            };
             let end = base.checked_add(size as u64).ok_or(MemoryError::Overflow)?;
-            if end <= region.base {
+            if end <= interval_base {
                 return Ok(base);
             }
-            let region_end = region.base + region.data.len() as u64;
-            if base < region_end {
-                base = region_end
-                    .checked_next_multiple_of(ALLOCATION_GRANULARITY)
+            if base < interval_end {
+                base = interval_end
+                    .checked_next_multiple_of(granularity)
                     .ok_or(MemoryError::Overflow)?;
+            }
+            if region.is_some_and(|region| region == (interval_base, interval_end)) {
+                region_index += 1;
+            }
+            if reservation.is_some_and(|reservation| reservation == (interval_base, interval_end)) {
+                reservation_index += 1;
             }
         }
         base.checked_add(size as u64).ok_or(MemoryError::Overflow)?;
@@ -374,36 +1130,61 @@ impl GuestMemory {
             })
             .ok_or(MemoryError::UnmappedAddress(base))?;
         let previous = self.regions[index].data.len();
+        let commit = heap_commit(size);
         let other_bytes = self.dynamic_bytes(AllocationKind::Heap(heap)) - previous;
-        if size > MAX_DYNAMIC_BYTES - other_bytes {
+        if commit > MAX_DYNAMIC_BYTES - other_bytes {
             return Err(MemoryError::AllocationFailed);
         }
 
-        let boundary = self
+        if commit == previous {
+            // Growth or shrink inside the same committed page needs no memory
+            // operation at all: the slack stays committed, exactly as the
+            // Windows heap keeps the arena page committed. Only the exact
+            // requested size tracked for the heap APIs changes.
+            self.heap_exact_bytes.insert((heap, base), size);
+            return Ok(base);
+        }
+
+        let region_boundary = self
             .regions
             .get(index + 1)
             .map_or(u64::MAX, |next| next.base);
-        let destination = if (size as u64) <= boundary - base {
+        let reservation_boundary = self
+            .module_reservations
+            .iter()
+            .chain(self.wave48_sparse.iter())
+            .filter_map(|&(reservation_base, reservation_end)| {
+                if reservation_base <= base && base < reservation_end {
+                    Some(base)
+                } else {
+                    (reservation_base > base).then_some(reservation_base)
+                }
+            })
+            .min()
+            .unwrap_or(u64::MAX);
+        let boundary = region_boundary.min(reservation_boundary);
+        let destination = if (commit as u64) <= boundary - base {
             base
         } else if in_place_only {
             return Err(MemoryError::AllocationFailed);
         } else {
-            self.find_dynamic_base(size)?
+            self.find_dynamic_base(commit)?
         };
 
         let region = &mut self.regions[index];
-        region
-            .data
-            .try_reserve_exact(size.saturating_sub(previous))
+        let data = region.data.dense_mut();
+        data.try_reserve_exact(commit.saturating_sub(previous))
             .map_err(|_| MemoryError::AllocationFailed)?;
-        region.data.resize(size, 0);
-        if size < previous {
-            region.data.shrink_to_fit();
+        data.resize(commit, 0);
+        if commit < previous {
+            data.shrink_to_fit();
         }
         if destination != base {
             region.base = destination;
             self.regions.sort_by_key(|region| region.base);
         }
+        self.heap_exact_bytes.remove(&(heap, base));
+        self.heap_exact_bytes.insert((heap, destination), size);
         Ok(destination)
     }
 
@@ -417,34 +1198,322 @@ impl GuestMemory {
     }
 
     pub(crate) fn release_thread_region(&mut self, base: u64) -> bool {
-        self.release_dynamic_allocation(base, AllocationKind::Thread)
+        if !self.release_dynamic_allocation(base, AllocationKind::Thread) {
+            return false;
+        }
+        // A worker owns its pointer array. If it exits before a runtime DLL
+        // unloads, its DLL storage is reclaimed when that array is released.
+        self.release_runtime_tls_array(base);
+        true
+    }
+
+    /// Drop the runtime TLS of a terminated thread even if its pointer array
+    /// is part of the fixed initial process layout rather than a worker region.
+    pub(crate) fn release_runtime_tls_array(&mut self, base: u64) {
+        let released: Vec<_> = self
+            .runtime_tls_slots
+            .extract_if(.., |slot| slot.array == base)
+            .collect();
+        for slot in released {
+            self.release_runtime_tls_slot(slot);
+        }
+    }
+
+    fn release_runtime_tls_slot(&mut self, slot: RuntimeTlsSlot) {
+        let address = slot.array + u64::from(slot.index) * 8;
+        // Worker cleanup may already have removed its pointer array; there
+        // is no slot left to clear in that case.
+        if self.can_write(address, 8) {
+            self.write_u64(address, 0)
+                .expect("mapped writable static TLS slot");
+        }
+        if let Some(storage) = slot.storage {
+            self.release_dynamic_allocation(storage, AllocationKind::Thread);
+        }
+    }
+
+    pub(crate) fn record_runtime_tls_slot(
+        &mut self,
+        owner: u64,
+        array: u64,
+        index: u32,
+        storage: Option<u64>,
+    ) {
+        self.runtime_tls_slots.push(RuntimeTlsSlot {
+            owner,
+            array,
+            index,
+            storage,
+        });
+    }
+
+    pub(crate) fn reserve_initial_tls_index(&mut self, index: u32) {
+        self.initial_tls_indexes.insert(index);
+    }
+
+    pub(crate) fn runtime_tls_index_in_use(&self, index: u32) -> bool {
+        self.initial_tls_indexes.contains(&index)
+            || self
+                .runtime_tls_slots
+                .iter()
+                .any(|slot| slot.index == index)
     }
 
     pub(crate) fn release_virtual_allocation(&mut self, base: u64) -> bool {
         self.release_dynamic_allocation(base, AllocationKind::Virtual)
     }
 
+    pub(crate) fn release_xmem_allocation(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::Xmem)
+    }
+
     pub(crate) fn release_heap_allocation(&mut self, heap: u64, base: u64) -> bool {
         self.release_dynamic_allocation(base, AllocationKind::Heap(heap))
     }
 
-    pub(crate) fn heap_allocation_size(&self, heap: u64, base: u64) -> Option<usize> {
-        self.regions
+    /// Base of the image allocation a region belongs to, when Xenora knows
+    /// it as part of the main image or of an explicit module reservation.
+    fn image_allocation_base(&self, region: &MappedRegion) -> Option<u64> {
+        if region.allocation != AllocationKind::ImageOrStatic {
+            return None;
+        }
+        if let Some(image) = self.main_image {
+            let image_end = image.base.checked_add(u64::from(image.size))?;
+            if image.base <= region.base && region.base < image_end {
+                return Some(image.base);
+            }
+        }
+        self.module_reservations
             .iter()
-            .find(|region| region.base == base && region.allocation == AllocationKind::Heap(heap))
-            .map(|region| region.data.len())
+            .find(|&&(base, end)| base <= region.base && region.base < end)
+            .map(|&(base, _)| base)
+    }
+
+    fn allocation_identity(&self, region: &MappedRegion) -> u64 {
+        self.image_allocation_base(region)
+            .unwrap_or(region.allocation_base)
+    }
+
+    /// Describe the committed region containing `address`. Holes in retained
+    /// module reservations are not committed memory and therefore return none.
+    pub(crate) fn committed_region_info(&self, address: u64) -> Option<CommittedRegionInfo> {
+        let (_, region) = self.first_ending_after(address)?;
+        if region.base > address || region.data.is_empty() {
+            return None;
+        }
+        let end = region.base.checked_add(region.data.len() as u64)?;
+        Some(CommittedRegionInfo {
+            base: region.base,
+            end,
+            allocation_base: self.allocation_identity(region),
+            permissions: region.permissions,
+            image: self.image_allocation_base(region).is_some(),
+        })
+    }
+
+    /// Validate the already page-rounded `[start, end)` span for a protection
+    /// change and return the first page's current permissions. No mutation is
+    /// made, so a service can validate its output pointer before committing.
+    pub(crate) fn validate_committed_protection_range(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<MemoryPermissions, ProtectionError> {
+        if end <= start {
+            return Err(ProtectionError::Overflow);
+        }
+        let len = usize::try_from(end - start).map_err(|_| ProtectionError::Overflow)?;
+        let pieces = self
+            .resolve(start, len, None)
+            .map_err(|error| match error {
+                MemoryError::UnmappedAddress(address) => ProtectionError::Unmapped(address),
+                _ => ProtectionError::Overflow,
+            })?;
+        let first = pieces
+            .first()
+            .and_then(|&(index, _, _)| self.regions.get(index))
+            .ok_or(ProtectionError::Unmapped(start))?;
+        let old = first.permissions;
+        if !matches!(
+            first.allocation,
+            AllocationKind::ImageOrStatic | AllocationKind::Virtual
+        ) {
+            return Err(ProtectionError::UnsupportedAllocation);
+        }
+        let identity = (first.allocation, self.allocation_identity(first));
+        for &(index, _, _) in &pieces {
+            let region = &self.regions[index];
+            if (region.allocation, self.allocation_identity(region)) != identity {
+                return Err(ProtectionError::CrossesAllocations);
+            }
+        }
+        Ok(old)
+    }
+
+    /// Change permissions over the already page-rounded `[start, end)` span.
+    /// The caller has validated the public arguments. Complete committed
+    /// coverage and one allocation ownership domain are checked before
+    /// mutating, so an invalid span leaves every region unchanged.
+    pub(crate) fn protect_committed_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        permissions: MemoryPermissions,
+    ) -> Result<MemoryPermissions, ProtectionError> {
+        let len = usize::try_from(end - start).map_err(|_| ProtectionError::Overflow)?;
+        let pieces = self
+            .resolve(start, len, None)
+            .map_err(|error| match error {
+                MemoryError::UnmappedAddress(address) => ProtectionError::Unmapped(address),
+                _ => ProtectionError::Overflow,
+            })?;
+        let old = self.validate_committed_protection_range(start, end)?;
+
+        let regions = std::mem::take(&mut self.regions);
+        let mut rebuilt = Vec::with_capacity(regions.len() + pieces.len() * 2);
+        for mut region in regions {
+            let region_end = region.base + region.data.len() as u64;
+            if region.data.is_empty() || end <= region.base || region_end <= start {
+                rebuilt.push(region);
+                continue;
+            }
+            if start <= region.base && region_end <= end {
+                region.permissions = permissions;
+                rebuilt.push(region);
+                continue;
+            }
+
+            let middle_start = start.max(region.base);
+            let middle_end = end.min(region_end);
+            let base = region.base;
+            let allocation = region.allocation;
+            let allocation_base = region.allocation_base;
+            let old_permissions = region.permissions;
+            let RegionData::Dense(data) = region.data else {
+                unreachable!("protection validation refuses committed XMem allocations");
+            };
+            let mut push_piece = |piece_base: u64, offset: usize, len: usize, piece_permissions| {
+                if len != 0 {
+                    rebuilt.push(MappedRegion {
+                        base: piece_base,
+                        data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                        permissions: piece_permissions,
+                        allocation,
+                        allocation_base,
+                    });
+                }
+            };
+            let prefix_len = (middle_start - base) as usize;
+            push_piece(base, 0, prefix_len, old_permissions);
+            let middle_offset = prefix_len;
+            let middle_len = (middle_end - middle_start) as usize;
+            push_piece(middle_start, middle_offset, middle_len, permissions);
+            let suffix_offset = middle_offset + middle_len;
+            let suffix_len = (region_end - middle_end) as usize;
+            push_piece(middle_end, suffix_offset, suffix_len, old_permissions);
+        }
+        self.regions = rebuilt;
+        Ok(old)
+    }
+
+    pub(crate) fn heap_allocation_size(&self, heap: u64, base: u64) -> Option<usize> {
+        self.regions.iter().find(|region| {
+            region.base == base && region.allocation == AllocationKind::Heap(heap)
+        })?;
+        self.heap_exact_bytes.get(&(heap, base)).copied()
     }
 
     fn release_dynamic_allocation(&mut self, base: u64, allocation: AllocationKind) -> bool {
-        let Some(index) = self
-            .regions
+        if allocation == AllocationKind::Virtual {
+            let before = self.regions.len();
+            // VirtualProtect may split one virtual allocation into adjacent
+            // regions. Its original allocation base, not the current piece
+            // base, is the ownership key. Other allocation kinds cannot be
+            // split by the supported protection surface, and heap allocations
+            // may share a base while empty, so they keep exact-base removal.
+            self.regions.retain(|region| {
+                !(region.allocation == allocation && region.allocation_base == base)
+            });
+            return self.regions.len() != before;
+        }
+        // Equal-base empty heap markers can form a small cluster, but the
+        // sorted table lets the search skip every unrelated region.
+        let first = self.regions.partition_point(|region| region.base < base);
+        let end = self.regions.partition_point(|region| region.base <= base);
+        let Some(index) = self.regions[first..end]
             .iter()
-            .position(|region| region.base == base && region.allocation == allocation)
+            .position(|region| region.allocation == allocation)
+            .map(|index| first + index)
         else {
             return false;
         };
-        self.regions.remove(index);
+        let removed = self.regions.remove(index).allocation;
+        if let AllocationKind::Heap(heap) = removed
+            // Empty markers may share a base with another live allocation.
+            // Keeping a stale zero is harmless, whereas erasing the record
+            // could hide that other allocation's exact size.
+            && self.heap_exact_bytes.get(&(heap, base)).copied() != Some(0)
+        {
+            self.heap_exact_bytes.remove(&(heap, base));
+        }
         true
+    }
+
+    /// The first region, in table order, that ends after `address`: where
+    /// every data access and the resolver start (#102). It is the region a
+    /// scan from the front would find. The first [`FRONT_SCAN`] regions are checked in order, as
+    /// that scan would; past them, the region is located by binary search.
+    ///
+    /// The table is sorted by base, and no region's base lies strictly
+    /// inside another region. Every way the table changes keeps that true:
+    /// `insert_region` refuses an overlap, which includes a base strictly
+    /// inside a non-empty region; a dynamic base is placed outside every
+    /// region, and only an empty allocation may share a base; a block grows
+    /// in place only up to the base of the next region in the table; and
+    /// removal keeps the order. Mappings may still overlap, but only when
+    /// they share a base, which is what an empty heap block grown in place
+    /// over the mapping at its base does.
+    ///
+    /// Let `b` be the largest base at or below `address`. A region with a
+    /// smaller base cannot reach past `address`: it would then contain `b`.
+    /// So the region found is the first of those based at `b` that ends
+    /// after `address`, if there is one, or else the next region in the
+    /// table, which starts above `address`.
+    #[inline]
+    fn first_ending_after(&self, address: u64) -> Option<(usize, &MappedRegion)> {
+        let regions = &self.regions;
+        let front = regions.len().min(FRONT_SCAN);
+        let found = regions[..front]
+            .iter()
+            .enumerate()
+            .find(|(_, region)| region.base + region.data.len() as u64 > address);
+        if found.is_some() || regions.len() <= FRONT_SCAN {
+            // Found, or the scan has seen every region.
+            return found;
+        }
+        let index = self.search_ending_after(address)?;
+        Some((index, &regions[index]))
+    }
+
+    /// [`Self::first_ending_after`] past the front of the table, kept out of
+    /// line so that the front scan inlines into every access.
+    #[inline(never)]
+    fn search_ending_after(&self, address: u64) -> Option<usize> {
+        let regions = &self.regions;
+        let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
+        let above = regions.partition_point(|region| region.base <= address);
+        if let Some(last) = above.checked_sub(1) {
+            // The regions based at `b` end at `above`; they are usually one.
+            let base = regions[last].base;
+            let mut group = last;
+            while group > 0 && regions[group - 1].base == base {
+                group -= 1;
+            }
+            if let Some(offset) = regions[group..above].iter().position(ends_after) {
+                return Some(group + offset);
+            }
+        }
+        (above < regions.len()).then_some(above)
     }
 
     pub(crate) fn check_write(&self, address: u64, size: usize) -> Result<(), MemoryError> {
@@ -481,7 +1550,12 @@ impl GuestMemory {
         }
         let mut pieces = Vec::new();
         let mut cursor = address;
-        for (index, region) in self.regions.iter().enumerate() {
+        // Every region before this one ends at or before `address`, so the
+        // loop below would skip it.
+        let start = self
+            .first_ending_after(address)
+            .map_or(self.regions.len(), |(index, _)| index);
+        for (index, region) in self.regions.iter().enumerate().skip(start) {
             let region_end = region.base + region.data.len() as u64;
             if region_end <= cursor {
                 continue;
@@ -489,10 +1563,14 @@ impl GuestMemory {
             if region.base > cursor {
                 break;
             }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
             let permitted = match required {
                 None => true,
-                Some("read") => region.permissions.read,
-                Some("write") => region.permissions.write,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
                 Some(_) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {
@@ -519,8 +1597,9 @@ impl GuestMemory {
     ) -> Result<(), MemoryError> {
         let mut done = 0;
         for (index, offset, take) in self.resolve(address, dst.len(), required)? {
-            dst[done..done + take]
-                .copy_from_slice(&self.regions[index].data[offset..offset + take]);
+            self.regions[index]
+                .data
+                .read(offset, &mut dst[done..done + take]);
             done += take;
         }
         Ok(())
@@ -532,11 +1611,82 @@ impl GuestMemory {
         src: &[u8],
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
+        let pieces = self.resolve(address, src.len(), required)?;
         let mut done = 0;
-        for (index, offset, take) in self.resolve(address, src.len(), required)? {
-            self.regions[index].data[offset..offset + take]
-                .copy_from_slice(&src[done..done + take]);
+        let mut new_pages = 0u64;
+        for &(index, offset, take) in &pieces {
+            new_pages = new_pages
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave50_new_pages(offset, &src[done..done + take]),
+                )
+                .ok_or(MemoryError::Overflow)?;
             done += take;
+        }
+        self.wave50_check_new_pages(new_pages)?;
+        done = 0;
+        for (index, offset, take) in pieces {
+            self.regions[index]
+                .data
+                .write(offset, &src[done..done + take]);
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// True only for a nonempty writable span entirely backed by sparse
+    /// committed memory. Ordinary mappings keep the CRT transfer policy.
+    pub(crate) fn is_sparse_fill_span(&self, address: u64, len: u64) -> bool {
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        len != 0
+            && self
+                .resolve(address, len, Some("write"))
+                .is_ok_and(|pieces| {
+                    !pieces.is_empty()
+                        && pieces.iter().all(|&(index, _, _)| {
+                            self.regions[index].allocation == AllocationKind::Wave49Committed
+                        })
+                })
+    }
+
+    /// Fill guest memory without allocating a temporary buffer of guest-selected size.
+    /// Validate every destination byte and preflight new sparse backing before
+    /// modifying anything, including when the fill crosses region boundaries.
+    pub(crate) fn wave51_fill_bytes(
+        &mut self,
+        address: u64,
+        len: u64,
+        byte: u8,
+    ) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(len).map_err(|_| MemoryError::Overflow)?;
+        let pieces = match self.resolve(address, len, Some("write")) {
+            Ok(pieces) => pieces,
+            Err(error) => {
+                if let MemoryError::UnmappedAddress(at) = error {
+                    self.write_fault = Some(at);
+                }
+                return Err(error);
+            }
+        };
+        let mut needed = 0u64;
+        for &(index, offset, take) in &pieces {
+            needed = needed
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave51_fill_new_pages(offset, take, byte),
+                )
+                .ok_or(MemoryError::Overflow)?;
+        }
+        self.wave50_check_new_pages(needed)?;
+        for (index, offset, take) in pieces {
+            self.regions[index].data.wave51_fill(offset, take, byte);
         }
         Ok(())
     }
@@ -546,7 +1696,9 @@ impl GuestMemory {
         if let Some((index, range)) = self.contiguous_region(address, src.len())
             && self.regions[index].permissions.write
         {
-            self.regions[index].data[range].copy_from_slice(src);
+            let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
+            self.wave50_check_new_pages(new_pages)?;
+            self.regions[index].data.write(range.start, src);
             return Ok(());
         }
         let result = self.write_checked(address, src, Some("write"));
@@ -556,12 +1708,33 @@ impl GuestMemory {
         result
     }
 
+    /// Return whether the complete span is writable without mutating it.
+    pub(crate) fn can_write(&self, address: u64, len: usize) -> bool {
+        self.resolve(address, len, Some("write")).is_ok()
+    }
+
+    /// Return whether the complete span is readable without mutating it.
+    pub(crate) fn can_read(&self, address: u64, len: usize) -> bool {
+        self.resolve(address, len, Some("read")).is_ok()
+    }
+
+    /// Validate a complete guest span without mutating it, preserving the
+    /// exact unmapped, permission or overflow error from the shared resolver.
+    pub(crate) fn validate_access(
+        &self,
+        address: u64,
+        len: usize,
+        required: &'static str,
+    ) -> Result<(), MemoryError> {
+        self.resolve(address, len, Some(required)).map(|_| ())
+    }
+
     /// Read raw bytes from guest memory at the specified address, checking permissions.
     pub fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((index, range)) = self.contiguous_region(address, dst.len())
             && self.regions[index].permissions.read
         {
-            dst.copy_from_slice(&self.regions[index].data[range]);
+            self.regions[index].data.read(range.start, dst);
             return Ok(());
         }
         self.read_checked(address, dst, Some("read"))
@@ -570,11 +1743,7 @@ impl GuestMemory {
     // Only the first eligible mapping may supply the whole span. Otherwise
     // the checked resolver must preserve split-access and overlap priority.
     fn contiguous_region(&self, address: u64, len: usize) -> Option<(usize, Range<usize>)> {
-        let (index, region) = self
-            .regions
-            .iter()
-            .enumerate()
-            .find(|(_, region)| region.base + region.data.len() as u64 > address)?;
+        let (index, region) = self.first_ending_after(address)?;
         let offset = usize::try_from(address.checked_sub(region.base)?).ok()?;
         let end = offset.checked_add(len)?;
         (end <= region.data.len()).then_some((index, offset..end))
@@ -583,6 +1752,10 @@ impl GuestMemory {
     /// Read an instruction byte from guest memory, verifying execute permission.
     pub fn fetch_instruction_byte(&self, address: u64) -> Result<u8, MemoryError> {
         address.checked_add(1).ok_or(MemoryError::Overflow)?;
+        // Instruction fetch keeps the scan from the front (#102). Every form
+        // of the search tried here made the translator's decoding 7-10 %
+        // slower in `dbt_bench`, where the table has three regions; a
+        // program's code is usually in its image, near the front.
         let region = self
             .regions
             .iter()
@@ -595,7 +1768,11 @@ impl GuestMemory {
                 required: "execute",
             });
         }
-        Ok(region.data[(address - region.base) as usize])
+        let mut byte = [0u8; 1];
+        region
+            .data
+            .read((address - region.base) as usize, &mut byte);
+        Ok(byte[0])
     }
 
     /// Read a 64-bit integer (little endian) from guest memory.
@@ -666,7 +1843,120 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn occupied_intervals_coalesce_committed_regions_inside_reservations() {
+        use crate::memory::MemoryPermissions;
+        let mut memory = crate::memory::GuestMemory::new();
+        // Committed headers and sections inside the retained module span, as
+        // batch mapping leaves them.
+        memory
+            .map_region(0x180_0000_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0000_1000, 4096, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(0x180_0000_0000, 0x180_0000_8000)
+            .unwrap();
+        // An adjacent unrelated allocation and a disjoint one.
+        memory
+            .map_region(0x180_0000_8000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let intervals = memory.occupied_intervals();
+        // No two emitted intervals overlap, and the union is exact: the small
+        // disjoint region stays its own interval, while everything inside or
+        // adjacent to the reservation merges into one span.
+        assert!(intervals.contains(&(0x10000, 0x11000)));
+        assert!(intervals.contains(&(0x180_0000_0000, 0x180_0000_9000)));
+        for pair in intervals.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "overlapping emission: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn release_module_image_reclaims_the_span_and_keeps_unrelated_regions() {
+        use crate::memory::MemoryPermissions;
+        let mut memory = crate::memory::GuestMemory::new();
+        // An unrelated virtual allocation before and after the module span.
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0001_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Committed headers and one section inside the retained module span.
+        memory
+            .map_region(0x180_0000_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0000_1000, 4096, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(0x180_0000_0000, 0x180_0000_8000)
+            .unwrap();
+        assert!(memory.release_module_image(0x180_0000_0000));
+        // The reservation and its committed regions are gone.
+        assert!(memory.read_u64(0x180_0000_0000).is_err());
+        assert!(memory.read_u64(0x180_0000_1000).is_err());
+        // Unrelated allocations survive.
+        assert!(memory.read_u64(0x10000).is_ok());
+        assert!(memory.read_u64(0x180_0001_0000).is_ok());
+        // The holes are allocatable again, including inside the old span.
+        assert!(
+            memory
+                .map_region(0x180_0000_4000, 4096, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+        // A second release of the same base reports absence.
+        assert!(!memory.release_module_image(0x180_0000_0000));
+    }
+
     use super::*;
+
+    #[test]
+    fn runtime_tls_storage_releases_with_either_owner() {
+        let mut memory = GuestMemory::new();
+        let module = 0x180_0000_0000;
+        memory
+            .reserve_module_image_span(module, module + 0x10000)
+            .unwrap();
+        let first_array = memory
+            .map_thread_region(0x30000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let second_array = memory
+            .map_thread_region(0x40000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let first_storage = memory
+            .map_thread_region(0x50000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let second_storage = memory
+            .map_thread_region(0x60000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let unrelated = memory
+            .map_thread_region(0x70000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(first_array + 8, first_storage).unwrap();
+        memory.write_u64(second_array + 8, second_storage).unwrap();
+        memory.record_runtime_tls_slot(module, first_array, 1, Some(first_storage));
+        memory.record_runtime_tls_slot(module, second_array, 1, Some(second_storage));
+        memory.write_u64(second_array + 16, 1).unwrap();
+        memory.record_runtime_tls_slot(module, second_array, 2, None);
+        assert!(memory.release_thread_region(first_array));
+        assert!(memory.read_u64(first_storage).is_err());
+        assert!(memory.runtime_tls_index_in_use(1));
+        // Changing a guest pointer must never change the storage owner.
+        memory.write_u64(second_array + 8, unrelated).unwrap();
+        assert!(memory.release_module_image(module));
+        assert_eq!(memory.read_u64(second_array + 8), Ok(0));
+        assert_eq!(memory.read_u64(second_array + 16), Ok(0));
+        assert!(memory.read_u64(second_storage).is_err());
+        assert_eq!(memory.read_u64(unrelated), Ok(0));
+        assert!(!memory.runtime_tls_index_in_use(1));
+        assert!(!memory.runtime_tls_index_in_use(2));
+    }
 
     #[test]
     fn private_heap_destruction_reclaims_only_owned_regions() {
@@ -677,6 +1967,10 @@ mod tests {
         let retained = memory.map_heap_allocation(peer, 16).unwrap();
         assert!(!memory.release_heap_allocation(peer, address));
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, address), None);
+        // A release attempt on the wrong heap must not erase the owner's
+        // exact-size record. LocalFree's fixed-handle fallback relies on this
+        // when a guest passes the backing address of a movable allocation.
+        assert_eq!(memory.heap_allocation_size(private, address), Some(16));
         assert!(!memory.destroy_private_heap(PROCESS_HEAP));
         assert!(memory.destroy_private_heap(private));
         assert!(!memory.destroy_private_heap(private));
@@ -684,6 +1978,81 @@ mod tests {
         assert!(memory.read_u8(address).is_err());
         assert_eq!(memory.read_u8(retained), Ok(0));
         assert_ne!(memory.create_private_heap(0).unwrap(), private);
+    }
+
+    #[test]
+    fn protection_rejects_unsupported_allocation_ownership() {
+        let mut memory = GuestMemory::new();
+        let heap = memory.map_heap_allocation(PROCESS_HEAP, 0x1000).unwrap();
+        let xmem = memory
+            .map_xmem_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for base in [heap, xmem] {
+            assert_eq!(
+                memory.validate_committed_protection_range(base, base + 0x1000),
+                Err(ProtectionError::UnsupportedAllocation)
+            );
+            memory.write_u8(base, 0x5a).unwrap();
+        }
+    }
+
+    #[test]
+    fn xmem_allocations_have_a_distinct_owner_and_share_the_virtual_budget() {
+        let mut memory = GuestMemory::new();
+        let before = memory.usage().1;
+        let virtual_base = memory
+            .map_virtual_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let xmem_base = memory
+            .map_xmem_allocation(0, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_ne!(virtual_base, xmem_base);
+        assert_eq!(memory.usage().1, before + 0x3000);
+
+        assert!(!memory.release_virtual_allocation(xmem_base));
+        assert!(!memory.release_xmem_allocation(virtual_base));
+        assert_eq!(memory.read_u8(xmem_base), Ok(0));
+        assert_eq!(memory.read_u8(virtual_base), Ok(0));
+
+        assert!(memory.release_xmem_allocation(xmem_base));
+        assert!(memory.release_virtual_allocation(virtual_base));
+        assert_eq!(memory.usage().1, before);
+    }
+
+    #[test]
+    fn heap_allocations_commit_page_slack_but_report_exact_sizes() {
+        // The Windows CRT heap carves blocks out of page-committed arenas, so
+        // the bytes just past a small allocation are committed zeroes rather
+        // than a fault (#1421). The heap APIs keep reporting the exact
+        // requested size regardless.
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 8).unwrap();
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(8));
+        for at in [base, base + 8, base + 4095] {
+            assert_eq!(memory.read_u8(at), Ok(0));
+            assert_eq!(memory.write_u8(at, 0xaa), Ok(()));
+        }
+        assert_eq!(
+            memory.read_u8(base + 4096),
+            Err(MemoryError::UnmappedAddress(base + 4096))
+        );
+        // A zero-length request stays a zero-length marker: no byte of it is
+        // committed, and it can share its base with other empty markers.
+        let empty = memory.map_heap_allocation(PROCESS_HEAP, 0).unwrap();
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, empty), Some(0));
+        // Growth inside the committed page is a pure in-place size change:
+        // the base cannot move, even when a move is allowed.
+        let grown = memory
+            .resize_heap_allocation(PROCESS_HEAP, base, 4000, false)
+            .unwrap();
+        assert_eq!(grown, base);
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(4000));
+        assert_eq!(memory.read_u8(base), Ok(0xaa));
+        assert_eq!(
+            memory.resize_heap_allocation(PROCESS_HEAP, base, 0, true),
+            Ok(base)
+        );
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(0));
     }
 
     #[test]
@@ -712,6 +2081,301 @@ mod tests {
             Ok(moved)
         );
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, moved), Some(1));
+    }
+
+    #[test]
+    fn wave49_demand_backing_zero_cross_page_clone_release() {
+        let mut m = GuestMemory::new();
+        let large = 0x4940_0000u64;
+        assert!(m.wave49_commit_gpu_va(large).is_err());
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let c = m.wave49_commit_gpu_va(large).unwrap();
+        assert_eq!(c, b + (24u64 << 30));
+        assert_eq!(c % W49_ALIGN, 0);
+        assert!(m.read_u8(a).is_err());
+        assert_eq!(m.read_u64(c), Ok(0));
+        assert_eq!(m.read_u64(c + large - 8), Ok(0));
+        assert!(m.fetch_instruction_byte(c).is_err());
+        let at = c + W49_PAGE as u64 - 3;
+        m.write_u64(at, 0x1234_5678_9abc_def0).unwrap();
+        assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        let r = m.regions.iter().find(|r| r.base == c).unwrap();
+        match &r.data {
+            RegionData::Wave49 { pages, .. } => assert_eq!(pages.len(), 2),
+            _ => panic!("expected demand-backed region"),
+        }
+        let mut clone = m.clone();
+        clone.write_u64(at, 42).unwrap();
+        assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(clone.read_u64(at), Ok(42));
+        assert!(m.write_u64(c + large - 4, 1).is_err());
+        assert_eq!(m.read_u64(c + large - 8), Ok(0));
+        assert!(!m.wave49_release_gpu_va(c + W49_ALIGN));
+        assert!(!m.wave48_release_gpu_va(c));
+        assert!(m.wave49_release_gpu_va(c));
+        assert!(m.read_u8(c).is_err());
+        assert_eq!(m.wave49_commit_gpu_va(large), Ok(c));
+        assert_eq!(m.read_u64(at), Ok(0));
+    }
+
+    #[test]
+    fn wave49_alignment_budget_and_zero_reclaim() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: W49_MAX_COMMITTED,
+            resident: W49_PAGE as u64,
+        });
+        let (lo, _) = m.wave48_configure_gpu_va(4).unwrap();
+        m.map_region(lo, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(m.wave49_commit_gpu_va(1).is_err());
+        assert!(m.wave49_commit_gpu_va(0).is_err());
+        let c = m.wave49_commit_gpu_va(W49_MAX_COMMITTED).unwrap();
+        assert_eq!(c, lo + W49_ALIGN);
+        assert!(m.wave49_commit_gpu_va(W49_ALIGN).is_err());
+        m.write_u8(c, 7).unwrap();
+        m.write_bytes(c, &[0; W49_PAGE]).unwrap();
+        match &m.regions.iter().find(|r| r.base == c).unwrap().data {
+            RegionData::Wave49 { pages, .. } => assert!(pages.is_empty()),
+            _ => panic!("expected demand-backed region"),
+        }
+        assert_eq!(m.read_u8(c), Ok(0));
+        assert!(
+            m.map_region(c + W49_ALIGN, 4096, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(m.wave49_release_gpu_va(c));
+        assert_eq!(m.wave49_commit_gpu_va(W49_ALIGN), Ok(c));
+    }
+
+    #[test]
+    fn wave51_large_zero_fill_reclaims_pages_and_preserves_edges() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4u64 << 30,
+            resident: 4 * W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let size = 2u64 << 30;
+        let p = m.wave49_commit_gpu_va(size).unwrap();
+        m.write_u8(p, 1).unwrap();
+        m.write_u8(p + 10, 2).unwrap();
+        m.write_u8(p + 65536, 3).unwrap();
+        m.write_u8(p + size - 1, 4).unwrap();
+        m.wave51_fill_bytes(p + 1, size - 2, 0).unwrap();
+        assert_eq!(m.read_u8(p), Ok(1));
+        assert_eq!(m.read_u8(p + 10), Ok(0));
+        assert_eq!(m.read_u8(p + 65536), Ok(0));
+        assert_eq!(m.read_u8(p + size - 1), Ok(4));
+        assert_eq!(m.wave50_xmem_usage(), (size, 2 * W49_PAGE as u64));
+        m.wave51_fill_bytes(p, size, 0).unwrap();
+        assert_eq!(m.wave50_xmem_usage(), (size, 0));
+    }
+
+    #[test]
+    fn wave51_fill_preflights_permissions_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 2 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        m.wave51_fill_bytes(p + 3, 10, 0xab).unwrap();
+        assert_eq!(m.read_u8(p + 2), Ok(0));
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + 12), Ok(0xab));
+        assert_eq!(m.read_u8(p + 13), Ok(0));
+        assert_eq!(
+            m.wave51_fill_bytes(p, 2 * W49_PAGE as u64, 0xcd),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + W49_PAGE as u64), Ok(0));
+        assert!(m.wave51_fill_bytes(p, W49_ALIGN + 1, 0).is_err());
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert!(m.wave51_fill_bytes(u64::MAX, 2, 0).is_err());
+        assert_eq!(m.wave51_fill_bytes(0, 0, 0xff), Ok(()));
+        m.map_region(0x10000, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.map_region(0x10010, 16, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        m.write_u8(0x10000, 9).unwrap();
+        assert!(m.wave51_fill_bytes(0x10000, 32, 1).is_err());
+        assert_eq!(m.read_u8(0x10000), Ok(9));
+        m.wave51_fill_bytes(0x10000, 16, 5).unwrap();
+        assert_eq!(m.read_u8(0x1000f), Ok(5));
+    }
+
+    #[test]
+    fn wave50_large_commits_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 16u64 << 30,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let c = m.wave49_commit_gpu_va(0x4940_0000).unwrap();
+        let d = m.wave49_commit_gpu_va(0x8970_0000).unwrap();
+        assert_eq!(a + (24u64 << 30), b);
+        assert_eq!(b + (24u64 << 30), c);
+        assert_eq!(d, c + 0x4940_0000);
+        assert_eq!(d % W49_ALIGN, 0);
+        assert_eq!(m.wave50_xmem_usage(), (0xd2b0_0000, 0));
+        assert_eq!(m.read_u64(d + 0x8970_0000 - 8), Ok(0));
+        m.write_u8(c, 7).unwrap();
+        assert_eq!(m.wave50_xmem_usage().1, W49_PAGE as u64);
+        assert_eq!(m.write_u8(d, 1), Err(MemoryError::AllocationFailed));
+        assert_eq!(m.read_u8(d), Ok(0));
+        // A failing cross-page write may not modify its already-backed prefix.
+        assert_eq!(
+            m.write_u64(c + W49_PAGE as u64 - 4, u64::MAX),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u64(c + W49_PAGE as u64 - 4), Ok(0));
+        m.write_bytes(c, &[0; W49_PAGE]).unwrap();
+        m.write_u8(d, 9).unwrap();
+        assert_eq!(m.read_u8(d), Ok(9));
+        assert!(m.wave49_release_gpu_va(d));
+        assert_eq!(m.wave50_xmem_usage(), (0x4940_0000, 0));
+    }
+
+    #[test]
+    fn wave50_configured_logical_budget_and_length_granularity() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        assert!(m.wave49_commit_gpu_va(65535).is_err());
+        let p = m.wave49_commit_gpu_va(65536).unwrap();
+        let q = m.wave49_commit_gpu_va(3 * W49_ALIGN).unwrap();
+        assert_eq!(q, p + W49_ALIGN);
+        assert!(m.wave49_commit_gpu_va(W49_ALIGN).is_err());
+        assert!(m.wave49_release_gpu_va(q));
+        assert_eq!(m.wave49_commit_gpu_va(3 * W49_ALIGN), Ok(q));
+    }
+
+    #[test]
+    fn wave48_sparse_reservations_are_uncommitted_and_exclusive() {
+        let mut m = GuestMemory::new();
+        let size = 24u64 << 30;
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        let (low, high) = m.wave48_configure_gpu_va(4).unwrap();
+        let before = m.usage();
+        let a = m.wave48_reserve_gpu_va(0, size).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, size).unwrap();
+        assert_eq!(a, low);
+        assert_eq!(b, a + size);
+        assert!(b + size - 1 <= high);
+        assert_eq!(m.usage(), before);
+        assert!(m.read_u8(a).is_err());
+        assert!(
+            m.map_region(a, 65536, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(m.reserve_module_image_span(a, a + 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(a, 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        assert!(m.wave48_configure_gpu_va(3).is_err());
+        assert!(!m.wave48_release_gpu_va(a + 65536));
+        assert!(m.wave48_release_gpu_va(a));
+        assert!(!m.wave48_release_gpu_va(a));
+        assert_eq!(m.wave48_reserve_gpu_va(0, size), Ok(a));
+        assert_eq!(m.usage(), before);
+    }
+    #[test]
+    fn wave48_sparse_validation_and_static_collision() {
+        let mut m = GuestMemory::new();
+        assert!(m.wave48_configure_gpu_va(2).is_err());
+        let (low, _) = m.wave48_configure_gpu_va(3).unwrap();
+        m.map_region(low, 65536, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(m.wave48_reserve_gpu_va(0, 0).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 1).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 24u64 << 30).is_err());
+        assert!(m.wave48_reserve_gpu_va(low, 65536).is_err());
+        assert_eq!(m.wave48_reserve_gpu_va(0, 65536), Ok(low + 65536));
+        assert_eq!(m.wave48_configure_gpu_va(3).unwrap().0, low);
+        assert!(m.wave48_reserve_gpu_va(u64::MAX - 65535, 65536).is_err());
+    }
+
+    #[test]
+    fn module_reservations_reject_reused_holes_and_guide_dynamic_bases() {
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        let mut memory = GuestMemory::new();
+        memory
+            .reserve_module_image_span(BASE + 0x1000, BASE + 0x20000)
+            .unwrap();
+
+        for (base, size) in [
+            (BASE + 0x1800, 0x100),
+            (BASE + 0x2800, 0x1000),
+            (BASE + 0x1800, 0),
+        ] {
+            assert_eq!(
+                memory.map_region(base, size, MemoryPermissions::READ_WRITE),
+                Err(MemoryError::OverlappingRegion {
+                    base,
+                    size: size as u64,
+                })
+            );
+            assert_eq!(
+                memory.map_virtual_allocation(base, size, MemoryPermissions::READ_WRITE),
+                Err(MemoryError::OverlappingRegion {
+                    base,
+                    size: size as u64,
+                })
+            );
+        }
+
+        let allocated = memory
+            .map_virtual_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(allocated, BASE);
+        let after = memory
+            .map_virtual_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(after, BASE + 0x20000);
+    }
+
+    #[test]
+    fn module_reservations_bound_heap_growth_and_adjacency() {
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        let mut memory = GuestMemory::new();
+        memory
+            .reserve_module_image_span(BASE + 0x1000, BASE + 0x20000)
+            .unwrap();
+        memory
+            .reserve_module_image_span(BASE + 0x20000, BASE + 0x30000)
+            .unwrap();
+        assert_eq!(
+            memory.reserve_module_image_span(BASE + 0x1800, BASE + 0x28000),
+            Err(MemoryError::OverlappingRegion {
+                base: BASE + 0x1800,
+                size: 0x26800,
+            })
+        );
+
+        let heap = memory.map_heap_allocation(PROCESS_HEAP, 1).unwrap();
+        assert_eq!(heap, BASE);
+        assert_eq!(
+            memory.resize_heap_allocation(PROCESS_HEAP, heap, 0x1000, true),
+            Ok(heap)
+        );
+        assert_eq!(
+            memory.resize_heap_allocation(PROCESS_HEAP, heap, 0x1001, true),
+            Err(MemoryError::AllocationFailed)
+        );
+        let moved = memory
+            .resize_heap_allocation(PROCESS_HEAP, heap, 0x1001, false)
+            .unwrap();
+        assert_eq!(moved, BASE + 0x30000);
     }
 }
 
@@ -1356,7 +3020,7 @@ mod mapping_group_contract_tests {
             .map_region_with_data(BASE, 4, MemoryPermissions::READ_ONLY, &[1, 2, 3, 4])
             .unwrap();
         memory
-            .map_region(BASE + 16, 8, MemoryPermissions::READ_ONLY)
+            .map_region(BASE + 0x2000, 8, MemoryPermissions::READ_ONLY)
             .unwrap();
         let heap = memory.create_private_heap(0).unwrap();
         assert_eq!(memory.map_heap_allocation(PROCESS_HEAP, 0), Ok(BASE));
@@ -1368,12 +3032,15 @@ mod mapping_group_contract_tests {
         assert_eq!(memory.resize_heap_allocation(heap, BASE, 8, true), Ok(BASE));
         memory.write_bytes(BASE + 4, &[5, 6, 7, 8]).unwrap();
         assert_eq!(memory.read_u64(BASE), Ok(0x0807_0605_0403_0201));
+        // Heap commits are page granular: a growth inside the committed
+        // page always stays in place, so the no-room-in-place and move cases
+        // exercise with sizes that cross the page boundary.
         assert_eq!(
-            memory.resize_heap_allocation(heap, BASE, 32, true),
+            memory.resize_heap_allocation(heap, BASE, 0x2001, true),
             Err(MemoryError::AllocationFailed)
         );
         let moved = memory
-            .resize_heap_allocation(heap, BASE, 32, false)
+            .resize_heap_allocation(heap, BASE, 0x2001, false)
             .unwrap();
         assert_ne!(moved, BASE);
         let mut bytes = [0xff; 32];
@@ -1400,7 +3067,7 @@ mod mapping_group_contract_tests {
         assert!(memory.release_heap_allocation(PROCESS_HEAP, BASE));
         assert_eq!(memory.read_u32(BASE), Ok(0x0403_0201));
         assert_eq!(memory.read_u64(BASE - 16), Ok(0));
-        assert_eq!(memory.read_u64(BASE + 16), Ok(0));
+        assert_eq!(memory.read_u64(BASE + 0x2000), Ok(0));
     }
 }
 
@@ -1506,5 +3173,719 @@ mod mapping_search_contract_tests {
                 assert_eq!(failed, [0xee; 2]);
             }
         }
+    }
+}
+
+/// An opt-in timing run for region insertion and removal (#106). Run in a
+/// release build on an otherwise idle host:
+///
+/// ```text
+/// cargo test --release -p xenora-loader --lib region_maintenance_timing -- --ignored --nocapture
+/// ```
+///
+/// The run uses the public heap mapping surface and the internal exact-base
+/// release path. Every returned allocation is removed once and the empty final
+/// table is checked.
+#[cfg(test)]
+mod region_maintenance_timing {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "manual region maintenance timing run; release build on an otherwise idle host"]
+    fn region_maintenance_timing() {
+        for blocks in [1usize, 16, 256, 4096] {
+            let started = Instant::now();
+            let mut memory = GuestMemory::new();
+            let mut bases = Vec::with_capacity(blocks);
+            for _ in 0..blocks {
+                bases.push(memory.map_heap_allocation(PROCESS_HEAP, 64).unwrap());
+            }
+            let inserted = started.elapsed();
+
+            let started = Instant::now();
+            for &base in bases.iter().rev() {
+                assert!(
+                    memory.release_dynamic_allocation(base, AllocationKind::Heap(PROCESS_HEAP))
+                );
+            }
+            let removed = started.elapsed();
+            assert!(memory.regions.is_empty());
+            println!(
+                "blocks={blocks} insert={inserted:?} remove={removed:?} insert_per_op={:.1?} remove_per_op={:.1?}",
+                inserted / blocks as u32,
+                removed / blocks as u32,
+            );
+        }
+    }
+}
+
+/// An opt-in timing run for the region lookup (#102). It times data reads,
+/// data writes and instruction fetches in tables of 1 to 4096 heap blocks,
+/// with code mapped below and above the heap. Run the same source on the
+/// baseline and the candidate, in a release build, on an otherwise idle host:
+///
+/// ```text
+/// cargo test --release -p xenora-loader --lib region_lookup_timing -- --ignored --nocapture
+/// ```
+///
+/// Every sample is checked: each block holds its own index, so a lookup that
+/// finds the wrong block, or a fetch from the wrong code, fails the run.
+#[cfg(test)]
+mod region_lookup_timing {
+    use super::{MemoryPermissions as P, *};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// Below the heap, where a program's image is.
+    const LOW_CODE: u64 = 0x1_4000_0000;
+    /// Above every heap block: the region a front-to-back scan reaches last.
+    const HIGH_CODE: u64 = 0x7000_0000_0000;
+
+    fn setting(name: &str, default: usize, maximum: usize) -> usize {
+        let value = std::env::var(name).map_or(default, |s| s.parse().expect(name));
+        assert!((1..=maximum).contains(&value), "invalid {name}");
+        value
+    }
+
+    fn quantile(sorted: &[f64], fraction: f64) -> f64 {
+        let rank = (sorted.len() - 1) as f64 * fraction;
+        let lo = rank.floor() as usize;
+        sorted[lo] + (sorted[rank.ceil() as usize] - sorted[lo]) * rank.fract()
+    }
+
+    /// The order in which the blocks are visited: xorshift64 from a fixed
+    /// seed, so every run and both builds visit the same blocks.
+    fn order(blocks: usize, accesses: usize) -> Vec<usize> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..accesses)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % blocks as u64) as usize
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "manual region lookup timing run; release build on an otherwise idle host"]
+    fn region_lookup_timing() {
+        let samples = setting("XENORA_LOOKUP_SAMPLES", 31, 1001);
+        let accesses = setting("XENORA_LOOKUP_ACCESSES", 65_536, 1 << 22);
+        let warmups = 3;
+        for blocks in [1usize, 16, 256, 4096] {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(LOW_CODE, 4096, P::READ_EXECUTE, &[0x90; 4096])
+                .unwrap();
+            let bases: Vec<u64> = (0..blocks)
+                .map(|_| memory.map_heap_allocation(PROCESS_HEAP, 64).unwrap())
+                .collect();
+            assert!(bases.iter().all(|&base| base < HIGH_CODE));
+            memory
+                .map_region_with_data(HIGH_CODE, 4096, P::READ_EXECUTE, &[0xc3; 4096])
+                .unwrap();
+            for (index, &base) in bases.iter().enumerate() {
+                memory.write_u32(base, index as u32).unwrap();
+            }
+            let order = order(blocks, accesses);
+            let expected_sum: u64 = order.iter().map(|&index| index as u64).sum();
+            for label in ["read", "write", "fetch-low", "fetch-high"] {
+                let mut timings = Vec::with_capacity(samples);
+                for sample in 0..samples + warmups {
+                    let started = Instant::now();
+                    let checked = match label {
+                        "read" => {
+                            let mut sum = 0u64;
+                            for &index in &order {
+                                sum += u64::from(memory.read_u32(black_box(bases[index])).unwrap());
+                            }
+                            sum
+                        }
+                        "write" => {
+                            for (step, &index) in order.iter().enumerate() {
+                                memory
+                                    .write_u32(black_box(bases[index] + 4), step as u32)
+                                    .unwrap();
+                            }
+                            0
+                        }
+                        _ => {
+                            let code = if label == "fetch-low" {
+                                LOW_CODE
+                            } else {
+                                HIGH_CODE
+                            };
+                            let mut sum = 0u64;
+                            for step in 0..accesses as u64 {
+                                let address = black_box(code + (step & 0xfff));
+                                sum += u64::from(memory.fetch_instruction_byte(address).unwrap());
+                            }
+                            sum
+                        }
+                    };
+                    let elapsed = started.elapsed();
+                    let expected = match label {
+                        "read" => expected_sum,
+                        "write" => 0,
+                        "fetch-low" => 0x90 * accesses as u64,
+                        _ => 0xc3 * accesses as u64,
+                    };
+                    assert_eq!(black_box(checked), expected, "{label} blocks={blocks}");
+                    if label == "write" {
+                        // The last write to each block holds the step it was made at.
+                        let mut last = vec![None; blocks];
+                        for (step, &index) in order.iter().enumerate() {
+                            last[index] = Some(step as u32);
+                        }
+                        for (index, step) in last.into_iter().enumerate() {
+                            if let Some(step) = step {
+                                assert_eq!(memory.read_u32(bases[index] + 4), Ok(step));
+                            }
+                        }
+                    }
+                    if sample >= warmups {
+                        timings.push(elapsed.as_nanos() as f64 / accesses as f64);
+                    }
+                }
+                timings.sort_by(f64::total_cmp);
+                println!(
+                    "region-lookup op={label} blocks={blocks} regions={} accesses={accesses} samples={samples} warmups={warmups} median_ns_per_access={:.3} p10={:.3} p90={:.3}",
+                    blocks + 2,
+                    quantile(&timings, 0.5),
+                    quantile(&timings, 0.1),
+                    quantile(&timings, 0.9)
+                );
+            }
+        }
+    }
+}
+
+/// What a lookup finds in large tables (#102). Expected values follow from
+/// the layouts built here and the contract the other tests pin: the earliest
+/// mapping that covers a byte supplies it, an access may continue into the
+/// next mapping, and a failure reports the lowest address it may not touch.
+#[cfg(test)]
+mod region_lookup_contract_tests {
+    use super::{MemoryPermissions as P, *};
+
+    /// Where a zero-size dynamic allocation is placed when a mapping starts
+    /// there: the first candidate base.
+    const SHARED: u64 = 0x0000_0003_0000_0000;
+    const LOW: u64 = 0x10_0000;
+    const HIGH: u64 = 0x5_0000_0000;
+    const STRIDE: u64 = 0x100;
+    const SIZE: usize = 0x40;
+
+    fn byte_of(index: usize) -> u8 {
+        (index % 251) as u8 + 1
+    }
+
+    fn permissions_of(index: usize) -> P {
+        if index % 3 == 2 {
+            P::READ_ONLY
+        } else {
+            P::READ_WRITE_EXECUTE
+        }
+    }
+
+    /// `count` mappings from `start`, each `SIZE` bytes of one value, with
+    /// empty mappings at the base and the end of every fifth one.
+    fn map_run(memory: &mut GuestMemory, start: u64, first: usize, count: usize) {
+        for index in first..first + count {
+            let base = start + (index - first) as u64 * STRIDE;
+            if index % 5 == 0 {
+                memory.map_region(base, 0, P::NO_ACCESS).unwrap();
+            }
+            memory
+                .map_region_with_data(base, SIZE, permissions_of(index), &[byte_of(index); SIZE])
+                .unwrap();
+            if index % 5 == 0 {
+                memory.map_region(base, 0, P::NO_ACCESS).unwrap();
+                memory
+                    .map_region(base + SIZE as u64, 0, P::READ_WRITE_EXECUTE)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// Check every mapping of a run and the gaps around it.
+    fn check_run(memory: &mut GuestMemory, start: u64, first: usize, count: usize) {
+        for index in first..first + count {
+            let base = start + (index - first) as u64 * STRIDE;
+            let end = base + SIZE as u64;
+            let byte = byte_of(index);
+            let permissions = permissions_of(index);
+            for at in [base, base + 1, end - 1] {
+                assert_eq!(memory.read_u8(at), Ok(byte), "{at:#x}");
+                assert_eq!(
+                    memory.fetch_instruction_byte(at),
+                    if permissions.execute {
+                        Ok(byte)
+                    } else {
+                        Err(MemoryError::PermissionViolation {
+                            address: at,
+                            required: "execute",
+                        })
+                    },
+                    "{at:#x}"
+                );
+            }
+            let mut out = [0u8; SIZE];
+            assert_eq!(memory.read_bytes(base, &mut out), Ok(()));
+            assert_eq!(out, [byte; SIZE]);
+            let written = if permissions.write {
+                Ok(())
+            } else {
+                Err(MemoryError::PermissionViolation {
+                    address: base + 2,
+                    required: "write",
+                })
+            };
+            assert_eq!(memory.write_u8(base + 2, byte), written, "{base:#x}");
+            for gap in [base - 1, end] {
+                assert_eq!(memory.read_u8(gap), Err(MemoryError::UnmappedAddress(gap)));
+                assert_eq!(
+                    memory.fetch_instruction_byte(gap),
+                    Err(MemoryError::UnmappedAddress(gap))
+                );
+            }
+            // Running off the end reports the first unmapped byte, and the
+            // output is untouched.
+            let mut failed = [0xee; 4];
+            assert_eq!(
+                memory.read_bytes(end - 2, &mut failed),
+                Err(MemoryError::UnmappedAddress(end))
+            );
+            assert_eq!(failed, [0xee; 4]);
+            assert_eq!(memory.read_bytes(end, &mut []), Ok(()), "{end:#x}");
+        }
+    }
+
+    #[test]
+    fn large_tables_keep_every_mapping_gap_and_permission() {
+        let mut memory = GuestMemory::new();
+        map_run(&mut memory, HIGH, 700, 700);
+        map_run(&mut memory, LOW, 0, 700);
+        check_run(&mut memory, LOW, 0, 700);
+        check_run(&mut memory, HIGH, 700, 700);
+        assert_eq!(memory.read_u8(0), Err(MemoryError::UnmappedAddress(0)));
+        let last = HIGH + 699 * STRIDE + SIZE as u64;
+        assert_eq!(
+            memory.fetch_instruction_byte(u64::MAX - 1),
+            Err(MemoryError::UnmappedAddress(u64::MAX - 1))
+        );
+        assert_eq!(
+            memory.read_u8(last + 0x1000),
+            Err(MemoryError::UnmappedAddress(last + 0x1000))
+        );
+    }
+
+    #[test]
+    fn overlapping_mappings_keep_first_mapping_priority_in_a_large_table() {
+        let mut memory = GuestMemory::new();
+        map_run(&mut memory, LOW, 0, 400);
+        map_run(&mut memory, HIGH, 400, 400);
+        // A mapping at the first candidate base, then two empty heap blocks,
+        // one per heap, that land on it and grow in place over it: three
+        // mappings at one base, in the order they were made.
+        memory
+            .map_region_with_data(SHARED, 4, P::READ_EXECUTE, &[1, 2, 3, 4])
+            .unwrap();
+        let first = memory.map_heap_allocation(PROCESS_HEAP, 0).unwrap();
+        assert_eq!(first, SHARED);
+        assert_eq!(
+            memory.resize_heap_allocation(PROCESS_HEAP, first, 8, true),
+            Ok(SHARED)
+        );
+        let heap = memory.create_private_heap(0).unwrap();
+        let second = memory.map_heap_allocation(heap, 0).unwrap();
+        assert_eq!(second, SHARED);
+        assert_eq!(
+            memory.resize_heap_allocation(heap, second, 12, true),
+            Ok(SHARED)
+        );
+        // Bytes 0-3 come from the mapping, 4-7 from the first block and 8-11
+        // from the second; both blocks start zeroed.
+        let mut out = [0xee; 12];
+        assert_eq!(memory.read_bytes(SHARED, &mut out), Ok(()));
+        assert_eq!(out, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The mapping is not writable, so a write that starts in it fails at
+        // its first byte and writes nothing.
+        assert_eq!(
+            memory.write_u8(SHARED + 1, 9),
+            Err(MemoryError::PermissionViolation {
+                address: SHARED + 1,
+                required: "write",
+            })
+        );
+        // The blocks are writable and not executable.
+        assert_eq!(memory.write_u8(SHARED + 5, 0x55), Ok(()));
+        assert_eq!(memory.write_u8(SHARED + 9, 0x99), Ok(()));
+        assert_eq!(memory.read_u8(SHARED + 5), Ok(0x55));
+        assert_eq!(memory.read_u8(SHARED + 9), Ok(0x99));
+        assert_eq!(memory.fetch_instruction_byte(SHARED + 3), Ok(4));
+        for at in [SHARED + 4, SHARED + 11] {
+            assert_eq!(
+                memory.fetch_instruction_byte(at),
+                Err(MemoryError::PermissionViolation {
+                    address: at,
+                    required: "execute",
+                })
+            );
+        }
+        // A write across the mapping into the blocks fails at the mapping;
+        // one that starts in the first block runs on into the second.
+        assert_eq!(
+            memory.write_bytes(SHARED + 2, &[7; 4]),
+            Err(MemoryError::PermissionViolation {
+                address: SHARED + 2,
+                required: "write",
+            })
+        );
+        assert_eq!(memory.write_bytes(SHARED + 6, &[7; 6]), Ok(()));
+        // Heap commits are page granular, so the blocks do not end at their
+        // exact sizes: the slack reads back as zeroes, and memory ends at
+        // the end of the shared commit page instead.
+        let mut out = [0xee; 13];
+        memory.read_bytes(SHARED, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 0, 0x55, 7, 7, 7, 7, 7, 7, 0]);
+        let mut out = [0xee; 12];
+        memory.read_bytes(SHARED, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 0, 0x55, 7, 7, 7, 7, 7, 7]);
+        assert_eq!(
+            memory.read_u8(SHARED + 0x1000),
+            Err(MemoryError::UnmappedAddress(SHARED + 0x1000))
+        );
+        check_run(&mut memory, LOW, 0, 400);
+        check_run(&mut memory, HIGH, 400, 400);
+    }
+
+    #[test]
+    fn accesses_split_across_adjacent_mappings_in_a_large_table() {
+        let mut memory = GuestMemory::new();
+        map_run(&mut memory, LOW, 0, 500);
+        // Three adjacent mappings in the middle of the table, the last not
+        // readable.
+        const SPLIT: u64 = 0x2_0000_0000;
+        memory
+            .map_region_with_data(SPLIT, 8, P::READ_WRITE, &[0x11; 8])
+            .unwrap();
+        memory
+            .map_region_with_data(SPLIT + 8, 8, P::READ_EXECUTE, &[0x22; 8])
+            .unwrap();
+        memory
+            .map_region_with_data(SPLIT + 16, 8, P::NO_ACCESS, &[0x33; 8])
+            .unwrap();
+        map_run(&mut memory, HIGH, 500, 500);
+        // Twelve bytes from the middle of the first mapping run on through
+        // the second.
+        let mut out = [0u8; 12];
+        assert_eq!(memory.read_bytes(SPLIT + 4, &mut out), Ok(()));
+        assert_eq!(
+            out,
+            [
+                0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22
+            ]
+        );
+        // One byte further reaches the mapping that cannot be read.
+        let mut out = [0xee; 13];
+        assert_eq!(
+            memory.read_bytes(SPLIT + 4, &mut out),
+            Err(MemoryError::PermissionViolation {
+                address: SPLIT + 16,
+                required: "read",
+            })
+        );
+        assert_eq!(out, [0xee; 13]);
+        assert_eq!(
+            memory.write_bytes(SPLIT + 4, &[0x44; 8]),
+            Err(MemoryError::PermissionViolation {
+                address: SPLIT + 8,
+                required: "write",
+            })
+        );
+        assert_eq!(memory.read_u64(SPLIT), Ok(0x1111_1111_1111_1111));
+        assert_eq!(
+            memory.fetch_instruction_byte(SPLIT + 7),
+            Err(MemoryError::PermissionViolation {
+                address: SPLIT + 7,
+                required: "execute"
+            })
+        );
+        assert_eq!(memory.fetch_instruction_byte(SPLIT + 8), Ok(0x22));
+        assert_eq!(
+            memory.read_u8(SPLIT + 24),
+            Err(MemoryError::UnmappedAddress(SPLIT + 24))
+        );
+        check_run(&mut memory, LOW, 0, 500);
+        check_run(&mut memory, HIGH, 500, 500);
+    }
+}
+
+/// The indexed lookup against the front-to-back scan it replaced (#102),
+/// after random sequences of every operation that changes the table.
+#[cfg(test)]
+mod region_lookup_differential_tests {
+    use super::{MemoryPermissions as P, *};
+
+    /// Where fixed mappings and dynamic allocations meet: dynamic bases
+    /// start here, on 64 KiB boundaries.
+    const WINDOW: u64 = 0x0000_0003_0000_0000;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize]
+        }
+    }
+
+    /// The lookup before #102: the first region, from the front, that ends
+    /// after `address`.
+    fn scanned(memory: &GuestMemory, address: u64) -> Option<usize> {
+        memory
+            .regions
+            .iter()
+            .position(|region| region.base + region.data.len() as u64 > address)
+    }
+
+    /// The resolver before #102, unchanged: the same loop from the front of
+    /// the table.
+    fn resolve_scanned(
+        memory: &GuestMemory,
+        address: u64,
+        len: usize,
+        required: Option<&'static str>,
+    ) -> Result<Vec<(usize, usize, usize)>, MemoryError> {
+        let end = address
+            .checked_add(len as u64)
+            .ok_or(MemoryError::Overflow)?;
+        if len == 0 {
+            return if memory.regions.iter().any(|r| r.contains(address, 0)) {
+                Ok(Vec::new())
+            } else {
+                Err(MemoryError::UnmappedAddress(address))
+            };
+        }
+        let mut pieces = Vec::new();
+        let mut cursor = address;
+        for (index, region) in memory.regions.iter().enumerate() {
+            let region_end = region.base + region.data.len() as u64;
+            if region_end <= cursor {
+                continue;
+            }
+            if region.base > cursor {
+                break;
+            }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
+            let permitted = match required {
+                None => true,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
+                Some(_) => region.permissions.execute,
+            };
+            if let (false, Some(required)) = (permitted, required) {
+                return Err(MemoryError::PermissionViolation {
+                    address: cursor,
+                    required,
+                });
+            }
+            let take = (end.min(region_end) - cursor) as usize;
+            pieces.push((index, (cursor - region.base) as usize, take));
+            cursor += take as u64;
+            if cursor == end {
+                return Ok(pieces);
+            }
+        }
+        Err(MemoryError::UnmappedAddress(cursor))
+    }
+
+    /// The order and the invariant `first_ending_after` relies on.
+    fn check_table(memory: &GuestMemory) {
+        let regions = &memory.regions;
+        assert!(regions.windows(2).all(|pair| pair[0].base <= pair[1].base));
+        for outer in regions {
+            let outer_end = outer.base + outer.data.len() as u64;
+            for inner in regions {
+                assert!(
+                    !(outer.base < inner.base && inner.base < outer_end),
+                    "base {:#x} inside [{:#x}, {outer_end:#x})",
+                    inner.base,
+                    outer.base
+                );
+            }
+        }
+    }
+
+    fn change(memory: &mut GuestMemory, rng: &mut Rng, heaps: &mut Vec<u64>) {
+        let permissions = rng.pick(&[
+            P::NO_ACCESS,
+            P::READ_ONLY,
+            P::READ_WRITE,
+            P::READ_EXECUTE,
+            P::READ_WRITE_EXECUTE,
+        ]);
+        let size = rng.pick(&[0usize, 0, 1, 8, 0x40, 0x4000, 0x1_0000, 0x1_8000]);
+        let heap_blocks: Vec<(u64, u64)> = memory
+            .regions
+            .iter()
+            .filter_map(|region| match region.allocation {
+                AllocationKind::Heap(heap) => Some((heap, region.base)),
+                _ => None,
+            })
+            .collect();
+        match rng.below(10) {
+            0 | 1 => {
+                let base = if rng.below(16) == 0 {
+                    u64::MAX - rng.below(0x100)
+                } else {
+                    WINDOW + rng.below(48) * 0x8000 + rng.pick(&[0, 0, 4, 0x40])
+                };
+                let size = size.min((u64::MAX - base) as usize);
+                let _ = memory.map_region(base, size, permissions);
+            }
+            2 => {
+                let fixed = WINDOW + rng.below(48) * 0x8000;
+                let base = rng.pick(&[0, fixed]);
+                let _ = memory.map_virtual_allocation(base, size, permissions);
+            }
+            3 | 4 => {
+                let heap = rng.pick(heaps);
+                let _ = memory.map_heap_allocation(heap, rng.pick(&[0, 0, 1, 8, 0x40]));
+            }
+            5 | 6 if !heap_blocks.is_empty() => {
+                let (heap, base) = rng.pick(&heap_blocks);
+                let _ = memory.resize_heap_allocation(heap, base, size, rng.below(2) == 0);
+            }
+            7 if !heap_blocks.is_empty() => {
+                let (heap, base) = rng.pick(&heap_blocks);
+                assert!(memory.release_heap_allocation(heap, base));
+            }
+            8 => {
+                let virtual_bases: Vec<u64> = memory
+                    .regions
+                    .iter()
+                    .filter(|region| region.allocation == AllocationKind::Virtual)
+                    .map(|region| region.base)
+                    .collect();
+                if virtual_bases.is_empty() {
+                    let _ = memory.map_thread_region(0, size, permissions);
+                } else {
+                    assert!(memory.release_virtual_allocation(rng.pick(&virtual_bases)));
+                }
+            }
+            _ => {
+                if heaps.len() > 1 && rng.below(3) == 0 {
+                    let heap = heaps.remove(1 + rng.below(heaps.len() as u64 - 1) as usize);
+                    assert!(memory.destroy_private_heap(heap));
+                } else if let Some(heap) = memory.create_private_heap(0) {
+                    heaps.push(heap);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_lookup_matches_a_front_to_back_scan_after_random_changes() {
+        let (mut shared_bases, mut overlaps) = (0usize, 0usize);
+        for seed in 1..=32u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut memory = GuestMemory::new();
+            let mut heaps = vec![PROCESS_HEAP];
+            for _ in 0..120 {
+                change(&mut memory, &mut rng, &mut heaps);
+                check_table(&memory);
+                let regions = &memory.regions;
+                shared_bases += regions
+                    .windows(2)
+                    .filter(|pair| pair[0].base == pair[1].base)
+                    .count();
+                overlaps += regions
+                    .windows(2)
+                    .filter(|pair| {
+                        pair[0].base == pair[1].base
+                            && !pair[0].data.is_empty()
+                            && !pair[1].data.is_empty()
+                    })
+                    .count();
+                let mut probes = vec![0, 1, WINDOW - 1, u64::MAX - 1, u64::MAX];
+                for region in regions {
+                    let end = region.base + region.data.len() as u64;
+                    for probe in [region.base, end] {
+                        probes.extend([probe.wrapping_sub(1), probe, probe.wrapping_add(1)]);
+                    }
+                }
+                for _ in 0..16 {
+                    probes.push(WINDOW + rng.below(48 * 0x8000 + 0x2_0000));
+                }
+                for &probe in &probes {
+                    assert_eq!(
+                        memory.first_ending_after(probe).map(|(index, _)| index),
+                        scanned(&memory, probe),
+                        "seed {seed} probe {probe:#x}"
+                    );
+                    for len in [0usize, 1, 2, 7, 0x41, 0x1_0001] {
+                        for required in [None, Some("read"), Some("write"), Some("execute")] {
+                            assert_eq!(
+                                memory.resolve(probe, len, required),
+                                resolve_scanned(&memory, probe, len, required),
+                                "seed {seed} probe {probe:#x} len {len} {required:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The runs must reach the layouts the invariant is about: mappings
+        // that share a base, and non-empty ones that overlap.
+        eprintln!("shared bases {shared_bases}, overlaps {overlaps}");
+        assert!(shared_bases > 0, "no two mappings ever shared a base");
+        assert!(overlaps > 0, "no two non-empty mappings ever overlapped");
+    }
+}
+impl GuestMemory {
+    /// Every half-open interval of the address space that module placement
+    /// must treat as occupied: committed regions and retained module
+    /// reservation spans. Runtime module loading needs the true state of the
+    /// address space, not the startup-only static list.
+    pub(crate) fn occupied_intervals(&self) -> Vec<(u64, u64)> {
+        let mut intervals: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .map(|region| (region.base, region.base + region.data.len() as u64))
+            .collect();
+        intervals.extend_from_slice(&self.module_reservations);
+        intervals.extend_from_slice(&self.wave48_sparse);
+        intervals.sort_unstable();
+        // Coalesce overlapping and adjacent intervals into their union.
+        // Committed module headers and sections lie inside their retained
+        // reservation span by design, and the layout planner requires a
+        // non-overlapping view of unusable memory.
+        let mut union: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match union.last_mut() {
+                Some((_, last_end)) if start <= *last_end => {
+                    *last_end = (*last_end).max(end);
+                }
+                _ => union.push((start, end)),
+            }
+        }
+        union
     }
 }

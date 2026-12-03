@@ -8,7 +8,7 @@
 //! objects and issued one fixed three-vertex draw. This module exposes the
 //! real command path to guest code: device, queue, allocator, command list,
 //! buffer and render-target resources, state binding, draws, execution,
-//! framebuffer readback and ordered destruction. A guest can also bind a
+//! framebuffer readback, timeline fences and ordered destruction. A guest can also bind a
 //! texture: descriptor heaps, shader resource views, samplers and root
 //! signatures are reachable from guest code, and the service computes every
 //! descriptor handle so that the guest never sees a host pointer.
@@ -23,10 +23,11 @@ use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::{
     CommandListType, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType, GraphicsBackendId,
-    GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc, ResourceDimension,
-    ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc, ShaderResourceViewDesc,
-    ShaderVisibility, SrvDimension,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
+    GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc,
+    ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
+    ShaderResourceViewDesc, ShaderVisibility, SrvDimension,
 };
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
@@ -35,12 +36,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const MODULE: &str = "xenora_graphics.dll";
+const ERROR_TIMEOUT: u32 = 1460;
 
 /// The smallest vertex stride the runtime accepts: one `float4` position.
-/// A flat draw reads three consecutive `float4` positions and ignores the
-/// stride, so a flat guest may bind 16-byte records. A textured draw reads the
-/// texture coordinate that follows each position and needs a stride of at
-/// least 32 bytes.
+/// A flat draw reads one `float4` position per vertex at the bound stride, so
+/// a flat guest may bind 16-byte records. A textured draw reads the texture
+/// coordinate that follows each position and needs a stride of at least 32
+/// bytes.
 const MIN_VERTEX_STRIDE: usize = 16;
 /// The largest viewport the guest may ask for.
 const MAX_VIEWPORT_DIMENSION: u32 = 4096;
@@ -79,8 +81,13 @@ fn hresult(error: &GraphicsError) -> u64 {
         | GraphicsError::InvalidQueueHandle
         | GraphicsError::InvalidAllocatorHandle
         | GraphicsError::InvalidCommandListHandle
-        | GraphicsError::InvalidResourceHandle => invalid_arg(),
+        | GraphicsError::InvalidFenceHandle
+        | GraphicsError::InvalidResourceHandle
+        | GraphicsError::InvalidScissorRect
+        | GraphicsError::CopyOutOfRange
+        | GraphicsError::CopyResourceMismatch => invalid_arg(),
         GraphicsError::ResourceLifetimeViolation => access_denied(),
+        GraphicsError::FenceTimeout { .. } => HResult::from_win32(ERROR_TIMEOUT).guest_return(),
         _ => HResult::FAIL.guest_return(),
     }
 }
@@ -94,6 +101,7 @@ fn is_invalid_handle(error: &GraphicsError) -> bool {
             | GraphicsError::InvalidQueueHandle
             | GraphicsError::InvalidAllocatorHandle
             | GraphicsError::InvalidCommandListHandle
+            | GraphicsError::InvalidFenceHandle
             | GraphicsError::InvalidResourceHandle
     )
 }
@@ -224,6 +232,7 @@ fn guest_address_mode(value: u32) -> Option<u32> {
         SAMPLER_ADDRESS_CLAMP | D3D12_TEXTURE_ADDRESS_MODE_CLAMP => {
             Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
         }
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Some(value),
         _ => None,
     }
 }
@@ -291,6 +300,119 @@ fn xenora_create_command_queue(
         return Ok(invalid_arg());
     }
     Ok(ok())
+}
+
+/// Create a timeline fence at a guest-supplied initial value.
+fn xenora_create_fence(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let device = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let initial = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let out = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+    if out == 0 || !writable_out(memory, out) {
+        return Ok(invalid_arg());
+    }
+    let mut graphics = lock_graphics(state)?;
+    let fence = match with_handle(
+        device,
+        memory,
+        GraphicsError::InvalidDeviceHandle,
+        |handle| graphics.create_fence(handle, initial),
+    ) {
+        Ok(fence) => fence,
+        Err(error) => return Ok(binding_hresult(&error)),
+    };
+    if memory.write_u64(out, fence.to_u64()).is_err() {
+        return Ok(invalid_arg());
+    }
+    Ok(ok())
+}
+
+/// Apply a queue operation with the same device and handle checks for waits and signals.
+fn queue_fence(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &GuestMemory,
+    operation: fn(
+        &mut GraphicsContext,
+        GraphicsHandle,
+        GraphicsHandle,
+        u64,
+    ) -> Result<(), GraphicsError>,
+) -> Result<u64, ExitReason> {
+    let queue = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let fence = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let value = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+    let mut graphics = lock_graphics(state)?;
+    let result = with_handle(
+        queue,
+        memory,
+        GraphicsError::InvalidQueueHandle,
+        |queue_handle| {
+            with_handle(
+                fence,
+                memory,
+                GraphicsError::InvalidFenceHandle,
+                |fence_handle| operation(&mut graphics, queue_handle, fence_handle, value),
+            )
+        },
+    );
+    Ok(result.map_or_else(|error| binding_hresult(&error), |()| ok()))
+}
+
+fn xenora_queue_wait(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    queue_fence(state, args, memory, GraphicsContext::queue_wait)
+}
+
+fn xenora_queue_signal(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    queue_fence(state, args, memory, GraphicsContext::queue_signal)
+}
+
+/// Write the completed fence value to `*pValue`.
+fn xenora_get_fence_completed_value(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let fence = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let out = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    if out == 0 || !writable_out(memory, out) {
+        return Ok(invalid_arg());
+    }
+    let graphics = lock_graphics(state)?;
+    let value = match with_handle(fence, memory, GraphicsError::InvalidFenceHandle, |handle| {
+        graphics.fence_completed_value(handle)
+    }) {
+        Ok(value) => value,
+        Err(error) => return Ok(binding_hresult(&error)),
+    };
+    if memory.write_u64(out, value).is_err() {
+        return Ok(invalid_arg());
+    }
+    Ok(ok())
+}
+
+fn xenora_destroy_fence(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let fence = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let mut graphics = lock_graphics(state)?;
+    let result = with_handle(fence, memory, GraphicsError::InvalidFenceHandle, |handle| {
+        graphics.destroy_fence(handle)
+    });
+    Ok(result.map_or_else(|error| binding_hresult(&error), |()| ok()))
 }
 
 /// Create a command allocator for a device.
@@ -441,7 +563,11 @@ fn xenora_create_render_target(
     Ok(ok())
 }
 
-/// Create an `R8G8B8A8_UNORM` two-dimensional texture whose pixels are the
+fn guest_sampled_texture_format(format: u32) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_BC1_UNORM)
+}
+
+/// Create a sampled RGBA8 or BC1 texture whose tightly packed data are the
 /// guest bytes at `guestAddr`. A `guestAddr` of zero creates a texture with
 /// no guest backing.
 fn xenora_create_texture2d(
@@ -455,7 +581,7 @@ fn xenora_create_texture2d(
     let format = args.get(3, memory).map_err(ExitReason::MemoryFault)? as u32;
     let guest_addr = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
     let out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-    if out == 0 || format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if out == 0 || !writable_out(memory, out) || !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let mut graphics = lock_graphics(state)?;
@@ -468,7 +594,7 @@ fn xenora_create_texture2d(
                 handle,
                 width,
                 height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                format,
                 ResourceStates::COMMON,
                 (guest_addr != 0).then_some(guest_addr),
             )
@@ -493,7 +619,10 @@ fn xenora_create_descriptor_heap(
     let heap_type = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
     let num_descriptors = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
     let out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-    if out == 0 || !matches!(heap_type, HEAP_TYPE_CBV_SRV_UAV | HEAP_TYPE_SAMPLER) {
+    if out == 0
+        || !writable_out(memory, out)
+        || !matches!(heap_type, HEAP_TYPE_CBV_SRV_UAV | HEAP_TYPE_SAMPLER)
+    {
         return Ok(invalid_arg());
     }
     let mut graphics = lock_graphics(state)?;
@@ -510,6 +639,9 @@ fn xenora_create_descriptor_heap(
         Ok(heap) => heap,
         Err(error) => return Ok(binding_hresult(&error)),
     };
+    if memory.write_u64(out, heap.to_u64()).is_err() {
+        return Ok(invalid_arg());
+    }
     remember_heap(
         state,
         heap,
@@ -519,9 +651,6 @@ fn xenora_create_descriptor_heap(
             device: creator.unwrap_or(0),
         },
     );
-    if memory.write_u64(out, heap.to_u64()).is_err() {
-        return Ok(invalid_arg());
-    }
     Ok(ok())
 }
 
@@ -536,7 +665,7 @@ fn xenora_create_shader_resource_view(
     let slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
     let resource = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
     let format = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-    if format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let Some((heap_handle, heap_info)) = named_heap(state, heap, memory) else {
@@ -591,13 +720,90 @@ fn xenora_create_sampler(
     if filter != D3D12_FILTER_MIN_MAG_MIP_POINT {
         return Ok(invalid_arg());
     }
-    let (Some(address_u), Some(address_v), Some(address_w)) = (
+    let (Some(address_u), Some(address_v), Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)) = (
         guest_address_mode(address_u),
         guest_address_mode(address_v),
         guest_address_mode(address_w),
     ) else {
         return Ok(invalid_arg());
     };
+    let desc = SamplerDesc {
+        filter,
+        address_u,
+        address_v,
+        address_w: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        mip_lod_bias: 0.0,
+        min_lod: 0.0,
+        max_lod: f32::MAX,
+        // The guest ABI passes the sampler fields as separate arguments and
+        // carries no border colour. None of the accepted modes uses one.
+        border_color: [0.0; 4],
+    };
+    write_guest_sampler(state, memory, device, heap, slot, desc)
+}
+
+/// Synthetic descriptor entry point. Unlike the legacy scalar arguments,
+/// address fields use D3D12 values directly (1 means WRAP, not CLAMP).
+fn xenora_create_sampler_from_desc(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let device = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let heap = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let address = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
+    let mut bytes = [0u8; 52];
+    if address == 0 || !address.is_multiple_of(4) || memory.read_bytes(address, &mut bytes).is_err()
+    {
+        return Ok(invalid_arg());
+    }
+    // D3D12_SAMPLER_DESC is thirteen little-endian DWORDs in the Win64 ABI.
+    let words: [u32; 13] =
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    let [
+        filter,
+        address_u,
+        address_v,
+        address_w,
+        bias,
+        anisotropy,
+        comparison,
+        r,
+        g,
+        b,
+        a,
+        min,
+        max,
+    ] = words;
+    if address_w != D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+        || anisotropy != 1
+        || comparison != 1
+        || !f32::from_bits(max).is_finite()
+    {
+        return Ok(invalid_arg());
+    }
+    let desc = SamplerDesc {
+        filter,
+        address_u,
+        address_v,
+        address_w,
+        mip_lod_bias: f32::from_bits(bias),
+        min_lod: f32::from_bits(min),
+        max_lod: f32::from_bits(max),
+        border_color: [r, g, b, a].map(f32::from_bits),
+    };
+    write_guest_sampler(state, memory, device, heap, slot, desc)
+}
+
+fn write_guest_sampler(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    device: u64,
+    heap: u64,
+    slot: u32,
+    desc: SamplerDesc,
+) -> Result<u64, ExitReason> {
     let Some((heap_handle, heap_info)) = named_heap(state, heap, memory) else {
         return Ok(invalid_arg());
     };
@@ -607,15 +813,6 @@ fn xenora_create_sampler(
     {
         return Ok(invalid_arg());
     }
-    let desc = SamplerDesc {
-        filter,
-        address_u,
-        address_v,
-        address_w,
-        mip_lod_bias: 0.0,
-        min_lod: 0.0,
-        max_lod: f32::MAX,
-    };
     let mut graphics = lock_graphics(state)?;
     let dest = match graphics
         .cpu_descriptor_handle_for_heap_start(heap_handle)
@@ -643,7 +840,11 @@ fn xenora_create_root_signature(
     let srv_parameter = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
     let sampler_parameter = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
     let out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-    if out == 0 || srv_parameter == sampler_parameter || srv_parameter > 1 || sampler_parameter > 1
+    if out == 0
+        || !writable_out(memory, out)
+        || srv_parameter == sampler_parameter
+        || srv_parameter > 1
+        || sampler_parameter > 1
     {
         return Ok(invalid_arg());
     }
@@ -676,6 +877,49 @@ fn xenora_create_root_signature(
         memory,
         GraphicsError::InvalidDeviceHandle,
         |handle| graphics.create_root_signature(handle, &desc),
+    ) {
+        Ok(root_signature) => root_signature,
+        Err(error) => return Ok(binding_hresult(&error)),
+    };
+    if memory.write_u64(out, root_signature.to_u64()).is_err() {
+        return Ok(invalid_arg());
+    }
+    Ok(ok())
+}
+
+/// Create a root signature from a standalone RTS0 payload. The guest ABI is
+/// `(device, payloadAddress, payloadBytes, ppRootSignature)`. The payload must
+/// be 4-byte aligned, whole DWORDs and at most the codec's bounded 64 KiB;
+/// unsupported binding forms fail explicitly instead of being ignored.
+fn xenora_create_root_signature_rts0(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let device = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let address = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let length = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+    let out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
+    if out == 0
+        || !writable_out(memory, out)
+        || address == 0
+        || !address.is_multiple_of(4)
+        || !(24..=64 * 1024).contains(&length)
+        || !length.is_multiple_of(4)
+    {
+        return Ok(invalid_arg());
+    }
+    let length = length as usize;
+    let mut payload = vec![0u8; length];
+    if memory.read_bytes(address, &mut payload).is_err() {
+        return Ok(invalid_arg());
+    }
+    let mut graphics = lock_graphics(state)?;
+    let root_signature = match with_handle(
+        device,
+        memory,
+        GraphicsError::InvalidDeviceHandle,
+        |handle| graphics.create_root_signature_rts0(handle, &payload),
     ) {
         Ok(root_signature) => root_signature,
         Err(error) => return Ok(binding_hresult(&error)),
@@ -1061,19 +1305,15 @@ fn xenora_readback_resource(
         resource,
         memory,
         GraphicsError::InvalidResourceHandle,
-        |resource_handle| {
-            let bytes = graphics.resource_bytes(resource_handle)?;
-            Ok(bytes.to_vec())
-        },
+        |resource_handle| graphics.resource_bytes(resource_handle),
     ) {
         Ok(bytes) => bytes,
         Err(error) => return Ok(hresult(&error)),
     };
-    let count = byte_length.min(bytes.len());
-    if count == 0 {
+    let Some(requested) = bytes.get(..byte_length).filter(|bytes| !bytes.is_empty()) else {
         return Ok(invalid_arg());
-    }
-    if memory.write_bytes(guest_addr, &bytes[..count]).is_err() {
+    };
+    if memory.write_bytes(guest_addr, requested).is_err() {
         return Ok(invalid_arg());
     }
     Ok(ok())
@@ -1226,6 +1466,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     export!("XenoraCreateDevice", xenora_create_device);
     export!("XenoraCreateCommandQueue", xenora_create_command_queue);
+    export!("XenoraCreateFence", xenora_create_fence);
+    export!("XenoraQueueWait", xenora_queue_wait);
+    export!("XenoraQueueSignal", xenora_queue_signal);
+    export!(
+        "XenoraGetFenceCompletedValue",
+        xenora_get_fence_completed_value
+    );
+    export!("XenoraDestroyFence", xenora_destroy_fence);
     export!(
         "XenoraCreateCommandAllocator",
         xenora_create_command_allocator
@@ -1240,7 +1488,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         xenora_create_shader_resource_view
     );
     export!("XenoraCreateSampler", xenora_create_sampler);
+    export!(
+        "XenoraCreateSamplerFromDesc",
+        xenora_create_sampler_from_desc
+    );
     export!("XenoraCreateRootSignature", xenora_create_root_signature);
+    export!(
+        "XenoraCreateRootSignatureRts0",
+        xenora_create_root_signature_rts0
+    );
     export!("XenoraSetDescriptorHeaps", xenora_set_descriptor_heaps);
     export!(
         "XenoraSetGraphicsRootSignature",
@@ -1491,6 +1747,289 @@ mod tests {
     }
 
     #[test]
+    fn texture_creation_with_unwritable_handle_outputs_is_transactional() {
+        check_binding_creator_outputs(|state, device, out, memory| {
+            let args = call_args(
+                memory,
+                device,
+                2,
+                2,
+                u64::from(DXGI_FORMAT_R8G8B8A8_UNORM),
+                &[TEXTURE_ADDRESS, out],
+            );
+            xenora_create_texture2d(state, &args, memory)
+        });
+    }
+
+    #[test]
+    fn heap_creation_with_unwritable_handle_outputs_is_transactional() {
+        check_binding_creator_outputs(|state, device, out, memory| {
+            let args = call_args(
+                memory,
+                device,
+                u64::from(HEAP_TYPE_CBV_SRV_UAV),
+                1,
+                out,
+                &[],
+            );
+            xenora_create_descriptor_heap(state, &args, memory)
+        });
+    }
+
+    fn textured_rts0_payload() -> Vec<u8> {
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let table = |kind| Parameter {
+            visibility: 5,
+            binding: Binding::Table(vec![Range {
+                kind,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: 0,
+            }]),
+        };
+        RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![table(0), table(3)],
+        }
+        .encode_rts0()
+        .expect("valid test RTS0 payload")
+    }
+
+    #[test]
+    fn rts0_root_signature_creation_validates_payload_and_reaches_runtime() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let payload = textured_rts0_payload();
+        let payload_address = HANDLE_SLOT + 0x200;
+        memory
+            .write_bytes(payload_address, &payload)
+            .expect("payload bytes");
+        let out = HANDLE_SLOT + 0x40;
+        let args = Win64Args {
+            rcx: device,
+            rdx: payload_address,
+            r8: payload.len() as u64,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                .expect("service call succeeds"),
+            ok()
+        );
+        assert_ne!(memory.read_u64(out).expect("root signature handle"), 0);
+
+        let before = live_objects(&state);
+        for (address, length) in [
+            (payload_address + 1, payload.len() as u64),
+            (payload_address, 20),
+            (payload_address, payload.len() as u64 + 4),
+        ] {
+            let args = Win64Args {
+                rcx: device,
+                rdx: address,
+                r8: length,
+                r9: out,
+                rsp: 0,
+            };
+            assert_eq!(
+                xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                    .expect("service call succeeds"),
+                E_INVALIDARG_HRESULT,
+                "address {address:#x}, length {length}"
+            );
+        }
+
+        use crate::root_signature_codec::{Binding, Parameter, RootSignature};
+        let constants = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![Parameter {
+                visibility: 0,
+                binding: Binding::Constants {
+                    register: 0,
+                    space: 0,
+                    count: 1,
+                },
+            }],
+        }
+        .encode_rts0()
+        .expect("valid constants RTS0 payload");
+        memory
+            .write_bytes(payload_address, &constants)
+            .expect("constants payload bytes");
+        let args = Win64Args {
+            rcx: device,
+            rdx: payload_address,
+            r8: constants.len() as u64,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                .expect("service call succeeds"),
+            E_INVALIDARG_HRESULT
+        );
+        assert_eq!(live_objects(&state), before, "rejections allocated objects");
+    }
+
+    #[test]
+    fn rts0_creation_admits_bounded_generalized_tables_and_rejects_overflow() {
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let payload_address = HANDLE_SLOT + 0x200;
+        let out = HANDLE_SLOT + 0x40;
+        let create = |memory: &mut GuestMemory, payload: &[u8]| {
+            memory
+                .write_bytes(payload_address, payload)
+                .expect("RTS0 payload bytes");
+            let args = Win64Args {
+                rcx: device,
+                rdx: payload_address,
+                r8: payload.len() as u64,
+                r9: out,
+                rsp: 0,
+            };
+            xenora_create_root_signature_rts0(&state, &args, memory).expect("service call succeeds")
+        };
+        let range = |kind, count, register, offset| Range {
+            kind,
+            count,
+            register,
+            space: 0,
+            flags: 0,
+            offset,
+        };
+
+        // An unused vertex-stage table is admitted. The executable pixel `t0`
+        // binding sits in the second, appended range of a multi-range table,
+        // and visibility ALL makes the sampler visible to the pixel stage.
+        let generalized = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 1,
+                    binding: Binding::Table(vec![range(0, 1, 0, 0)]),
+                },
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(0, 1, 5, 0), range(0, 1, 0, u32::MAX)]),
+                },
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Table(vec![range(3, 1, 0, 0)]),
+                },
+            ],
+        }
+        .encode_rts0()
+        .expect("valid generalized RTS0 payload");
+        assert_eq!(create(&mut memory, &generalized), ok());
+        assert_ne!(memory.read_u64(out).expect("root signature handle"), 0);
+
+        // The RTS0 codec itself permits this sparse range, but the bounded
+        // runtime heap capacity is 64 descriptors: offset 63 plus two
+        // descriptors crosses that boundary and must not allocate a handle.
+        let before = live_objects(&state);
+        let overflowing = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(0, 2, 0, 63)]),
+                },
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(3, 1, 0, 0)]),
+                },
+            ],
+        }
+        .encode_rts0()
+        .expect("structurally valid overflowing RTS0 payload");
+        assert_eq!(create(&mut memory, &overflowing), E_INVALIDARG_HRESULT);
+        assert_eq!(live_objects(&state), before, "rejection allocated objects");
+    }
+
+    #[test]
+    fn root_signature_creation_with_unwritable_handle_outputs_is_transactional() {
+        check_binding_creator_outputs(|state, device, out, memory| {
+            let args = call_args(memory, device, 0, 1, out, &[]);
+            xenora_create_root_signature(state, &args, memory)
+        });
+    }
+
+    #[test]
+    fn fence_creation_with_unwritable_handle_outputs_is_transactional() {
+        check_binding_creator_outputs(|state, device, out, memory| {
+            let args = call_args(memory, device, 0x1_0000_0003, out, 0, &[]);
+            xenora_create_fence(state, &args, memory)
+        });
+    }
+
+    fn check_binding_creator_outputs(
+        create: impl Fn(&Arc<ServicesState>, u64, u64, &mut GuestMemory) -> Result<u64, ExitReason>,
+    ) {
+        let state = state();
+        let mut memory = memory();
+        memory
+            .map_region(
+                READ_ONLY_ADDRESS - 0x1000,
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .expect("writable page adjacent to the read-only page");
+        let partial_outputs = [HANDLE_SLOT + 0x1000 - 4, READ_ONLY_ADDRESS - 4];
+        let marker = 0x1234_5678;
+        for out in partial_outputs {
+            memory.write_u32(out, marker).expect("writable prefix");
+        }
+
+        for out in [0, READ_ONLY_ADDRESS, UNMAPPED_ADDRESS, u64::MAX - 3]
+            .into_iter()
+            .chain(partial_outputs)
+        {
+            let device = create_device_handle(&state, &mut memory);
+            assert_eq!(
+                create(&state, device, out, &mut memory).expect("service call succeeds"),
+                E_INVALIDARG_HRESULT,
+                "out pointer {out:#x}"
+            );
+            if partial_outputs.contains(&out) {
+                assert_eq!(memory.read_u32(out).expect("writable prefix"), marker);
+            }
+            let args = call_args(&mut memory, device, 0, 0, 0, &[]);
+            assert_eq!(
+                xenora_destroy_device(&state, &args, &mut memory).expect("service call succeeds"),
+                ok(),
+                "rejected out pointer {out:#x} left a live child"
+            );
+        }
+
+        memory
+            .map_region(HANDLE_SLOT + 0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("second writable handle page");
+        let out = partial_outputs[0];
+        let device = create_device_handle(&state, &mut memory);
+        memory
+            .write_u64(out, u64::MAX)
+            .expect("split writable output");
+        assert_eq!(
+            create(&state, device, out, &mut memory).expect("service call succeeds"),
+            ok()
+        );
+        let handle = memory.read_u64(out).expect("published graphics handle");
+        assert_ne!(handle, 0);
+        assert_ne!(handle, u64::MAX);
+    }
+
+    #[test]
     fn repeated_device_creation_and_destruction_leaves_no_objects() {
         let state = state();
         let mut memory = memory();
@@ -1659,7 +2198,7 @@ mod tests {
 
     /// Run one guest draw through the software reference backend and return
     /// the service state, the guest memory and the render target handle.
-    fn executed_draw() -> (Arc<ServicesState>, GuestMemory, u64) {
+    fn executed_draw(instance_count: u32) -> (Arc<ServicesState>, GuestMemory, u64) {
         let state = state();
         let mut memory = memory();
         memory
@@ -1784,7 +2323,7 @@ mod tests {
         let draw_args = Win64Args {
             rcx: list,
             rdx: 3,
-            r8: 1,
+            r8: u64::from(instance_count),
             r9: 0,
             rsp: 0,
         };
@@ -1823,32 +2362,34 @@ mod tests {
 
     #[test]
     fn software_reference_round_trip() {
-        let (state, mut memory, target) = executed_draw();
-        let readback_args = Win64Args {
-            rcx: target,
-            rdx: READBACK_ADDRESS,
-            r8: 48,
-            r9: 0,
-            rsp: 0,
-        };
-        assert_eq!(
-            xenora_readback_resource(&state, &readback_args, &mut memory)
-                .expect("service call succeeds"),
-            ok()
-        );
-        let mut pixels = [0u8; 48];
-        memory
-            .read_bytes(READBACK_ADDRESS, &mut pixels)
-            .expect("readback bytes");
-        assert_eq!(pixels.len(), 4 * 3 * 4);
-        for pixel in pixels.as_chunks::<4>().0 {
-            assert_eq!(*pixel, [255u8, 0, 0, 255]);
+        for count in [1, 3, u32::MAX] {
+            let (state, mut memory, target) = executed_draw(count);
+            let readback_args = Win64Args {
+                rcx: target,
+                rdx: READBACK_ADDRESS,
+                r8: 48,
+                r9: 0,
+                rsp: 0,
+            };
+            assert_eq!(
+                xenora_readback_resource(&state, &readback_args, &mut memory)
+                    .expect("service call succeeds"),
+                ok()
+            );
+            let mut pixels = [0u8; 48];
+            memory
+                .read_bytes(READBACK_ADDRESS, &mut pixels)
+                .expect("readback bytes");
+            assert_eq!(pixels.len(), 4 * 3 * 4);
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert_eq!(*pixel, [255u8, 0, 0, 255]);
+            }
         }
     }
 
     #[test]
     fn last_frame_info_reports_the_executed_draw() {
-        let (state, mut memory, _target) = executed_draw();
+        let (state, mut memory, _target) = executed_draw(1);
         let info_args = Win64Args {
             rcx: HANDLE_SLOT + 48,
             rdx: 0,
@@ -1936,6 +2477,163 @@ mod tests {
                 .expect("service call succeeds"),
             E_INVALIDARG_HRESULT
         );
+    }
+
+    #[test]
+    fn guest_sampler_descriptor_checks_fields_pointer_and_heap() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 80;
+        let args = Win64Args {
+            rcx: device,
+            rdx: u64::from(HEAP_TYPE_SAMPLER),
+            r8: 1,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_descriptor_heap(&state, &args, &mut memory).unwrap(),
+            ok()
+        );
+        let heap = memory.read_u64(out).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: heap,
+            r8: 0,
+            r9: TEXTURE_ADDRESS,
+            rsp: 0,
+        };
+        let valid = [0u32, 1, 4, 3, 0, 1, 1, 0, 0, 0, 0, 0, 1.0f32.to_bits()];
+        for (field, value) in [
+            (0, 0x15),
+            (1, 0),
+            (2, 6),
+            (3, 2),
+            (4, 1.0f32.to_bits()),
+            (5, 2),
+            (6, 2),
+            (7, 0.5f32.to_bits()),
+            (11, 1.0f32.to_bits()),
+            (12, f32::NAN.to_bits()),
+            (12, f32::INFINITY.to_bits()),
+            (12, (-1.0f32).to_bits()),
+        ] {
+            let mut words = valid;
+            words[field] = value;
+            memory
+                .write_bytes(
+                    TEXTURE_ADDRESS,
+                    &words
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            assert_eq!(
+                xenora_create_sampler_from_desc(&state, &args, &mut memory).unwrap(),
+                invalid_arg(),
+                "field {field}"
+            );
+        }
+        memory
+            .write_bytes(
+                TEXTURE_ADDRESS,
+                &valid
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(
+            xenora_create_sampler_from_desc(&state, &args, &mut memory).unwrap(),
+            ok()
+        );
+        for pointer in [
+            0,
+            TEXTURE_ADDRESS + 1,
+            UNMAPPED_ADDRESS,
+            TEXTURE_ADDRESS + 0x1000 - 48,
+        ] {
+            let bad = Win64Args {
+                r9: pointer,
+                ..args
+            };
+            assert_eq!(
+                xenora_create_sampler_from_desc(&state, &bad, &mut memory).unwrap(),
+                invalid_arg()
+            );
+        }
+        let bad_slot = Win64Args { r8: 1, ..args };
+        assert_eq!(
+            xenora_create_sampler_from_desc(&state, &bad_slot, &mut memory).unwrap(),
+            invalid_arg()
+        );
+    }
+
+    #[test]
+    fn guest_point_sampler_keeps_legacy_clamp_and_rejects_unsupported_axes() {
+        assert_eq!(
+            guest_address_mode(1),
+            Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        );
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 80;
+        let heap_args = Win64Args {
+            rcx: device,
+            rdx: u64::from(HEAP_TYPE_SAMPLER),
+            r8: 1,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_descriptor_heap(&state, &heap_args, &mut memory).unwrap(),
+            ok()
+        );
+        let heap = memory.read_u64(out).unwrap();
+        for (filter, modes, expected) in [
+            (0, [2, 5, 3], ok()),
+            (0, [5, 2, 1], ok()),
+            (0, [1, 1, 1], ok()),
+            (0, [2, 5, 2], invalid_arg()),
+            (0, [2, 5, 5], invalid_arg()),
+            (0, [4, 3, 3], invalid_arg()),
+            (0, [3, 99, 3], invalid_arg()),
+            (1, [2, 5, 3], invalid_arg()),
+        ] {
+            let args = call_args(&mut memory, device, heap, 0, filter, &modes);
+            assert_eq!(
+                xenora_create_sampler(&state, &args, &mut memory).unwrap(),
+                expected,
+                "{filter} {modes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_guest_texture_format_or_bc1_extent_preserves_the_output_handle() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 64;
+        for (width, height, format) in [(3, 4, 71), (4, 5, 71), (68, 4, 71), (4, 4, 72)] {
+            memory.write_u64(out, 0xface).unwrap();
+            let args = call_args(
+                &mut memory,
+                device,
+                width,
+                height,
+                format,
+                &[TEXTURE_ADDRESS, out],
+            );
+            assert_eq!(
+                xenora_create_texture2d(&state, &args, &mut memory).unwrap(),
+                E_INVALIDARG_HRESULT
+            );
+            assert_eq!(memory.read_u64(out).unwrap(), 0xface);
+        }
     }
 
     #[test]
@@ -2240,15 +2938,20 @@ mod tests {
                 .expect("service call succeeds"),
             ok()
         );
+        let rts0 = textured_rts0_payload();
+        let rts0_address = HANDLE_SLOT + 0x200;
+        memory
+            .write_bytes(rts0_address, &rts0)
+            .expect("RTS0 payload bytes");
         let root_args = Win64Args {
             rcx: device,
-            rdx: 0,
-            r8: 1,
+            rdx: rts0_address,
+            r8: rts0.len() as u64,
             r9: HANDLE_SLOT + 72,
             rsp: 0,
         };
         assert_eq!(
-            xenora_create_root_signature(&state, &root_args, &mut memory)
+            xenora_create_root_signature_rts0(&state, &root_args, &mut memory)
                 .expect("service call succeeds"),
             ok()
         );

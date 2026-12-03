@@ -6,7 +6,7 @@ The first input is little-endian gfx1030 machine code for a compute fixture with
 
 The production decoder takes borrowed code bytes. Its output records typed instructions, operand classes, original offsets and byte lengths. Unknown encodings and unsupported forms fail with a byte offset. The reference interpreter takes the original bytes and input words and performs its own decoding. It shares no production instruction definitions.
 
-The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The initial subset permits only lane-indexed 32-bit buffer accesses against two disjoint buffers with equal lengths. The input is read-only. Each invocation may write only its own output word. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches, workgroup barriers and cross-lane operations remain unsupported.
+The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word, non-lane-local indexed dword and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time scalar branches, including bounded statically unrolled loops. [Run-time EXEC divergence](shaders/exec-divergence.md) permits predicated integer writes and forward wave-uniform EXEC-testing regions. Memory and waits under a run-time EXEC mask, and recomputation of mutable memory operations, are refused. Cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. The DS kernel declares a Metal pipeline limit of 512 threads per threadgroup, enforced by the native backend before dispatch. Callers must select a nonzero multiple of 32 within the available limit; the validated fixtures use the default width of 64.
 
 The Wave32 execution mask (EXEC) starts full. A supported scalar move can
 assign a known 32-bit value to its low half. Each bit selects the corresponding
@@ -17,15 +17,27 @@ Empty EXEC suppresses vector arithmetic and moves. Reachable vector memory
 operations require full EXEC. Forward branches on EXEC or the vector condition
 code (VCC) test only their low halves. VCC must be initialized before use.
 
-The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+Wave32 lane permutations (`ds_permute_b32` and `ds_bpermute_b32`) use
+private threadgroup scratch and require a static EXEC mask. Their
+selectors wrap within 32 lanes and their register results require an LGKM
+wait. A multi-wave dispatch uses a threadgroup width divisible by 32.
+
+The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output, and `FlatAperture` requires `run_words_flat` for a four-word-per-invocation output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+
+## Flat memory contract
+
+Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with MUBUF or sampled-texture contracts in one program.
+
+Compute fixtures may also use bounded SCRATCH private-memory forms: unsigned and signed byte/short loads, byte/short stores, `SCRATCH_LOAD_DWORD`, `_DWORDX2`, `_DWORDX3` and `_DWORDX4` plus the matching dword-width stores. The supported encoding uses a VGPR private-memory byte offset plus the signed 12-bit immediate offset, null SADDR, no LDS route and clear cache-control bits. In the bounded model the effective byte offset is the mathematical sum of the zero-extended VGPR value and the sign-extended immediate; negative sums and sums at or beyond the 64-byte allocation are outside the allocation rather than being wrapped. Xenora models a 64-byte zero-initialized private allocation per work-item with a Metal `thread` byte array. Because scratch is private, cross-lane aliasing and the hardware's physical swizzle are unobservable in this bounded model. All supported accesses are byte-addressed, so the misaligned accesses AMD permits are implemented exactly. Unsigned byte/short loads zero-extend and signed byte/short loads sign-extend into the destination dword; byte/short stores write only the low 8 or 16 bits of the source register in little-endian order. An access is in range only when its whole byte/short/dword/x2/x3/x4 footprint lies inside the 64-byte allocation; otherwise the whole store is ignored and the whole load returns zero under Xenora's explicit bounded memory-error contract. A scratch load must not precede completion of an outstanding vector-memory store, and a scratch store must not precede completion of an outstanding vector-memory load; programs use the existing `s_waitcnt_vscnt null, 0` and `s_waitcnt vmcnt(0)` forms. D16, SGPR-offset, LDS-return, cache-control and wave64 forms remain unsupported. Xbox scratch base/register initialization and hardware memory layout are not claimed.
 
 ## Synthetic guest experiment
 
-The separate [X1–X4 driver](../experiments/x1/README.md) loads fixed-base
-PE32+ fixtures, interprets a bounded x86-64 subset and dispatches synthetic
-services. X3 and X4 validate fixed-size command records from read-only
-guest bytes before issuing compute or draw work. Their command formats and
-Metal shaders are authored for the experiment.
+The retired X1–X4 prototype loaded fixed-base PE32+ fixtures, interpreted a
+bounded x86-64 subset and dispatched synthetic services. Its fixed-size
+compute and draw command records and Metal shaders are superseded by the
+production guest graphics and native Metal contracts described below. The
+[retirement record](testing/x1-retirement.md) maps the prototype files to
+their production equivalents and retains its byte-built fixtures.
 
 The multi-function guest fixture (X6) maps PE32+ sections with separate
 read, write and execute permissions. Its interpreter tracks the expected
@@ -60,6 +72,47 @@ byte offset and byte length. The backend validates slot zero, little-endian
 range into a Metal buffer. Slot one holds a separate output buffer. The call
 returns owned words after command completion or a stage-specific error.
 
+## Persistent ARM64 DBT translation cache
+
+`xenora_loader::dbt_cache` stores bounded ARM64 translations in a caller-owned
+directory. It is opt-in: `DbtEngine::attach_persistent_cache` takes a cache and
+a `CacheIdentity`, and `DbtEngine::detach_persistent_cache` removes the seam.
+`CacheIdentity::new` binds a host architecture, a translator-configuration
+digest and a guest-code digest; `default_identity` uses the current portable
+translator for one guest image. Every cache operation first checks that the
+identity belongs to this host and translator revision.
+
+Only translations the emitter proved free of host code pointers and direct
+links may be written. Such a translation carries its guest source bytes, its
+ARM64 words, the starting guest RIP and the block limit. A file is published by
+writing a temporary file, syncing it, renaming it and syncing the directory;
+an advisory lock covers updates and lookups, and interrupted temporary files
+are removed before the next write. Storage is bounded by entry count and total
+bytes, with deterministic eviction.
+
+A lookup is a candidate hit only when the whole file digest, the identity, a
+portable-entry marker, the source and native digests, the current host and the
+guest bytes at the recorded address all match. Before publication the engine
+then decodes the verified source, re-emits the ARM64 words through the same
+deterministic translation path used for a cold block, and compares them with
+the stored words. Digests are integrity checks, not authority: an entry whose
+words differ from a fresh translation of its source is rejected even when every
+digest was recomputed, and no stored word reaches executable memory. Entries
+that would need link stubs or helper pointers cannot be reproduced and are
+rejected. A missing file is a miss; a present file that fails any check is an
+explicit `CacheError`, which the engine reports as
+`ExitReason::PersistentCacheRejected` instead of falling back to a new
+translation. Cached blocks never carry direct links, so every entry into one
+passes the dispatcher's source check. `persistent_cache_error` exposes the most
+recent rejection, and `persistent_cache_snapshot` returns stable process-local
+counters for cold/warm benchmark harnesses; a post-lookup validation failure
+counts as a rejection, not a hit. These counters are operation counts, not guest
+timing or host speed.
+
+The interface is ARM64-native only. It does not validate Microsoft binaries,
+Xbox hardware behavior, commercial-title compatibility or guest execution, and
+it has not received independent acceptance.
+
 ## PE32+ fixture startup and static import reports
 
 `xenora_loader::startup::run_synthetic_startup` takes an original, trusted
@@ -73,19 +126,22 @@ A guest ends its process through `kernel32.dll!ExitProcess`, also reachable as
 `api-ms-win-core-processthreads-l1-1-0.dll!ExitProcess`. Execution stops with
 `ExitReason::ProcessExit(status)`, where the status is the full 32-bit value
 the guest passed. Only the guest stops: the host process is not ended. A
-returning entry point does the same with EAX as the status, which matches
-Windows while the process has one thread. The exit closes every guest handle:
-kernel objects, Winsock sockets and task-queue handles, which
-`ServicesState::open_handle_count` counts together. Files stay on the synthetic `C:` drive, guest memory stays mapped so the host
-can inspect it, and `atexit` functions are not run: that belongs to the C
-runtime's `exit`, described below. `ServicesState::exit_status`
-reports the status. After an exit the `DbtEngine` that ran the guest executes
-no further guest instruction and answers every later `run` with the same
+returning executable entry point does the same with EAX as the status.
+Completed Win32 process shutdown closes the process service handle tables:
+kernel objects, WinHTTP objects, Winsock sockets and task-queue handles,
+which `ServicesState::open_handle_count` counts together. Synthetic children
+retain their existing shared kernel object-table policy. Files stay on the
+synthetic `C:` drive and the main image remains available for inspection.
+Completed Win32 process shutdown releases runtime-loaded images and their TLS
+storage as described below. The Win32 process services do not run `atexit`
+functions. `ServicesState::exit_status` reports the committed status. After an
+exit the `DbtEngine` that ran the guest executes no further guest instruction and answers every later `run` with the same
 `ProcessExit`. A service callback that was in progress is never resumed.
 
 A C program ends through the C runtime instead. `ucrtbase.dll` and
 `api-ms-win-crt-runtime-l1-1-0.dll` provide three ways out, each ending the
-guest with the same `ProcessExit` and the same cleanup as `ExitProcess`:
+guest with `ProcessExit` and closing the same service handle tables. Those CRT
+paths still bypass runtime DLL detach and ownership release:
 
 | Service | Behaviour |
 | --- | --- |
@@ -104,13 +160,23 @@ All three are partial. `exit` flushes no stream, because there are none, and
 runs no thread-local destructor. It does not walk a module's own `_onexit`
 table; that module's startup code runs it through `_execute_onexit_table`.
 `abort` prints no message and does not call a `SIGABRT` handler, which the
-documentation says it does when one is set. `_Exit`, `quick_exit` and
-`_c_exit` are not provided. None of this has been compared with Windows.
+documentation says it does when one is set. `_Exit` and `quick_exit` are not
+provided.
+
+The Universal CRT `_c_exit()` export and its runtime API set return to the
+caller with exit callbacks still pending and open descriptors usable. The call
+skips stream flushing. An original PE fixture exercises the API-set binding
+locally on Apple Silicon.
 
 A TLS callback may end the process too. Startup then reports the exit as its
 outcome, with the status, and runs neither the remaining callbacks nor the
 entry point; `StartupResult::tls_callbacks` counts the callbacks that finished.
 Any other stop inside a TLS callback is still a startup error.
+
+The executable's static TLS block follows the alignment in its PE TLS
+directory, up to 8 KiB. Startup rounds the address again when the block must
+move past the reserved thread environment block. An unspecified alignment
+keeps the default layout, and the reserved encoding is rejected.
 
 The engine recognises two return addresses, one under the entry point and one
 under a guest callback, before it executes anything at them. Both are in the
@@ -140,6 +206,305 @@ that starts inside the header page, used to load and is now refused. The header
 pages count toward the 256 MiB mapping budget of one image, which is checked
 before anything is mapped. `ParsedPe::parse` does not make these checks, so
 static inspection of a file is unchanged.
+
+The separate explicit-module loader infrastructure can plan and map a batch of
+caller-supplied in-memory PE32+ images without host file search. Batch mapping
+returns half-open reservation records and also retains those complete image
+spans in `GuestMemory` as lightweight ownership records. Only headers and
+sections are committed; holes remain unmapped. A batch is rejected before
+mutation when memory already exists anywhere in a planned span, and later
+unrelated mappings or dynamic allocations cannot reuse those holes. The records
+do not implement unloading,
+per-section ownership or host operating-system guard pages. Batch relocation
+requires exactly one reservation per input image and validates its index,
+64 KiB-aligned base, `SizeOfImage` extent, entry and preferred-base metadata
+and overlap shape before mutation. It then applies the existing DIR64
+relocation engine at each reserved base and writes each mapped optional-header
+`ImageBase` field. A DIR64 target must be continuously backed by committed
+image headers or sections; a target in a `SizeOfImage` hole is refused even
+if inconsistent memory state contains unrelated bytes there. Any validation or
+relocation failure restores the exact pre-relocation address space, including
+fixups already applied to earlier images. The implementation uses a whole
+`GuestMemory` snapshot for that transaction; this is correct but deliberately
+expensive and is not the final memory-ownership design. Relocation itself
+performs no import or IAT write. Ordinary-IAT binding is a separate implemented
+step, while delayed imports, service registration, exception-directory
+registration, TLS callbacks, unloading, reference counting and module execution
+remain unsupported. Before ordinary-IAT writes, the binder also requires
+fixed-base images to occupy their preferred reservations and each image/base
+pair to satisfy the same nonmutating mapping validation that produces legitimate
+reservations.
+step, while delayed imports, service registration, TLS callbacks, unloading,
+reference counting and module execution remain unsupported.
+
+Batch exception-directory registration uses the same exact-one reservation
+validation. For each image it reads PE data directory 3, requires whole aligned
+`RUNTIME_FUNCTION` entries in ascending order inside `SizeOfImage`, and requires
+the directory, function ranges and fixed unwind-data bytes to be backed by
+committed image headers or sections. Valid tables are registered in input order
+for the existing x64 exception lookup path, while an absent directory is an
+honest no-op. Registration writes no guest bytes; if a later image fails, the
+function-table list is truncated to its original length so earlier registrations
+do not remain visible. Language-specific variable-sized handler data is not fully bounded here. This
+does not execute module code, change unwind semantics, implement dynamic
+function-table APIs or provide unloading.
+
+Batch TLS preparation uses the same exact-one reservation validation. For
+each image it reads PE data directory 9, rebases preferred-image virtual
+addresses to the reservation base, and validates the complete declared
+directory, the four-byte index location, the template bytes and the callback
+array including its terminator against committed image backing. Callback
+targets must be inside executable committed image code, but they are only
+reported; this layer never executes them. An absent directory is an honest
+no-op.
+
+The caller selects one thread's TLS pointer array by its eight-byte-aligned
+base. If that array is absent it is created as bounded thread-owned memory;
+if it already exists it must be writable. Zero slots are Xenora's free-slot
+markers for this batch layer. Preparation never overwrites a nonzero slot and
+assigns the first free slots in input order to modules that have TLS
+directories. It writes each module's index, copies its template in bounded
+chunks into independently owned thread-dynamic storage and leaves the declared
+zero-fill bytes zero. Reports therefore distinguish no directory, prepared
+storage ownership and callbacks discovered without execution. The caller must
+supply the batch in dependency order; this layer treats input order as the
+initialization-order contract. Dependency sorting and module initialization
+execution remain separate responsibilities.
+
+All TLS metadata is validated before mutation. A later allocation, backing or
+copy failure restores the exact pre-preparation memory through the same
+deliberately expensive whole-memory snapshot used by the other batch seams.
+This is not a general memory transaction API. TLS callbacks, `DllMain`, thread
+creation policy, dynamic TLS APIs, unloading and reference counting remain
+unsupported. A directory with no template bytes and no zero-fill receives a
+batch-local index but has no storage pointer with which later independent
+batches could retain that slot; that edge is part of the unresolved storage
+ownership design rather than silent Windows-compatible behavior.
+
+Module initialization-order planning is also non-executing metadata. The
+planner requires positional agreement between logical package inputs, parsed
+explicit images and reservations. It can run before TLS preparation; when TLS
+reports are supplied it validates and carries them through the same image
+indexes. It rebuilds the module dependency graph from the supplied bytes and
+rejects a stale or mismatched caller-supplied graph before using it. The resulting components keep
+the graph's provider-before-consumer condensation order and annotate each
+module with its file name, actual reserved entry-point address and TLS callback
+addresses. DLL entries are distinguished as potential `DllMain` work from
+non-DLL process entries; neither kind is executed. Circular strongly connected
+components remain grouped without an invented member order, and incomplete
+import or export table inspection is reported as ordering uncertainty because
+hidden dependencies could change the correct order. Loader-lock behavior,
+thread policy, initialization execution, unloading and reference counting
+remain unsupported.
+
+Package startup composes those seams for one explicit set of images.
+`run_package_startup` takes positional package modules, an entry index, a
+layout arena, an import registry and a step budget. It builds the dependency
+graph, plans and maps every image, applies relocations, registers exception
+directories, classifies and binds each import, prepares TLS, then runs TLS
+callbacks and `DllMain` in provider-before-consumer component order before
+the entry point. Circular components execute their members in deterministic
+package-index order once all import bindings are complete. Incomplete import
+or export inspection still prevents execution. Detach runs in reverse order
+only for modules whose attach completed.
+An export from another package image takes precedence over a same-named host
+registration; a missing module or export, an unresolved API set and an
+explicit stub are refused with structured per-import diagnostics before any
+guest code runs. The ordinary runner exposes this as
+`xenora run --pe <entry> --package <module>...`, with one bounded regular-file
+snapshot per supplied image, distinct file names and the existing mapped-image
+budget as the arena limit. The tested package is an original no-CRT executable
+with two dependent provider DLLs built by the native ARM64 toolchain; console
+compatibility and game execution are not claimed.
+
+In both standalone and package runs, the runner checks the PE header of the
+admitted root snapshot. A DLL root fails admission before any guest startup,
+regardless of its file suffix.
+
+A separate closed-world provisioned module store admits immutable PE32+ images
+under bounded, printable logical names. Host callers populate it before
+execution; guest strings are never converted to host paths. Admission rejects
+duplicate canonical names, any name owned by a registered service module,
+malformed images and the store's aggregate byte and module limits. The ordinary
+runner exposes this admission as `--module <name>=<path>`: each value must name
+an existing regular file and is read as a bounded snapshot. Admission alone
+does not load or execute the image.
+
+`LoadLibraryA`/`LoadLibraryW` load provisioned modules at runtime. A name
+already loaded — built-in service module or earlier dynamic load — only adds a
+reference and answers the same handle. Otherwise the closed-world provisioned
+store is the only source: the transitive in-store dependency closure is
+collected, and previously resident providers of acyclic load closures
+retain their existing bases and initialization state. The fresh members are
+mapped, relocated, exception-registered, IAT-bound and TLS-prepared as one memory
+transaction that restores the whole `GuestMemory` snapshot on failure.
+Service imports resolve through a snapshot of the registry's resolution keys
+captured before the registry moved into the engine, and bind through the
+shared dynamic-trampoline table; explicit stubs and service data imports are
+refused before mutation. After preparation, each image registers in the
+kernel32 dynamic-module catalog with its incoming references, and then the
+initializers run as a bounded
+callback-task sequence on the calling thread: TLS callbacks first, then
+`DllMain(DLL_PROCESS_ATTACH)`, in component dependency order. A circular
+component initializes its members in deterministic package-index order,
+with all import bindings complete before any initializer runs. A zero `DllMain` result
+fails the load with `ERROR_DLL_INIT_FAILED` and unwinds the batch completely:
+modules whose own attach already completed receive their detach sequences in
+reverse initialization order. The refusing module receives
+`DLL_PROCESS_DETACH` first, as documented for failure-to-load. Every fresh
+module then leaves the catalog, its reference traces drop and its image memory
+releases. Acquired references to pre-existing providers are released without
+resetting providers still owned by another root. A later load of the same name maps and
+initializes a fresh copy.
+The extended forms `LoadLibraryExA/W` use the same callback-driven module
+lifecycle when the flags are zero. The reserved file handle must be null.
+For `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`, `LOAD_LIBRARY_SEARCH_SYSTEM32`
+and `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, the host can place immutable
+snapshots at the corresponding synthetic application or system location using
+`ProvisionedModuleStore::insert_at`. Ordinary insertion places a snapshot
+in the application location. Default directories include both provisioned
+locations; dynamically added user directories are unsupported. The selected
+locations restrict fresh roots and their fresh dependencies. Resident
+acyclic providers remain eligible under the reference rules below. Built-ins remain
+available through the service registry. A catalog-only built-in that has
+no live references cannot be loaded as a data view, since its executable
+identity has no provisioned file snapshot. No guest request searches a host
+directory.
+
+The data-file, exclusive data-file and image-resource flags
+(`LOAD_LIBRARY_AS_DATAFILE`, `LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE`,
+`LOAD_LIBRARY_AS_IMAGE_RESOURCE`) reuse a counted executable module if it
+is resident. Nested loads of a module that is initializing or unloading
+are refused, including data modes. Otherwise each call returns its own
+opaque handle with an immutable, read-only and non-executable mapping of the
+authorized snapshot.
+File views retain file offsets and image views expand sections to their
+virtual offsets with zero-filled gaps. A combination of the image-resource
+flag and either data-file flag selects image layout. All snapshots are
+immutable independently of the mode; Xenora owns no live host file to lock
+exclusively. These mappings neither bind imports nor run initializers and
+do not enter module-name, image-range or export lookup. They retain at most
+64 MiB of mapped data over 1024 simultaneous handles, and `FreeLibrary`
+releases exactly the selected mapping. Mapping handles are separate from the explicitly mounted `ResourceRuntime`
+resource APIs. Host file-sharing semantics remain outside this contract. The legacy
+`DONT_RESOLVE_DLL_REFERENCES`, dynamic-directory, alternate-search and
+trust-control flags are explicitly unsupported, and the two data-file flags
+cannot be combined. This bounded behavior follows the public
+[LoadLibraryEx contract](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexa)
+and [FreeLibrary contract](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-freelibrary).
+`GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Every scheduled worker reserves a static TLS pointer array, even before the
+process has loaded any TLS-bearing DLL. Runtime module preparation chooses
+indexes free in all live arrays and initializes independent template storage
+for the calling thread and every other live thread before process attach.
+Workers created after publication replicate the same module templates.
+An unload or failed attach withdraws the template and releases the module's
+owned slot and storage on every remaining thread; thread exit releases that
+thread's storage. A later load may reuse a released TLS index. Initial package
+TLS preparation and the guest dynamic `TlsAlloc` service have separate
+ownership contracts.
+Scheduled provisioning sends DLL thread notifications in the actual guest
+thread context. A worker created after a provisioned runtime DLL has
+initialized is notified before its start routine (`DLL_THREAD_ATTACH`, reason
+2). A normal return or `ExitThread` notifies every currently initialized
+runtime DLL (`DLL_THREAD_DETACH`, reason 3), including a thread that existed
+before the load. `TerminateThread` sends no detach; unloading sends only
+process detach. TLS callbacks precede DllMain and callback return values
+are ignored. Xenora visits modules in completed initialization order for attach
+and the reverse for detach. A callback sequence retains its DLLs and runs
+exclusively in scheduler turns with the normal instruction budget. New
+LoadLibrary, LoadLibraryEx and FreeLibrary calls during this sequence fail with
+`ERROR_NOT_SUPPORTED`; a sequence that would start during an unfinished
+process initialization or unload stops with a service ABI fault. A callback
+that blocks or recursively calls ExitThread likewise faults. A budget stop
+during the main thread notification retains the callback frame and its
+exclusive lifetime state for a matching CPU continuation. This bounded model covers
+provisioned runtime DLLs. The startup package's thread notifications and
+DisableThreadLibraryCalls are outside this path.
+[Microsoft documents the reason codes and Windows lifecycle](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain).
+`FreeLibrary` unloads a dynamically loaded module when its count reaches
+zero and it is neither pinned nor resident. The module's detach sequence
+runs first on the calling thread: its TLS callbacks and then its `DllMain`,
+each with the detach reason, their return values ignored as on Windows. Only
+when the sequence completes does the teardown run — the catalog entry is
+removed and the image memory releases together with the retained reservation
+span and the image's function table. Batch modules carry no
+process-resident pin. An explicit load owns one reference and each fresh
+consumer owns one reference to every direct provisioned dependency. Freeing
+a consumer releases its outgoing references after its detach callbacks finish.
+A provider shared by independent consumers stays resident until its last
+reference is released, including any explicit load or pin. Its direct
+providers retain their references until it unloads. An import through a
+forwarded export retains both the forwarding module and the terminal
+provider for the lifetime of the importing consumer. Nested service calls
+from inside TLS callbacks and `DllMain` can execute an independent nested
+load or unload to completion before the calling callback resumes. This is a
+Xenora synthetic nesting contract. Microsoft advises against those calls
+inside `DllMain`. A nested operation that tries to acquire or release an
+owning reference to a module still initializing or unloading is refused.
+True loader-lock serialization remains outside this bounded cooperative
+executor. Circular load closures retain the root-owned batch model: all
+members must be fresh; sharing a resident provider in such a closure, or
+sharing any non-root member of an existing cyclic batch, is refused before
+mutation. The root detaches and releases first, then its remaining batch
+members in reverse registration order. Non-root members refuse `LoadLibrary`
+and its Ex forms, counting or pinning via `GetModuleHandleEx`, and direct
+`FreeLibrary`. Noncounting queries remain available. Reacquiring the root
+holds the whole batch until its last reference is released. Cross-cycle
+detach calls remain outside the verified scope.
+`ExitProcess` and a returning executable entry stop other
+scheduled threads and call the completed runtime images in reverse
+initialization completion order. This deterministic Xenora order includes
+pinned modules and shared providers. An image whose own initialization has not
+completed or whose unload is already in progress receives no additional process
+detach. A completed dependency still in an initializing batch remains eligible.
+The TLS callbacks then `DllMain` order within each image is Xenora's deterministic
+policy. Each receives `DLL_PROCESS_DETACH`. The TLS reserved argument is zero
+as specified by PE/COFF, while `DllMain` receives a nonnull termination
+argument. During detach, loaded modules remain visible and callable while all
+new owning loads, pins and releases are refused. Completed shutdown releases
+the runtime ownership set (including unfinished loads, references, pins and TLS
+storage and nonexecuting module views), signals the calling thread with the first requested status and closes
+process service state. The scheduler later reclaims an exiting worker's active
+stack, while retaining main startup memory for inspection.
+`TerminateProcess` on the current-process pseudo-handle and recursive calls to
+these Win32 exit services during detach release that ownership without further
+notifications. The first-status guarantee applies to these explicit Win32 paths
+and a returning entry. Shutdown callbacks consume the existing guest instruction
+budget. A callback fault or deadlock is reported by the execution engine and
+can leave normal shutdown incomplete. In the explicit ExitProcess fixture,
+an unhandled `RaiseException` inside detach reports `ProcessExit` with the
+exception code, leaves `exit_status`
+uncommitted and can retain handles and runtime ownership. CRT shutdown inside
+detach can close the handles and commit the reserved status without completing
+the runtime DLL cleanup. Static package and CRT shutdown remain separate.
+Stock delay-load helper compatibility remains unverified;
+`DONT_RESOLVE_DLL_REFERENCES` remains unsupported. `prepare_runtime_load` remains the crate-internal
+non-executing preparation seam the service builds on. It takes logical roots, collects
+their in-package transitive dependencies, including circular components. It uses the existing layout planner with caller-supplied
+occupied ranges, then composes batch mapping, relocation, exception-directory
+registration, transactional IAT writing and TLS preparation. Service registry
+keys are resolved first; provisioned images cannot claim a service module name,
+and package exports resolve forwarded requests inside the selected dependency
+closure. All imports are inspected before the first write, an explicit stub is
+refused, and any failure after mapping restores the caller's whole
+`GuestMemory` snapshot. Success returns reservations, per-stage reports and
+IAT diagnostics but runs no guest code: TLS callbacks are discovered only, and
+initialization, unloading and reference counting remain later lifecycle work.
+Preparation does not itself admit the images to the kernel32 dynamic-module
+catalog; that metadata registration is a separate crate-internal hook for the
+later guest-visible load integration.
+
+The original fixture in `fixtures/pe/loadlib` verifies this path end to end. Its no-CRT consumer
+imports only `LoadLibraryA`, `GetProcAddress`, `FreeLibrary` and `ExitProcess`,
+loads logical module `xenora_loadlib.dll`, resolves one function and three
+initialization-evidence exports by name, calls the function indirectly and exits
+with status 70 only when the expected values are present. The provider's TLS
+callback and `DllMain` write distinct markers. Two control images keep the same
+embedded logical module name: one omits the function export and one refuses
+`DLL_PROCESS_ATTACH`. The fixture build is reproducible with the native ARM64
+LLVM toolchain. No initializer execution, registry publication, reference
+counting, unloading or end-to-end dynamic loading is implied.
 
 `xenora probe --mode static` inventories ordinary and delay-loaded PE imports
 without guest execution. Without `--report` it writes to `diagnostics/probe`,
@@ -173,6 +538,481 @@ start in section data. A table that breaks one of these rules, sets a reserved
 attribute bit, is truncated, or uses the earlier virtual-address descriptor form
 is reported in `delay_import_error` and in the Markdown report, together with
 the entries read before it.
+
+### Static compatibility reports (#410)
+
+`xenora inspect <path> --format compat-json` and the additive C function
+`xenora_compat_report_executable` produce one versioned JSON object with
+`schema_version: 1`. The interface is versioned additively: it reuses the
+existing `ProbeReport`, `ParsedPe`, import table and coverage labels, starts no
+second PE parser, and changes neither the text `xenora inspect` output nor the
+existing Swift ABI. The native app decodes the same JSON, presents the same
+counts and findings, and can copy or export the object. No output includes the
+supplied absolute path by default.
+
+The accepted record carries the file size and SHA-256, PE metadata, sections,
+strict `ParsedPe::parse` validation, independent ordinary and delayed import
+counts, import-table truncation flags, relocation types, TLS callback count and
+bounded decoder counts. Ordinary and delayed totals stay apart; name and
+ordinal counts and the `implemented`, `partial`, `stub`, `missing` and
+`unsupported` coverage labels are distinct. A strict-loader veto is a blocking
+finding even while the read-only inventory remains available. Every finding is
+labelled a static potential blocker, including the first unsupported decode
+record: that record is not an observed execution order or the first runtime
+failure. A rejected file produces a schema-v1 JSON record with status
+`rejected`, not a bare error string.
+
+The golden files `fixtures/golden/compat-report-delay-imports.json` and
+`fixtures/golden/compat-report-rejected.json` pin the schema. The original
+`fixtures/pe/delay-imports.exe` witness checks AMD64 metadata, strict rejection
+of a truncated image, two ordinary and three delayed slots, named and ordinal
+imports and missing coverage. An original compiler-built fixture checks a
+static first-unsupported decode finding; a coverage record checks the five
+status labels. These are read-only static facts, not compatibility percentages,
+game execution or independent acceptance.
+
+### Runtime-observed session compatibility reports (#1569)
+
+`xenora run ... --startup-report` also writes one line prefixed
+`xenora-session-compat ` immediately before the existing final
+`xenora-startup ` record. `xenora_xtre::StartupReport::compatibility_report_json`
+uses the same schema from milestones the host already recorded. The additive
+schema is version 1 and carries `status` (`completed`, `failed` or `partial`),
+`scope: runtime_observed`, the originating `source`, `protocol`, nine ordered
+stage categories, an outcome and the open runtime-handle count. The categories
+are runtime initialization, image admission, image mapping, relocation, import
+binding, CPU execution, graphics submission, frame presentation and session
+shutdown. Stage states are `observed_completed`, `observed_incomplete`,
+`not_observed` and `unsupported`; `not_observed` is not success. The CLI worker
+marks its absent graphics and presentation paths unsupported, while XTRE marks
+frame presentation unsupported even when a graphics backend was prepared,
+because preparing a backend is not evidence of a presented frame.
+
+The native app decodes the session line only after it has consumed and validated
+the following startup record. It accepts a record only when the schema, source
+scope, complete protocol, worker exit status and guest exit status agree with
+that startup record; an invalid or guest-written line stays in the visible
+standard-error text and is not displayed as a compatibility report. The app
+presents a bounded, selectable text summary with no host path. The public C
+header declares `XENORA_SESSION_COMPAT_REPORT_SCHEMA_VERSION` so native callers
+can check the same version.
+
+The goldens `fixtures/golden/session-compat-cli-guest-exit.json`,
+`fixtures/golden/session-compat-partial.json` and
+`fixtures/golden/session-compat-rejected.json` pin accepted, partial and
+rejected records. Focused CLI, loader, XTRE and app tests cover emission order,
+stage classification and rejection of altered schema, worker status, guest
+status and stage names. These are observations from synthetic sessions only. A
+report does not inspect or execute a supplied file, does not use an external
+binary as an oracle, and makes no Xbox hardware, commercial-title, window
+presentation or independent-acceptance claim.
+
+### Microsoft atomic-wait deadlines (#1163)
+
+`msvcp140_atomic_wait.dll` exposes deadline creation and remaining-time
+helpers backed by the guest monotonic clock. Infinite deadlines retain their
+sentinel, elapsed deadlines return zero, and finite wait intervals are capped
+at ten days. The behavior is derived from the public [Microsoft STL source](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/src/atomic_wait.cpp)
+(copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception). Atomic
+waiting, notification and scheduling are not provided by these helpers.
+
+### Microsoft codecvt locale-ID data (#1163)
+
+The four `msvcp140_codecvt_ids.dll` UTF conversion facet ID exports each
+bind to a distinct, zero-initialized eight-byte guest cell. This supports the
+initial data objects only: lazy locale ID assignment, facet construction and
+character conversion remain unsupported. The layout and initial value come
+from the public Microsoft STL [locale header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xlocale)
+and [codecvt ID definitions](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/src/ulocale.cpp),
+copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception. The
+independently authored PE verifies storage identity and initialization only.
+
+### Microsoft runtime memory exports (#1163)
+
+`vcruntime140.dll` resolves `memcpy`, `memmove`, `memset`, `memcmp` and
+`memchr` to the existing UCRT guest-memory services. They retain the same
+bounds and fault behavior. The original MSVC-ABI guest fixture exercises
+copying, overlap, filling, comparison, searching and zero-length comparison;
+it is not evidence for the rest of VCRUNTIME or for Xbox execution.
+
+### Microsoft x64 nonlocal C jumps (#1409)
+
+`vcruntime140.dll` resolves `__intrinsic_setjmp` and `longjmp` for callers
+using the AMD64 null-frame mode. The first return saves the 256-byte jump
+buffer and returns zero. `longjmp` restores the resume stack and instruction
+pointers, the nonvolatile general and XMM registers, and the floating-point
+control words. It returns to the saved call with the requested integer,
+using one for a requested zero. Both entry points stop with the guest
+unwind failure if given a nonzero frame. Unwind handlers, C++ destructors
+and `__finally` callbacks remain outside this subset.
+[Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170#setjmplongjmp),
+[MinGW-w64 AMD64 declaration and null-frame caller](https://github.com/mingw-w64/mingw-w64/blob/7dceb7d776de714a76e7b45d66cb916a8aa8b85f/mingw-w64-headers/crt/setjmp.h#L134-L175),
+and [pinned VCRUNTIME140 exports](https://github.com/mingw-w64/mingw-w64/blob/7dceb7d776de714a76e7b45d66cb916a8aa8b85f/mingw-w64-crt/lib-common/vcruntime140-common.def.in).
+
+### UCRT standard-stream buffer fields (#1163)
+
+`_get_stream_buffer_pointers` resolves for the three standard UCRT streams.
+It returns guest addresses of their current pointer, base pointer and count
+fields in the requested output order; null output arguments are allowed.
+A null stream returns `EINVAL`, and unknown or nonstandard streams stop with
+the runtime-limit fault. Standard streams are modeled as unbuffered: their
+base and current pointer reference their own two-byte guest storage and their
+available count is zero. `fputc` and `fflush` retain the existing immediate
+output behavior. Guest-controlled buffering, streams opened by `fopen`, and a
+complete UCRT `FILE` implementation are not supported by this interface.
+
+The declaration is in the public Windows SDK `stdio.h`; Microsoft classifies
+this as an [internal CRT function](https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions).
+The initial unbuffered pointer arrangement was checked against Windows SDK
+10.0.22621.0 UCRT source. Original guest fixtures cover stable field addresses,
+ordinary output, optional parameters, null input and invalid addresses.
+
+### Microsoft-header iostream workload (#1163)
+
+`fixtures/pe/msvc-iostream.cpp` is an original program that uses the actual
+Microsoft STL headers and calls `std::cout.write`, `flush`, and `good` before
+leaving its `ios_base::Init` scope. `fixtures/pe/build-msvc-iostream.sh` builds
+it using local header paths supplied in `MS_STL_INCLUDE`, `MSVC_INCLUDE` and
+`WINDOWS_SDK_INCLUDE`, and writes the executable under ignored `artifacts/`.
+One local build used Microsoft STL commit `0cabaf3c7e0a73fe3040aabce40cd8833e80392b`,
+VC headers 14.44.35207 and Windows SDK 10.0.22621.0. The Microsoft STL headers
+are copyright Microsoft Corporation and licensed Apache-2.0 WITH LLVM-exception;
+no vendor headers or redistributable binaries are included in this fixture.
+
+In that local build, six of seven imports resolve to standard services; the `cout` object remains
+unresolved. This is import resolution only, not successful execution. A
+separate local run with Microsoft redistributable DLLs supplied as guest
+modules stopped before execution with 76 required imports unresolved. A
+separate original freestanding guest uses the same decorated exports, including
+the `cout` data import, and executes the bounded slice described below. It does
+not make the Microsoft-header fixture executable. No complete C++ stream
+execution or cleanup is claimed.
+
+### Static import census scope (#1163)
+
+The historical probe input `artifacts/msvc-dll-probe/imports.csv` records the
+static imports of one original Microsoft-header guest module, not a whole
+redistributable package. Re-running the classifier against fresh `origin/main`
+revision `bdedc62d309b0ee78ad0619c6eaad9f192d1ac94` found 198 distinct wanted
+imports: 27 implemented, 95 partial and 76 missing. The missing set has 51
+C/C++ CRT Runtime names and 25 `KERNEL32.dll` names. The latter cover
+threadpool objects, pointer encoding, processor and stack diagnostics, file
+information, locale and string conversion, temporary paths, callback
+lifetime, and one unhandled-exception filter.
+
+The number 76 is a single-module static census. It is not a reproduction of,
+nor directly comparable with, the historical multi-module package preflight
+counts of 75, 76, 77 or 83 recorded in separate local notes. No authorized
+Microsoft redistributable DLLs or original package executable were available
+for a fresh package preflight, so that question remains unresolved; no
+Microsoft binary was added to the repository. Reports regenerated from the
+CSV are import-classification evidence only. They do not show that any
+redistributable DLL loads or executes, and they do not validate the fidelity
+of any service.
+
+### Microsoft ostream write and flush (#1163)
+
+The narrow `basic_ostream::write` and `flush` exports support a guest-provided
+x64 stream object with a guest stream buffer. They call the buffer lock,
+`xsputn` or `sync`, and unlock virtual functions through the guest callback
+boundary. Short writes and sync failure set `badbit`. A tied stream,
+unit-buffered sentry, or exception requiring C++ unwinding stops explicitly;
+these paths are not silently reported as successful. The documented method
+behavior follows the public [Microsoft STL ostream implementation](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+and [stream buffer header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/streambuf),
+copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception. The vtable
+slots and virtual-base layout were inspected using Clang with those headers.
+The original synthetic-layout guests test callbacks, failure state and refusal
+paths with a guest-provided stream object. The bounded `std::cout` object below
+uses the CRT stream directly; neither validates general iostream ABI.
+
+### Microsoft wide formatted ostream insertion (#2036)
+
+The standard registry also binds the thirteen public Microsoft x64
+`basic_ostream<wchar_t, char_traits<wchar_t>>` formatted `operator<<` exports
+for the integral, floating-point and pointer value families. They share the
+narrow formatting implementation's guest `ios_base` flags, precision, width,
+fill and stream-buffer put area. The wide specialization reads the two-byte
+fill member and writes every fill, sign, prefix and digit unit as UTF-16 code
+units. Formatting follows the public Microsoft STL
+[ostream](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+and [ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+sources at the pinned commit, copyright Microsoft Corporation, Apache-2.0 WITH
+LLVM-exception.
+
+These entries remain `Partial`: they format directly into the guest put area
+and set `badbit` on a short write, but they do not implement sentry or
+unit-buffer construction, virtual overflow through `sputc`, tied-stream
+flushing, locale-dependent grouping or C++ exception unwinding. Those cases
+are not silently reported as successful. An original compiled guest declares
+the stream layout without vendor headers or binaries and checks the exact
+decorated imports, two-byte fill and digits, width reset and UTF-16 output;
+service unit tests cover both specializations, buffer exhaustion and the
+reported status. This is local Apple Silicon evidence only: no Microsoft
+headers or binaries, Windows or Xbox execution, game execution or independent
+acceptance is claimed.
+
+### Microsoft locale facet primitives (#1163)
+
+The Microsoft x64 `locale::facet` increment and decrement exports update the
+32-bit guest reference count at offset 8; decrement returns the facet when
+the new count is zero, leaving destruction to its caller. The narrow
+`ctype<char>::do_widen` scalar export preserves the input byte. These partial
+primitives do not construct locale or facet objects or run destructors. Their
+semantics follow the public [Microsoft STL locale header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xlocale),
+copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception. A locally
+compiled synthetic-layout guest tests the primitives; independent acceptance
+and a Microsoft-header locale lifecycle fixture remain outstanding.
+
+### Microsoft stream state queries (#1163)
+
+The x64 `ios_base` exports `rdstate`, `good`, `eof`, `fail` and `bad` read
+the 32-bit state field at offset 16 of the guest `ios_base` subobject. Bit
+meanings follow the public Microsoft STL [xiosbase header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase);
+its x64 layout was inspected using Clang with Microsoft headers. Synthetic
+guest tests exercise the bits and an overflowing pointer. The accessors read
+the bounded synthetic `std::cout` object below as well as guest-provided state;
+they do not construct general streams, validate object type, or provide C++
+unwinding.
+
+ ### Microsoft `basic_ios<char>` lifecycle (#1294)
+
+ `msvcp140.dll` now resolves the exact protected x64 `basic_ios<char>`
+ constructor, `init(streambuf*, bool)` and virtual destructor, plus the
+ `ios_base` constructor and destructor. The supported contract follows the
+ pinned public [Microsoft STL ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+ and [xiosbase](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase)
+ sources. The constructor applies the public member initializers to every field
+ after the guest-owned virtual-table word. `init` sets format flags to
+ `skipws | dec`, precision to six, width and exception mask to zero, fill to the
+ synthetic C-locale space, stores the caller's stream buffer, allocates the
+ public one-pointer `std::locale` object, and sets `badbit` for a null buffer.
+ Destruction frees that locale object and releases the runtime-owned sparse
+ `iword`/`pword` nodes of the object; a standard-stream slot, a foreign or
+ corrupted array chain or a callback list is refused instead of silently
+ skipped. Standard-stream registration remains the separate `ios_base::Init`
+ and synthetic `std::cout`/`std::clog` boundary.
+
+ The `_Ploc` member holds an opaque nonzero token; it is not a claimed
+ Microsoft `_Locimp` layout and no service dereferences it. Every handler
+ reads only its Microsoft x64 argument registers and guest memory, leaving CPU
+ registers unchanged. Original freestanding guests build with local ARM64
+ Clang and `lld-link`, declare only these imports and check construction, both
+ buffer forms, state queries, destruction, locale release and storage reuse.
+ Controls cover an invalid object pointer, `init(..., true)` and a nonempty
+ callback list. A separate compiler-built package constructs and initializes
+ in one DLL, then reads state and destroys in another. This is local evidence
+ for the narrow nonstandard lifecycle only: no Microsoft headers or binaries,
+ wide streams, `cerr`, callback invocation, full locale semantics, C++
+ exception unwinding, Xbox execution or independent acceptance is claimed.
+ Sparse array access and release are the separate boundary below.
+
+### Microsoft `basic_istream<char>` construction (#1582)
+
+`msvcp140.dll` resolves the exact public x64 standalone narrow
+[`basic_istream<char>(basic_streambuf<char>*, bool)`](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/istream)
+constructor and virtual destructor. The pinned public Microsoft STL source
+defines the constructor as a zeroed `_Chcount` followed by one
+`basic_ios::init(buffer, isstd)` call through the single virtual base. The
+standalone layout places `_Chcount` at 8 and that virtual `basic_ios` base at
+16, unlike `basic_iostream`, whose second base and vtordisp word live before
+offset 32. Xenora zeroes only `_Chcount`, initializes the virtual base through
+the existing bounded `basic_ios::init`, and leaves the guest-owned vbtable and
+virtual-base vtable words unchanged. Destruction releases the synthetic locale
+allocated by `init` and the runtime-owned sparse nodes; a standard-stream
+slot, a foreign or corrupted array chain or a callback list is refused rather
+than silently skipped.
+
+Original freestanding guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, `_Chcount`, every initialized field, storage
+reuse, locale ownership, invalid object pointers and the two refusal paths.
+The service-level witness checks Win64 nonvolatile-register preservation. This
+is local evidence for the standalone narrow constructor and destructor only:
+no Microsoft headers or binaries, wide streams, stream operations, full locale
+semantics, C++ unwinding, Xbox execution or independent acceptance is claimed.
+
+### Microsoft `basic_iostream<char>` construction (#1533)
+
+`msvcp140.dll` resolves the exact public x64 `basic_iostream<char>` constructor
+taking a `basic_streambuf<char>*` and its virtual destructor. The pinned public
+[Microsoft STL istream header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/istream)
+defines the constructor as `basic_istream(buffer, false)` followed by an
+uninitialized `basic_ostream` base. Xenora therefore zeroes `_Chcount`, calls
+the already bounded `basic_ios::init(buffer, false)` once through the single
+virtual base, and leaves the guest-owned virtual-table, vbtable and vtordisp
+words unchanged. Destruction releases the synthetic locale allocated by
+`init` and the runtime-owned sparse nodes; a standard-stream slot, a foreign
+or corrupted array chain or a callback list is refused.
+
+Original freestanding guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, `_Chcount`, every initialized field, storage
+reuse, locale ownership, invalid object pointers and the two refusal paths.
+The service-level witness checks Win64 nonvolatile-register preservation. This
+is local evidence for the narrow constructor and destructor only: no Microsoft
+headers or binaries, wide streams, stream operations, full locale semantics,
+C++ unwinding, Xbox execution or independent acceptance is claimed.
+
+### Microsoft `basic_iostream<wchar_t>` construction (#1539)
+
+`msvcp140.dll` also resolves the exact public x64 `basic_iostream<wchar_t>`
+constructor taking a `basic_streambuf<wchar_t>*` and its virtual destructor.
+The element type changes the decorated symbols and the two-byte Windows
+`wchar_t` fill member, not the documented x64 offsets shared with the narrow
+form. Xenora zeroes the character count, initializes the single virtual
+`basic_ios` subobject once, leaves guest-owned virtual-table, vbtable and
+vtordisp words unchanged, and releases the synthetic locale and runtime-owned
+sparse nodes on destruction. Standard-stream slots, callbacks and foreign or
+corrupted array chains stay explicit refusals.
+
+Original ARM64-built guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, every initialized field, storage reuse,
+locale ownership, invalid object pointers and the two refusal paths. The
+service-level witness checks Win64 nonvolatile-register preservation and that
+only the two-byte fill member is written; its six trailing padding bytes remain
+guest owned. This is local evidence for the wide constructor and destructor
+only: no wide stream insertion or extraction, Microsoft headers or binaries,
+locale facets, C++ unwinding, Xbox execution or independent acceptance is
+claimed.
+
+### Microsoft `basic_ostream<char>` construction and destruction (#1377)
+
+`msvcp140.dll` resolves the exact public x64 narrow
+[`basic_ostream<char>(basic_streambuf<char>*, bool)`](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+constructor, its virtual destructor, the compiler-generated virtual-base
+destructor (`??_D`) and the class's vbtable data import (`??_8`). The pinned
+public source declares `basic_ostream` with a virtual `basic_ios` base and no
+data members of its own, defines the constructor as one
+`basic_ios::init(buffer, isstd)` call, and defines the destructor as empty.
+The complete x64 object is therefore a vbtable pointer at 0 and the virtual
+base at 8, 104 bytes in all.
+
+Unlike the guest-owned table words of the input-stream services above, these
+services follow what a compiled caller expects, as clang's
+`x86_64-pc-windows-msvc` target emits it for original callers:
+
+- The constructor receives a hidden fourth argument (R9D). When it is nonzero
+  the constructor builds the most derived object, so it stores the shared
+  vbtable `{0, 8}` and the virtual base's virtual-table pointer itself. When it
+  is zero, a derived class has already built the virtual base; the base is
+  found through the derived class's vbtable and only its virtual-table word is
+  set, before the derived constructor replaces it. Only the low byte of the
+  `bool` and the low 32 bits of the hidden flag are read.
+- `~basic_ostream` receives `this` at the virtual base, as every virtual
+  destructor of this class does, and only restores its virtual-table word.
+  `??_D` takes the complete object and destroys the virtual base, which releases
+  the locale `init` allocated.
+- The synthesized virtual table has one slot, the deleting destructor reached
+  by `delete` and by explicit destructor calls. Flag 0 destroys in place and
+  flag 1 also releases the CRT heap block, as the runtime's own `operator
+  delete` would. The slot lives in the Xenora-private
+  `xenora_msvcp140_vtables.dll` module because callers never import it by name.
+
+Standard-stream registration (`isstd == true`), array deletion and other
+deleting-destructor flags, callbacks and foreign or corrupted sparse chains
+stop the guest before any mutation. The tables live in guest heap memory, and the type-information
+word before the virtual table is zero, so `typeid` and `dynamic_cast` on these
+objects are unsupported.
+
+Original C++ guests declare the stream classes without member bodies, so the
+compiler itself chooses every runtime call. Builds at -O1 and -O0 cover the
+locally emitted and the imported virtual-base destructor. They check every
+initialized word, the vbtable data import, `write` and `flush` through the
+stream-buffer services, automatic, heap, placement and derived objects, virtual
+deletion through `basic_ostream*` and `ios_base*`, storage reuse, locale and
+storage release, and a package where one DLL constructs the stream and another
+writes through it and deletes it. Raw controls cover memory faults and each
+refusal, and the service-level witness checks Win64 nonvolatile-register
+preservation. This is local evidence on Apple Silicon for the narrow
+constructor and destructors only: no Microsoft headers or binaries, MSVC-built
+callers, wide output streams, formatted insertion, C++ unwinding, Xbox
+execution or independent acceptance is claimed.
+
+### Microsoft `ios_base` `xalloc` and sparse `iword`/`pword` storage (#1670)
+
+`msvcp140.dll` resolves the exact Microsoft x64 `ios_base::xalloc`, `iword`
+and `pword` entries, the private `_Findarr` entry and the exported `_Index`
+data cell for initialized tracked streams. The pinned public Microsoft STL
+[xiosbase header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase)
+and [ios.cpp](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/src/ios.cpp)
+define the contract: `xalloc` post-increments the static `_Index` cell, which
+starts at zero in every fresh guest process, and the exported data cell is
+the same storage the function entry reads, so callers that inline the small
+documented body and callers that import the function observe one monotonic
+index source. `_Findarr` walks the object's open-ended `_Iosarray` chain,
+answers the node whose signed 32-bit index matches, retitles the first walked
+node whose long and pointer fields are both zero to the requested index, and
+otherwise links a fresh zeroed node at the head. `iword` answers the node's
+32-bit long field and `pword` its pointer field. The Microsoft x64 node is 24
+bytes with the next link at 0, the signed index at 8, the long at 12 and the
+pointer at 16; the chain head word lives at offset 48 of the `ios_base`
+subobject, as clang's `x86_64-pc-windows-msvc` target emits it for original
+callers.
+
+Nodes are runtime-owned heap records. Access or destruction that meets a
+record the runtime never allocated, a cycle or a corrupted chain stops
+explicitly instead of interpreting foreign memory, and destruction releases
+only the runtime-owned nodes exactly as the pinned `_Tidy` does. Pointees
+stored through `pword` are borrowed and never released. Copyfmt, callback
+registration and invocation, custom locales and standard streams remain
+separate boundaries.
+
+The original compiled guests declare the class with the small documented
+member bodies and no `_Findarr` body, so the compiler itself chooses the
+import shape an ordinary caller produces: at -O0 the member functions are
+imported, while at -O1 they are inlined and the guest imports the `_Index`
+data cell and the `_Findarr` entry. Both shapes pass the same checks: the
+fresh-process zero start across two independent executions, monotonic
+consecutive indices, data-cell agreement, address identity for repeated
+access, corresponding long and pointer fields, negative keys, zero-value
+slot reuse, per-stream isolation, borrowed pointees surviving destruction,
+and release of every runtime-owned node and the locale at destruction. Raw
+controls cover foreign and corrupted chains, callback lists and memory
+faults, and the service-level witness checks Win64 nonvolatile-register
+preservation and refusal-before-mutation ordering. This is local Apple
+Silicon evidence only: no Microsoft headers or binaries, MSVC-built callers,
+Xbox execution or independent acceptance is claimed.
+
+### Microsoft STL initialization count (#1163)
+
+`msvcp140.dll` exposes the Microsoft x64 decorated `ios_base::Init` count,
+count accessor, public constructor and destructor, and their helpers. The data import and
+accessor share one guest-memory cell, initialized to -1. Construction changes a
+negative count to 1 and otherwise increments it; destruction decrements it. On
+the final destruction Xenora checks and flushes the bounded `std::cout` object
+below, then returns. Count overflow and a flush failure still stop the guest.
+This is a partial initialization boundary: it does not initialize other
+standard streams or establish general Microsoft STL support.
+
+The count behavior is independently implemented from the publicly available
+[Microsoft STL source at commit 0cabaf3](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/src/iostream.cpp)
+and its [header declarations](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase).
+These files are copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception;
+no source text was copied. The original freestanding fixture declares just the
+ABI under test, imports the public constructor and destructor, and does not include
+the Microsoft headers or prove a complete MSVC iostream program. Its output uses UCRT `puts`, not a C++ stream.
+
+### Bounded standard output object (#1163)
+
+The decorated `std::cout` data import is bound to one 128-byte writable guest
+object. Its 32-bit state word at offset 16 and exception mask at offset 20 are
+the same fields used by the `ios_base` accessors. `ostream::write` through that
+object sends up to one mebibyte directly to the CRT standard output; a short or
+failed transfer sets `badbit`, and a state bit already present in the exception
+mask stops the guest instead of unwinding C++ exceptions. `ostream::flush`
+checks the object state and the CRT descriptor; the stream holds no buffered
+bytes. The final `ios_base::Init` destructor performs that flush before
+returning.
+
+`fixtures/pe/msvc-standard-stream.cpp` declares only these x64 exports. The
+original guest writes `hello from std::cout`, flushes, checks `good`, and exits
+with code 0; variants cover a forged object, a bad stream whose exception mask
+includes `badbit`, and a transfer above the one-mebibyte bound. `fixtures/pe/build-msvc-standard-stream.sh` builds them
+with native ARM64 Clang and `lld-link` without Microsoft headers or binaries.
+This is one synthetic narrow stream: it supplies no stream buffer vtable,
+locale, wide stream, `cerr`, `clog`, Microsoft DLL, complete iostream program or
+independent acceptance.
+
+### Import name diagnostics
 
 `xenora_import_gen::demangle` decodes Microsoft Visual C++ decorated names
 for diagnostics, in the style of Microsoft's `undname`. It covers functions,
@@ -213,6 +1053,17 @@ Future persistent caches default to
 checkouts, including ignored development output directories. This policy
 does not enable a persistent cache.
 
+The macOS application's library is user data rather than a disposable cache.
+Its schema-versioned snapshot and bounded artwork live under
+`~/Library/Application Support/local.xenora.Xenora/Library/`. The snapshot
+contains local file references, including bookmark data and fallback local
+paths, user metadata, per-application settings, scan results and evidence
+records. It is not a report-export format and is not transferred to the guest
+or runtime. Security-scoped bookmark resolution uses no UI and no mounting;
+external and network volumes can therefore be absent without blocking the
+main window. Schema version 1 is current. Unknown future versions fail closed
+instead of being silently truncated.
+
 The probe stages reports on the destination filesystem and publishes each
 complete file by rename. An I/O failure during publication can leave a mix of
 old and new reports. Use an output directory controlled by the caller.
@@ -230,6 +1081,11 @@ and records `ERROR_NOACCESS`. `GetTickCount` and `GetTickCount64` return
 whole milliseconds since the synthetic runtime was created. The 32-bit value
 wraps at 2³² milliseconds. Both use the monotonic clock and are available
 through Kernel32 and the system-information API set.
+
+RDTSC and RDTSCP do not read this clock. They read a separate guest time-stamp
+counter that counts their executions and does not advance with time. The
+[instruction registry](cpu/instruction-registry.md#guest-time-stamp-counter-rdtsc-and-rdtscp)
+specifies that counter.
 
 See Microsoft's documentation for
 [QueryPerformanceCounter](https://learn.microsoft.com/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter)
@@ -258,6 +1114,23 @@ zero size. The guest memory map tracks allocation ownership and bounds live
 virtual allocations to 64 MiB. Decommit, executable pages, and console-specific
 allocation lifecycle remain unsupported.
 
+`xmem.dll!XMemAlloc` uses the same bounded backing store for its narrow
+data-only allocation subset, while `XMemFree` releases only the exact base of
+a live XMem-owned allocation. XMem and VirtualAlloc ownership are distinct in
+the memory map, so one API cannot release the other's allocation. Because the
+public free routine returns void, a null, interior, foreign or already-freed
+address stops with Xenora's explicit runtime-limit fault instead of inventing
+an error channel or silently accepting ownership corruption. Allocator IDs,
+graphics memory types, page-size selection, alignment attributes and physical
+Xbox memory behavior remain unsupported; attribute bits are currently not
+interpreted.
+
+References include Microsoft's public
+[XMemAlloc](https://docs.xbox.com/reference/system/xmem/functions/xmemalloc_routine)
+and [XMemFree](https://docs.xbox.com/reference/system/xmem/functions/xmemfree_routine)
+routine signatures. The behavior above is Xenora's bounded ownership model,
+not GDK or Xbox-hardware comparison evidence.
+
 References include Microsoft's
 [thread handle](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openthread),
 [thread ID](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid),
@@ -265,27 +1138,51 @@ References include Microsoft's
 [handle duplication](https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle),
 [handle close](https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-closehandle),
 [virtual allocation](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc),
-and [virtual release](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree) contracts.
+[virtual release](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree),
+[virtual protection](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect),
+and [virtual query](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualquery) contracts.
 
-### Stubs a hosted C program binds
+### Virtual-memory query and protection
 
-`VirtualProtect` and `VirtualQuery` are declared `stub` in the typed
-registry (`docs/runtime/services.md`). A C program built with the mingw-w64
-runtime imports both and does not call them on a normal run: they serve its
-runtime pseudo-relocations. They exist so that such a program's imports bind.
+`VirtualQuery` reports the 48-byte x64 `MEMORY_BASIC_INFORMATION` layout for
+a committed region of Xenora's guest memory. The answer uses the region's
+current permissions, `MEM_COMMIT` state, private/image type inference and the
+allocation base Xenora actually tracks. A hole, including an uncommitted hole
+inside a retained module image span, fails with `ERROR_INVALID_ADDRESS` rather
+than inventing reserve or free-state bookkeeping the memory model does not
+record. A short output buffer receives only the requested prefix and the
+return value is the number of bytes copied.
 
-A call to either stops the guest with the runtime-limit fault
-(`IllegalInstruction(0xFE)`). The service writes nothing: no output buffer, no
-result and no last-error value. It does not return a made-up success or a
-failure code Windows would not give, so a program that needs one of them
-stops at that call. Neither changes a page protection nor describes a region;
-each needs work the runtime does not have yet (regions that can be split,
-translated-code invalidation for executable pages, recorded allocation
-bases).
+`VirtualQueryEx` uses the same committed-region result for the
+`GetCurrentProcess` pseudo-handle. The process handle is validated before
+writing the output. Invalid, closed or non-process handles return
+`ERROR_INVALID_HANDLE`. Ordinary process handles return
+`ERROR_NOT_SUPPORTED` because the runtime does not track their granted
+query rights or retain a child's address space. The canonical Win32 entry
+and the `api-ms-win-core-memory-l1-1-0.dll` binding share this implementation.
+[Microsoft VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
+
+`VirtualProtect` supports the non-executable base protections Xenora already
+models: `PAGE_NOACCESS`, `PAGE_READONLY` and `PAGE_READWRITE`. The affected
+range is rounded to whole pages as documented, including a two-byte range
+straddling a page boundary. Complete committed coverage and one allocation
+ownership domain are validated before mutation; an invalid range leaves all
+pages and the old-protection output unchanged. The old protection of the first
+page is written before the change, so the output variable may itself lie in a
+range being made inaccessible. Split regions preserve the original allocation
+identity, keeping adjacent independent allocations distinct.
+
+Executable protection values, guard pages and mapped-file access modes remain
+unsupported because translated-code invalidation and those ownership models
+are outside the current slice. Heap, thread and Xmem-owned allocations are
+likewise refused rather than confused with `VirtualAlloc` ownership. The
+registrations remain partial; no Windows comparison, independent acceptance
+or game execution is claimed.
 
 ### Structured exceptions and CPU faults
 
-`__C_specific_handler` (`ucrtbase.dll`, and the CRT private API set) is the
+`__C_specific_handler` is registered as a partial service for `ucrtbase.dll`,
+`msvcrt.dll`, `vcruntime140.dll` and the CRT private API set. It is the
 language handler of MSVC-style C structured exception handling (`__try`,
 `__except`, `__finally`) and of the mingw-w64 C runtime's startup frames
 (#453). It reads the function's scope table, calls `__except` filters in the
@@ -307,18 +1204,44 @@ catch when the process has an exception directory:
 Every other fault still stops the guest: `GeneralProtection`, `SimdException`,
 `IllegalInstruction` at any other opcode (it may be a valid instruction Xenora
 does not implement) including the runtime-limit marker `0xFE`, faults inside
-host services, and faults whose stack has no room for the dispatcher. A fault
-no filter accepts stops the guest with the original reason at the faulting
-instruction; a raised exception no frame accepts stops it with
-`ExitReason::UnhandledException(code)`. The filter stored by
-`SetUnhandledExceptionFilter` is not called. Nothing here was compared with
-Windows or with an Xbox console.
+host services, and faults whose stack has no room for the dispatcher.
+
+When a search for a fault or a raised exception reaches the end of the stack
+with no frame accepting it, the filter stored by `SetUnhandledExceptionFilter`
+is called as guest code with an `EXCEPTION_POINTERS` (#476). Its result
+`EXCEPTION_CONTINUE_EXECUTION` (-1) continues from the exception context,
+with any change the filter made to it; `EXCEPTION_CONTINUE_SEARCH` (0) and
+`EXCEPTION_EXECUTE_HANDLER` (1) take the default action, as does an exception
+with no filter set. Xenora's default action, a policy since the pages read
+give no exit status, is `ExitReason::ProcessExit(code)` with the exception
+code as the status and the registers of the raise or fault. Any other filter
+result, continuing a noncontinuable exception, an exit unwind (`RtlUnwindEx`
+with a NULL target frame) and the `ExceptionNestedException` and
+`ExceptionCollidedUnwind` dispositions stop the guest with
+`ExitReason::InvalidUnwind`. Nothing here was compared with Windows or with an
+Xbox console.
+
+### CaptureStackBackTrace
+
+`RtlCaptureStackBackTrace` is a Partial service under `kernel32.dll` and the
+[Microsoft-documented RTL support API sets](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturestackbacktrace),
+including `ntdll.dll`. The guest passes the number of frames to skip, the
+number to capture, an output array of pointers and an optional hash output.
+Xenora records the return address at the service call first, then follows saved
+return addresses in mapped guest memory. It stops at a sentinel dispatcher
+return, a zero pointer, or a pointer that is not readable. At most 64 frames are
+examined, including skipped ones. The returned count is the number of pointers
+written; a zero count writes no pointers. The optional hash is a stable FNV-1a
+over the captured pointer bytes. Microsoft documents that the hash is derived
+from those pointers but does not publish its algorithm, so Xenora's value is a
+synthetic diagnostic and is not Windows-compatible. Unwind codes, frame-pointer
+chains, chained unwind data and host stacks are not interpreted. A null hash
+pointer suppresses the hash, and an unwritable output address faults before any
+pointer is stored.
 
 ### CRT strings and byte memory
 
-The standard registry provides `strlen`, `strnlen`, `strcpy`, `strncpy`,
-`strcat`, `strncat`, `memchr`, `strstr`, `strspn`, `strcspn`, and the wide
-forms `wcscpy`, `wcsncpy`, `wcscat`, `wcschr` and `wcsrchr` under UCRT and the CRT
+The standard registry provides `strlen` and `strnlen` under UCRT and the CRT
 string API set. They count bytes using checked guest memory. The scan stops at
 a null byte or the requested bound for `strnlen`. A scan that would continue
 past 1 MiB reports an unsupported-service fault. See the
@@ -328,14 +1251,38 @@ The same modules expose `strcmp` and `strncmp`. These compare unsigned bytes
 and stop at the first difference, null byte, or supplied comparison bound.
 They share the 1 MiB scan budget. `wcslen`, `wcsnlen`, `wcscmp`, and
 `wcsncmp` apply the same rules to unsigned 16-bit Windows code units.
-Counts and bounds for the wide variants are in code units. `_stricmp`,
-`_strnicmp`, `_wcsicmp` and `_wcsnicmp` use the same rules with C-locale ASCII
-case folding only (`A`–`Z`); they are not Unicode case mapping.
+Counts and bounds for the wide variants are in code units.
 
 The same modules expose `memset`, `memcpy`, `memmove`, and `memcmp` for spans
 up to 1 MiB. Each nonempty span must be fully mapped with the required permissions.
 A span may cross adjacent guest regions. Writes validate the full destination before changing
 bytes, and moves preserve the original source bytes when ranges overlap.
+
+The registry also provides the small CRT utilities of the survey under UCRT,
+the CRT string, convert and environment API sets and - for the copying forms
+and `strrchr` - the private API set mingw imports them through: `strcpy`,
+`strncpy`, `strcat` and `strncat` copy and concatenate with the documented
+zero padding and termination of the bounded forms. `strrchr` scans to the
+terminator included. `_strdup` copies into process-heap memory the caller
+owns. `_strlwr`, `_strupr` and `_strrev` convert or reverse in place with
+the ASCII semantics of the C locale. The C-locale collation forms compare
+in code-unit order: `strcoll` over bytes and `wcscoll` over unsigned 16-bit
+Windows code units. `strxfrm` and `wcsxfrm` use the identity copy, answer
+the untruncated length without the terminator and never write outside the
+supplied character count; wide counts are in code units. Named locales
+remain separate, unsupported evidence. `memcpy_s` and `memmove_s` enforce
+the Annex K constraints: a null pointer is invalid, a count over the
+destination size zeroes the destination and answers ERANGE, and `memcpy_s`
+also rejects overlapping ranges. The
+integer formatting family `_itoa`, `_ltoa`, `_i64toa`, `_ultoa`, `_ui64toa`
+and `_itoa_s` formats radix 2 through 36 with lowercase digits; negative
+numbers in radix ten carry a minus sign, in every other radix the value is
+its unsigned width. The `_s` form answers EINVAL when the buffer cannot hold
+the digits. `getenv_s` answers the documented empty over the empty
+environment: length zero, no error. All of this is implemented behaviour
+verified through the unit tests, the hosted `crt_crtutils` fixture and
+original compiled collation guests. Nothing here was compared with Windows
+or with an Xbox console.
 
 ### Program arguments and environment
 
@@ -401,6 +1348,220 @@ Those pages list one set of locations for a function and its A and W names
 together, so both names resolve in each.
 `crates/loader/tests/startup_info.rs` runs original C and C++ programs through
 them. Nothing was compared with Windows.
+
+The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
+`_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line`.
+Each returns a pointer into the corresponding `GetCommandLineA` or
+`GetCommandLineW` allocation after the executable name and its separator.
+The tails preserve the serialized quoting and the original UTF-8 bytes or
+UTF-16 code units. The pointer addresses the terminating NUL when there
+are no arguments. The helpers have partial status for the synthetic
+startup environment.
+
+### XInput controller state
+
+`XInputGetState` resolves through the legacy DirectX redistributable
+`xinput1_3.dll` name as well as `xinput1_4.dll`, `xinput9_1_0.dll` and
+`xinputuap.dll`. Undocumented ordinal 100 (`XInputGetStateEx` in public
+reverse-engineering literature) resolves only on `xinput1_3.dll` and
+`xinput1_4.dll`; it uses the same evidenced 16-byte output layout but preserves
+the guide-button bit `0x0400`, while named `XInputGetState` masks that bit.
+This ordinal behavior is compatibility evidence from public reverse-engineering
+reports, not a Microsoft-documented contract or Xbox-hardware observation. The public structure layout is 16 bytes: a 32-bit packet
+number followed by the packed 12-byte gamepad state. A host may install one explicit snapshot per slot through
+`ServicesState::set_xinput_controller`. The runtime applies no deadzones and
+stores the documented units directly: the XInput button bitmask, triggers from
+0 through 255 and signed thumb axes from -32768 through 32767. A connected
+snapshot returns `ERROR_SUCCESS` and writes the exact 16-byte layout: packet
+number, buttons, triggers, then left X/Y and right X/Y in little-endian order.
+The packet number starts at one for a newly connected snapshot and increments
+only when a supplied snapshot changes or a disconnected slot reconnects.
+Supplying the same snapshot repeatedly leaves it unchanged. Disconnecting a
+slot makes later calls return `ERROR_DEVICE_NOT_CONNECTED` without mutating
+output. Slots start disconnected, so the honest default is that error.
+
+Indexes outside zero through three return `ERROR_BAD_ARGUMENTS`. Null,
+unwritable or truncated output ranges also return `ERROR_BAD_ARGUMENTS` before
+any mutation; Microsoft does not document that pointer-validation case, so
+this is Xenora's memory-safety boundary rather than Windows comparison
+evidence.
+
+The native application interface carries one explicit host snapshot through
+`xenora_session_send_xinput_state`: a 16-byte wire structure with public XInput
+button bits, triggers already scaled to 0 through 255, both thumbstick axes, a
+connected flag constrained to 0 or 1, a feature byte and two zeroed reserved
+bytes. Bit zero of the feature byte is host-reported vibration support; all
+other feature bits must be zero. The interface
+accepts user slots zero through three and validates session state, null
+pointers, indexes, the connected flag and reserved bytes. The frame-loop
+session owns its `ServicesState`, so a snapshot accepted there is what a guest
+later reads through `XInputGetState`. The legacy fixture input structure stays
+separate: it is not reinterpreted as XInput and its mouse fields are not
+overloaded as stick axes.
+
+The macOS app's existing GameController polling maps extended and micro
+gamepads into those XInput units. Menu and options map to start and back where
+available; the documented face, shoulder, thumbstick-button and directional-pad
+bits map directly; an extended gamepad's home button maps to the ordinal-100
+guide bit even though named `XInputGetState` masks it. Thumbsticks are scaled
+without applying the legacy fixture deadzone, with -1 reaching -32768 and +1 reaching 32767. Triggers scale to 0
+through 255.
+
+The app discovers up to four playable GameController devices for the XInput
+bridge. Discovery orders extended gamepads before micro gamepads, preferring
+the current controller within each class and otherwise following the order
+returned by GameController. The frame loop then keeps session-local slot
+assignments by controller object identity: an assigned controller keeps its
+slot while it remains present, a disconnected controller vacates its slot, and
+a newly discovered controller uses the lowest empty slot. This stable
+session-local policy is Xenora host behavior, not Windows or Xbox assignment
+evidence.
+Slot zero remains the primary controller for the legacy fixture input, the
+on-screen virtual input and vibration output. If slot zero is empty, the
+lowest occupied slot supplies legacy input, but vibration remains tied to the
+controller actually assigned to slot zero. The on-screen directional control
+can act as a virtual host input on slot zero and replace only the horizontal
+directional bits, mirroring the legacy fixture control. No physical
+multiplayer hardware verification has been performed.
+
+`XInputSetState` accepts the exact four-byte public vibration layout for a
+connected virtual slot and records the latest motor command with a sequence
+number. Disconnected slots, invalid indexes and invalid input memory fail
+before mutation. Disconnecting a slot clears the motors and sequence. The
+native interface exposes the latest command through
+`xenora_session_poll_xinput_vibration`: a 12-byte structure containing the
+sequence, left and right motor speeds, a connected byte, an enabled byte and
+two zeroed reserved bytes. Polling is non-consuming. A disconnected slot succeeds with a zeroed
+command so the host can stop output; invalid indexes, null output, invalid
+sessions and sessions without a running loop are rejected before writing.
+
+The macOS frame-loop fixture polls each XInput slot that has an assigned
+physical controller, plus a previously connected slot once after removal so its
+actuator can stop. Changed sequences for each slot pass to an independent
+GameController/Core Haptics output sink. When the selected controller exposes
+left- and right-handle localities, the XInput left and right motor speeds map
+to continuous haptic intensity on those respective actuators. When it does
+not, Xenora uses the guaranteed default locality once with the stronger motor
+intensity; this is an explicit approximation, not independent motor emulation.
+Motor speed maps to intensity only. Xenora does not claim the XInput low- and
+high-frequency motor characters, trigger actuators, exact force response or a
+hardware-verified effect. Engine or player failures are surfaced in the app;
+commands are best-effort host output evidence only. When the host input
+snapshot reports vibration support, the runtime advertises the force-feedback
+capability bit and 16-bit motor resolution for that slot. That is host
+capability metadata and best-effort output plumbing, not evidence that a
+physical pulse was observed. Without that host bit, motor resolutions remain
+zero.
+
+`XInputEnable` is available on `xinput1_3.dll`, `xinput1_4.dll` and
+`xinputuap.dll`, matching the public export sets, and is absent from reduced `xinput9_1_0.dll`. It tracks
+one global reporting state, initially enabled. While disabled,
+`XInputGetState` still reports connected slots but returns neutral gamepad
+data. Public documentation does not define the packet number in this mode;
+Xenora explicitly chooses zero because the visible neutral state is constant,
+and this is not Windows comparison evidence. `XInputSetState` commands remain
+registered and sequence-numbered while disabled, but the FFI vibration poll
+reports `enabled = 0`, so host actuators must stop. When reporting is
+re-enabled, the same stored command is exposed with `enabled = 1`, implementing
+the documented replay of the latest vibration request. The macOS frame-loop
+fixture applies that enabled bit through its haptic sink. This is only the
+guest API state machine; the app does not yet integrate physical window-focus
+policy with it.
+
+`XInputGetKeystroke` is available on `xinput1_3.dll`, `xinput1_4.dll` and
+`xinputuap.dll`, matching the public export sets; it is deliberately absent from the reduced
+`xinput9_1_0.dll` surface. The implementation validates indexes zero through
+three or `XUSER_INDEX_ANY`, requires the reserved parameter to be zero and
+checks the full eight-byte output range before looking at device state. A
+specific disconnected slot, or `XUSER_INDEX_ANY` with no connected slots,
+returns `ERROR_DEVICE_NOT_CONNECTED`. Connected slots currently return the
+documented `ERROR_EMPTY` result because Xenora has no host keystroke-event
+source yet. No key press, repeat, release, Unicode value or HID code is
+fabricated and the output buffer is not mutated for an empty result.
+
+`XInputGetBatteryInformation` is available on `xinput1_3.dll`,
+`xinput1_4.dll` and `xinputuap.dll`, matching the public export metadata, and is absent from
+reduced `xinput9_1_0.dll`. It validates the two-byte output range and accepts
+only the documented gamepad/headset device-type values. A disconnected slot or
+the unsupported headset reports `BATTERY_TYPE_DISCONNECTED` with empty level.
+A connected gamepad always reports `BATTERY_TYPE_UNKNOWN`: Apple
+GameController exposes charge state and an approximate fraction but no battery
+chemistry or wired/wireless XInput class, so Xenora must not invent
+`ALKALINE`, `NIMH` or `WIRED`. Public XInput documentation says the level is
+meaningful only for wireless devices with a known battery type. Xenora makes
+an explicit compatibility policy rather than claiming Windows behavior: when
+the host supplies a real percentage, it is published beside the unknown type
+using Xenora's coarse quantization (`0...10` empty, `11...40` low, `41...70`
+medium and `71...100` full). A missing battery object or an object with no
+trustworthy level leaves the level empty, where empty means no valid evidence
+rather than a measured drained pack. Charging/discharging/full evidence is
+transported through the additive host FFI and retained internally; it is not
+misrepresented as XInput chemistry.
+
+`XInputGetAudioDeviceIds` is available only on `xinput1_4.dll` and
+`xinputuap.dll`; it is absent from `xinput1_3.dll` and reduced
+`xinput9_1_0.dll`. The implementation extracts the fifth Win64 argument from
+the guest stack, validates the slot and every supplied count pointer before
+mutation, and treats a supplied nonzero count as requiring a writable buffer
+of at least one wide character. Public documentation does not define those
+malformed-pointer cases, so they are Xenora's memory-safety boundary rather
+than Windows comparison evidence. A connected virtual controller succeeds with
+zero counts and empty strings where capacity exists because Xenora exposes no
+headset endpoint. A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`.
+Omitted optional count pointers leave the corresponding buffers untouched.
+These XInput calls expose no controller-specific WASAPI endpoint identifiers or
+headset audio paths. The default guest render endpoint is documented in the
+[guest audio runtime](runtime/xaudio2.md).
+
+`XInputGetDSoundAudioDeviceGuids` is available only on the legacy
+`xinput1_3.dll` and `xinput9_1_0.dll` surfaces, matching public documentation;
+it is absent from `xinput1_4.dll` and `xinputuap.dll`. Both GUID output ranges
+are validated before mutation. A connected virtual controller succeeds with
+two `GUID_NULL` values because Xenora exposes no headset endpoint, while a
+disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`. This is only the
+legacy identifier boundary: no DirectSound device, audio render path, capture
+path or headset is implemented. The ordinal-only xinput1_3 exports remain
+unsupported because their public contracts are undocumented.
+
+`XInputGetCapabilities` is available on the same four library names for a
+connected virtual slot. It accepts flags zero or `XINPUT_FLAG_GAMEPAD` and
+writes the exact 20-byte public structure. Xenora reports the virtual surface
+as `XINPUT_DEVTYPE_GAMEPAD`/`XINPUT_DEVSUBTYPE_GAMEPAD`, every standard input
+button bit, trigger resolution 255 and thumbstick resolution 32767. Motor
+resolution and the force-feedback feature flag reflect only host-reported
+haptic support as described above; the runtime does not pretend that wireless,
+voice, plug-in module or physical force-feedback properties are known.
+Disconnected slots return `ERROR_DEVICE_NOT_CONNECTED`, and invalid slots,
+flags or output ranges return `ERROR_BAD_ARGUMENTS` before mutation.
+
+Hardware-verified vibration output, keystroke event capture,
+hardware-verified physical battery behavior, actual headset/audio endpoints and audio render/capture,
+physical-controller hotplug policy beyond the app's existing
+polling, ordinal 101/102/103 guide-wait/poweroff functions,
+arbitrary game execution and real-game compatibility remain unsupported. This chain proves conversion and delivery
+into runtime services; it does not prove physical Xbox controller behavior and
+was not compared with Windows or Xbox hardware.
+
+### Host input router
+
+Each native application session owns one host input router, from the `xenora-input` crate (Campaign F, [#942](https://github.com/ranveersoni98/Xenora/issues/942)). The router is described in [the input campaign document](coordination/input-campaign.md). The app feeds it through the `xenora_session_input_*` functions:
+
+- physical macOS key codes, up to `0x7F`, as presses and releases;
+- relative mouse deltas and mouse buttons;
+- focus changes;
+- controller connections, each with a family number;
+- optional profile text for a controller;
+- raw GameController values (`xenora_controller_raw`): positional element bits, sticks from -1 to 1, triggers from 0 to 1, a vibration feature bit, and zeroed reserved bytes. These can come with battery evidence in the existing `xenora_xinput_battery` form.
+
+`xenora_controller_recognize` turns a GameController product category and the presence of paddle and Share buttons into a family number. It uses the crate's exact-match rule, so the app does not carry its own copy of that rule.
+
+`xenora_session_input_snapshot` writes the router's four slots in the `xenora_xinput_state` form without touching the guest, so a settings or test screen reads the same router that guest execution uses. `xenora_session_input_publish` installs those four slots into the running frame loop's XInput slots through the existing snapshot-and-battery path. Without a running loop it returns `XENORA_INVALID_STATE`.
+
+Every argument is validated before any state changes. Unknown devices, out-of-range modes, families, key codes and buttons, non-finite deltas, malformed raw structures, malformed batteries and malformed profile text return `XENORA_INVALID_ARGUMENT`. A fifth controller returns `XENORA_LIMIT_EXCEEDED`.
+
+A slot reports the vibration bit and battery evidence only in automatic and physical-only modes, and only when a controller owns that slot. A merged or keyboard-only slot reports neither. This is Xenora host policy.
+
+The router is not yet used by the app's frame loop. That comes with the app wiring.
 
 ### Guest heaps
 
@@ -474,7 +1635,7 @@ serving the diagnostic channel, means no input. Text mode applies when the
 input is stored: a CR LF pair becomes one line feed, a CR alone stays. The
 end-of-file indicator follows ISO C: a read that meets the end sets it, so
 a last line without a newline sets it while one that ends at a line feed
-does not. `scanf` and wide input are not provided.
+does not. `scanf` is not provided. Wide input and output in the C locale are in the wide stream io section below.
 
 Everything else that is not modelled stops the guest with the runtime-limit
 fault and writes nothing, so that nothing is printed wrongly: the
@@ -489,6 +1650,35 @@ Choices where the documentation leaves room, each marked in the source:
 a string as it pads a number; a precision also limits `(null)`; `%#.0o` of
 zero prints `0`, which is ISO C's rule. All six services are `partial`. None
 of this has been compared with Windows.
+
+### Wide stream io in the C runtime
+
+`fputws`, `fgetws`, `fputwc`, `putwchar` and `getwchar` read and write wide
+characters in the C locale: every byte is the wide character of the same
+value, and a wide character above 255 cannot convert, so the write fails with
+`WEOF` and `EILSEQ`. Streams carry the C orientation: the first io operation
+on a stream fixes it byte or wide, and the other kind then fails — byte io on
+a wide-oriented stream answers `EOF` or `WEOF`, wide io on a byte-oriented
+one answers `WEOF` or null. This holds for the files and for the three
+standard streams alike; mixing `printf` and `putwchar` on stdout is a
+conflict, as it is in the CRT. The text-mode translations are the byte
+streams' own. All five services are `partial`: there is one locale, the C
+locale, and no multi-byte encoding. None of this has been compared with
+Windows.
+
+### Wide buffer formatting in the C runtime
+
+`__stdio_common_vswprintf` formats into wide buffers: the syntax and the
+conversions are the narrow engine's, with the wide family's turned-around
+character and string types — `%c` and `%s` are wide, `%C` and `%S` narrow,
+`h` forces narrow and `l` wide. Everything is counted in wide units. The
+default behavior is the CRT's legacy one, measured against a mingw-w64
+binary: truncation writes the count characters without a terminator and
+answers -1, a null buffer answers -1 with `EINVAL` — there is no size query.
+A program that sets the standard-snprintf option bit gets the standard rules
+instead, as the narrow buffer forms implement them. The service is `partial`:
+the wide printf forms for streams (`wprintf`, `fwprintf`) do not exist yet.
+None of this has been compared with Windows.
 
 ### Files through the C runtime
 
@@ -524,8 +1714,8 @@ What is not provided, and what is Xenora's choice:
 
 - **Not provided:** the mode characters `x`, `c`, `n`, `N`, `S`, `R`, `T`,
   `D` and `ccs=`, which are refused; `fread`, `fseek`, `ftell`, `rewind`,
-  `ferror`, `fscanf`, `feof` of a file stream, and closing a standard
-  stream, which stop the guest.
+  `ferror`, `fscanf`, and closing a standard stream, which stop the
+  guest.
 - **No buffering.** A write reaches the drive at once, so the rule that a
   `+` stream needs `fflush` or a seek between writing and reading does not
   apply.
@@ -559,6 +1749,107 @@ later operations fail with `EBADF`. `fseek`, `ftell` and `rewind` remain
 unprovided here; #312 holds them. `remove` is `implemented`, the other five
 `partial`.
 
+**Temporary files (#493, last part).** `tmpfile` opens a stream for
+reading and writing in binary on a file no other stream uses; closing the
+stream deletes the file, as the Microsoft page says. `tmpnam` writes a
+name no file on the drive holds, `tmp` and a decimal counter, into the
+caller's buffer, or into a static buffer allocated once when the argument
+is null, as the CRT keeps one. The counter never rewinds, so a name a
+closed temporary file freed can come back — the page documents the same
+for its names. Both are `implemented`. `freopen` is not served: its close
+semantics on failure are unspecified beyond what the drive model can
+answer honestly, and no fixture demanded it.
+
+**The descriptor layer (#493, third part).** `_open`, `_read`, `_write`,
+`_lseek`, `_close`, `_fileno`, `_isatty`, `_access` and `_unlink` serve the
+POSIX-shaped half of the CRT. A descriptor is either a file `_open` made,
+with its own state, or one `_fileno` gave out for a stream, in which case
+it shares the stream's state as the CRT does: a write through the
+descriptor moves where `fgets` reads, and closing it closes the underlying
+file, leaving the stream dangling — undefined behaviour in C, a guest stop
+here. The standard descriptors are 0, 1 and 2: `_read` consumes what the
+host supplied, `_write` appends to the captured output, and neither can be
+sought. Descriptors are the lowest free number, at most 8192: a standard
+number the guest closed is free exactly as the CRT models, so the
+close-then-open redirection idiom lands the open on the number just freed,
+while an undisturbed one stays the standard stream's own. Text
+mode translates CR LF both ways as the streams do. `_O_TEMPORARY` deletes
+the file when the descriptor closes; the wide text modes are not modelled
+and stop the guest; the hint bits change nothing. `_lseek` positions are
+32-bit `long`s: a position no `long` holds is `EINVAL`. `_isatty` is always
+0, as nothing here is a character device. `_access` treats the drive's
+files as readable and writable, so only existence decides. `_unlink` is
+`remove` by another name. All nine services are `implemented` except
+`_open`, which is `partial` for the wide modes.
+
+**The secure open and the stream indicators (#493, second part).**
+`fopen_s` is `fopen` through a pointer: the error number is the result and
+`errno` at once, and the pointer holds null whenever the call does not
+succeed, as Microsoft's page says. A null or empty argument is `EINVAL`,
+and the invalid parameter handler is not modelled. A file stream keeps the
+end-of-file indicator ISO C defines: a read that meets the end (or the
+CTRL+Z of a text stream) sets it, and `feof` reports it for file streams as
+it already did for the standard input. `clearerr` clears the end-of-file
+and error indicators. Nothing raises the error indicator yet, as a failed
+read or write reports its `errno` at the call. `clearerr` is `implemented`;
+`fopen_s` is `partial` for the unmodelled handler.
+
+**The C time services (#459, package 5).** `_gmtime64`/`gmtime`,
+`_localtime64`/`localtime`, `_mktime64`/`mktime`, `asctime`, `_ctime64`/
+`ctime`, `asctime_s`, `_ctime64_s`/`ctime_s`, `clock`, `_difftime64`/
+`difftime` and `strftime` come in through `api-ms-win-crt-time-l1-1-0.dll`.
+The calendar arithmetic is exact (Hinnant's public-domain civil
+conversions). The machine's clock is UTC throughout: Xenora has no answer
+for what zone it stands in, so local time is UTC, `tm_isdst` is 0, and
+`mktime` composes what `gmtime` breaks down. The CRT's shared static
+buffers are reproduced: one `struct tm` for `gmtime`/`localtime`, one
+string for `asctime`/`ctime`. `clock` reads the injected clock's
+performance count in milliseconds. `strftime` covers the documented C
+locale conversions and copies unknown ones verbatim. Times before 1970 or
+after 3000 are `EINVAL`, as the Microsoft pages say. All `implemented`.
+`FileTimeToLocalFileTime` is the identity under the UTC clock (`partial`).
+`GetDateFormatW` and `GetTimeFormatW` belong to the locale package and are
+not served.
+
+**UCRT random numbers and wall-clock seconds (#1393).** The utility API set
+`api-ms-win-crt-utility-l1-1-0.dll` and `ucrtbase.dll` share the same `rand`
+and `srand` state per guest thread. Each thread starts with seed 1 and
+reseeding makes it repeat the same sequence of values from 0 through 32767.
+The legacy `msvcrt.dll` generator has its own state. These are deterministic
+pseudorandom sequences for C compatibility. [Microsoft `rand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rand) and [Microsoft `srand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/srand).
+
+`_time64` through the time API set and `ucrtbase.dll` returns signed UTC
+seconds since the Unix epoch from the injected wall clock. A non-null
+destination receives the same eight-byte value. The conversion truncates
+subseconds toward zero and follows the Windows SDK 10.0.22621 UCRT
+cutoff of 32,536,799,999 seconds. Beyond the cutoff it returns and stores
+`-1`. Microsoft Learn documents calendar support through December 3000.
+The original AMD64 guest tests check both module routes and compare the
+guest's full-width output against explicit clock vectors.
+[Microsoft `_time64`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/time-time32-time64),
+[SDK time calculation](https://github.com/reactos/reactos/blob/04e0dc4a7a18bb1ab69f7ae9720259786025c530/sdk/lib/ucrt/time/time.cpp#L28-L91), and
+[SDK bound](https://github.com/reactos/reactos/blob/04e0dc4a7a18bb1ab69f7ae9720259786025c530/sdk/lib/ucrt/inc/corecrt_internal_time.h#L90-L103).
+
+**The wide conversions and classification (#459, package 6, first
+part).** `mbtowc`/`wctomb`/`mblen`/`mbstowcs`/`wcstombs`/`mbsrtowcs`/
+`wcsrtombs` through `api-ms-win-crt-convert-l1-1-0.dll`, and `iswctype`,
+`iswalpha` and its siblings, `towlower`/`towupper`, `wcsncat` and
+`_wcsdup` through `api-ms-win-crt-string-l1-1-0.dll`. The C locale is the
+only one the emulator has, and its multibyte encoding is documented as
+the answer: every byte is the wide character of the same value,
+zero-extended, and a wide character above 255 fails the conversion with
+`EILSEQ`. The restartable forms have no shift state to keep and say so.
+They check output capacity before reading the next source unit: exact
+capacity leaves the next unit unconsumed, copying the terminator clears the
+source pointer, sizing queries make no source progress, and an
+unrepresentable wide unit is left as the next input unit. These progress
+rules follow [WG14 N2310 section 7.29.6.4](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n2310.pdf).
+The classification is the ASCII table, through `iswctype`'s bits — the
+form mingw-w64 actually imports, as the `isw*` macros inline to it. All
+`implemented`. The wide stream operations and the wide printf forms are
+the rest of package 6 and are not served yet: they need the stream
+orientation machinery, which is their own work.
+
 ### CRT integer conversion
 
 UCRT and the CRT conversion API set expose strtol, strtoul, wcstol, and
@@ -567,246 +1858,148 @@ whitespace, explicit bases 2–36 and automatic base selection, and writes
 the first unparsed guest address to a supplied end pointer. Overflow
 clamps the result and sets ERANGE. Scans have a 1 MiB input budget. The long-long variants and
 Microsoft's _strtoi64, _strtoui64, _wcstoi64, and _wcstoui64 apply the
-same rules with 64-bit results. `atoi`, `atol`, `atoll`, `_atoi64`,
-`_wtoi`, `_wtol` and `_wtoi64` reuse that parser with base 10 and no end
-pointer; on Windows LLP64, `atol` matches `atoi` (32-bit `long`).
+same rules with 64-bit results.
 
-### CRT locale and formatted output
+### The narrow file services
 
-`setlocale` accepts only the C locale (`"C"`, `"POSIX"`, empty string, and
-ASCII-case variants of `C.UTF-8`). Querying with a null locale name returns
-a durable `"C"` string. Other locale names fail with `EINVAL` and a null
-result. `localeconv` returns a guest `lconv` for that C locale. Thread
-locales and `_create_locale` remain unsupported.
+The narrow forms of the directory, move, copy and find services read UTF-8
+paths, coherent with the process code page, and share one implementation
+and one drive with the wide forms: a file written through one width is the
+file read through the other. `CopyFile` onto itself is a sharing violation,
+`GetFullPathName` resolves relative names against the synthetic root -
+there is no current directory yet - `SetFileAttributes` accepts only the
+normal and archive bits because the drive keeps no attribute state, and
+`GetTempFileName` answers unique names within a run. Nothing was compared
+with Windows.
 
-C-locale `ctype.h` predicates (`isalnum`, `isalpha`, `isdigit`, `islower`,
-`isupper`, `isspace`, `isxdigit`, `isprint`, `iscntrl`, `ispunct`) and
-`tolower` / `toupper` accept `EOF` or an `unsigned char` value. Other
-`int` arguments stop the guest.
+### The legacy memory services
 
-### Process environment
+The legacy `GlobalAlloc` compatibility path returns a process-heap pointer
+for the supported flags. Fixed `LocalAlloc` allocations are also process-heap
+pointers. `LocalFree` accepts these pointers, including buffers returned by
+`FormatMessage` in allocate mode.
 
-`getenv`, `GetEnvironmentVariableA` and `GetEnvironmentVariableW` read a
-runtime-owned environment block (defaults include `OS=Windows_NT`).
-`_putenv` (`NAME=value`) and `SetEnvironmentVariableA` /
-`SetEnvironmentVariableW` update or delete entries in that block. The host
-process environment is not visible unless an entry is installed here.
+`LocalAlloc(LMEM_MOVEABLE)` returns a distinct handle. A zero-size
+allocation creates a discarded object with no backing block. `LocalLock`
+returns the current backing address and increments the lock count.
+`LocalUnlock` clears last error when the last lock is released.
+`LocalHandle`, `LocalSize` and `LocalFlags` expose the pointer mapping, size
+and lock or discard state.
 
-### CRT calendar time
+`LocalReAlloc` keeps a movable handle across resizing, discard and
+rehydration. A locked block cannot be discarded. Resizing without
+`LMEM_MOVEABLE` keeps a locked block in place. A failed resize preserves
+the original contents and handle. Attribute-only reallocation with
+`LMEM_MODIFY` remains unsupported.
 
-`time`, `_time64`, `gmtime_s`, `localtime_s`, `_gmtime64_s` and
-`_localtime64_s` use the injectable guest clock (the same FILETIME source as
-`GetSystemTimeAsFileTime`). There is no guest timezone database: local time
-matches UTC and `tm_isdst` is always zero. 32-bit `time` saturates at the
-2038 bounds rather than wrapping.
+`LocalFree` also releases locked or discarded movable objects. Freeing
+null succeeds. Invalid or stale handles are returned unchanged with
+`ERROR_INVALID_HANDLE`. The movable table holds up to 1,024 objects with up
+to 255 locks each. [Microsoft global and local memory functions](https://learn.microsoft.com/windows/win32/memory/global-and-local-functions)
 
-### CRT `rand`
+### Error reporting
 
-`srand` and `rand` use the publicly documented MSVC LCG
-(`seed = seed * 214013 + 2531011`, return `(seed >> 16) & 0x7fff`). The seed is
-process-wide. `rand_s` is refused: it has to be cryptographically strong.
+`FormatMessage` reads the system table for the error codes the synthetic
+services produce, in en-US, with the trailing newline real messages carry.
+Insert sequences expand string and numeric specifiers; the arguments are
+read as a flat array of machine words, so floating point inserts are not
+formatted. The allocate form allocates from the process heap and the memory
+is released with `LocalFree`, as documented. Unknown identifiers fail with
+the missing-message error; module tables do not exist yet and
+`FORMAT_MESSAGE_FROM_HMODULE` is refused as unsupported. `SetErrorMode`
+stores and exchanges the mode even though no error dialogs exist. Nothing
+was compared with Windows.
 
-### Process-local Winsock UDP and TCP loopback
+### The environment block
 
-`ws2_32.dll` exposes a process-local IPv4 UDP loopback: `WSAStartup` /
-`WSACleanup`, `socket` (AF_INET / SOCK_DGRAM / IPPROTO_UDP only),
-`closesocket`, `bind`, `connect`, `send`, `recv`, `sendto`, `recvfrom`,
-`getsockname`, `getpeername`, `getsockopt` (`SO_TYPE`, `SO_MAX_MSG_SIZE`),
-`WSAPoll`, byte-order helpers, and `inet_ntop` / `inet_pton` for IPv4.
-Datagrams stay in the runtime; nothing reaches the host network stack. Bound
-addresses report `127.0.0.1`. At most 64 sockets, 16 pending datagrams per
-socket and 65,507 bytes per datagram. `recv` / `recvfrom` are non-blocking
-(`WSAEWOULDBLOCK` when empty). `sendto` may auto-bind an ephemeral port.
-`WSAPoll` timeouts are capped at 1 second.
+The environment is empty, so expansion is the identity - the documented
+result when no variable is defined. `ExpandEnvironmentStrings` counts the
+terminator in both its success return and its required-size answer.
+`GetEnvironmentStringsW` hands each caller its own copy of the empty block
+from the process heap, because the documentation requires the caller to
+free it.
 
-TCP streams (`socket` with SOCK_STREAM and protocol 0 or IPPROTO_TCP) connect
-only to a listening guest socket on `127.0.0.1`, also inside the process.
-`listen` clamps the backlog to 1–16 (SOMAXCONN included); a full queue or a
-port with no listener reports `WSAECONNREFUSED`. `connect` completes at once,
-and `accept` is non-blocking (`WSAEWOULDBLOCK` with nothing waiting). Each
-socket buffers up to 64 KiB of unread bytes; `send` then takes what fits and
-reports `WSAEWOULDBLOCK` when nothing fits, without reading the guest bytes it
-does not report. `recv` returns 0 at end of file, after the peer's
-`shutdown(SD_SEND)` or `closesocket`; sending to a closed peer reports
-`WSAECONNRESET`, and `WSAPoll` reports `POLLHUP`. Closing a listener closes
-connections it has not accepted. TCP and UDP ports are separate. `sendto`,
-`recvfrom` and socket options other than `SO_TYPE` are not supported on
-streams, and `shutdown` is not supported on datagram sockets. Raw sockets,
-IPv6, blocking waits on streams and host interfaces remain unsupported.
-`ioctlsocket` supports `FIONREAD` (unread stream bytes, or the size of the
-next datagram; `WSAEINVAL` on a listening socket) and `FIONBIO` with a nonzero
-argument. Every socket is already non-blocking, so asking for blocking mode
-returns `WSAEOPNOTSUPP` instead of being ignored.
+### The simulated machine
 
-### Bounds-checked string copies
+`GetVersionEx` reports a Windows 10 era NT workstation, coherent with the
+GDK-era programs the runtime hosts; it is simulated, not measured.
+`GetWindowsDirectory` and `GetSystemDirectory` answer the synthetic drive's
+layout, the computer name is XENORA, and the processor topology is one core
+in one package in one group, coherent with the count `GetSystemInfo`
+reports. Numa, cache and group relationships are not modeled yet:
+enumerating them alone answers zero entries.
 
-`strcpy_s`, `strcat_s`, `strncpy_s`, `strncat_s`, `wcscpy_s`, `wcscat_s`,
-`wcsncpy_s` and `wcsncat_s` are registered on `ucrtbase.dll` and
-`api-ms-win-crt-string-l1-1-0.dll`. Sizes and counts are in characters. A null
-or zero-sized destination returns `EINVAL` and leaves it untouched. A null
-source (with a nonzero count), an unterminated append destination, or a result
-that does not fit returns `EINVAL` or `ERANGE` and leaves the destination
-empty. A count of `_TRUNCATE` copies what fits and returns `STRUNCATE`, which
-is not stored in `errno`; a count of zero writes only the terminator. Every
-other error is also stored in `errno`. The invalid-parameter handler is not
-modelled.
+`GetLogicalProcessorInformation` returns the legacy topology array for the
+same simulated one-processor machine: one NUMA node, one core and one package,
+each with a processor mask containing only processor zero. It writes the
+required 96-byte array length before reporting `ERROR_INSUFFICIENT_BUFFER`
+when the caller's buffer is too small. Cache records are absent because the
+fixed guest CPUID table publishes no cache data.
 
-### CRT block sizes and aligned allocation
+`IsProcessorFeaturePresent` answers from that fixed guest CPUID table, never
+from the Apple host. The documented compare-exchange-double, time-stamp
+counter and compare-exchange128 values answer true when their CPUID bits are
+present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
+because the synthetic CPUID does not advertise them as complete features.
+Nothing was compared with Windows.
 
-`_msize`, `_recalloc`, `_aligned_malloc`, `_aligned_realloc`, `_aligned_msize`
-and `_aligned_free` are registered on `ucrtbase.dll` and
-`api-ms-win-crt-heap-l1-1-0.dll`, using the same CRT heap as `malloc`.
-`_msize` reports the requested size. `_recalloc` checks `count * size` for
-overflow (`ENOMEM`, block unchanged), zeroes bytes past the old size, and frees
-the block for a size of zero.
+`FlushProcessWriteBuffers` is a partial synthetic barrier. Microsoft asks for
+the write queues of the processors running the current process and promises
+visibility between them. The guest runs on a deterministic cooperative
+scheduler with no simultaneous processors, and the host has no processor queue
+for Xenora to flush, so the service orders host-visible guest memory accesses
+with a sequential-consistency fence and increments a process-local generation
+counter. It does not issue an interprocessor interrupt or claim hardware memory
+ordering. Nothing was compared with Windows.
 
-Heap blocks start on 64 KiB boundaries, so an aligned block is an ordinary
-heap block whose address is checked. Alignments that are not powers of two
-return `NULL` with `EINVAL`; alignments above 64 KiB return `NULL` with
-`ENOMEM` instead of a misaligned block. `_aligned_realloc` resizes in place
-when it can and otherwise moves the contents to a new aligned block.
-`_aligned_offset_malloc` is not provided, so `_aligned_msize` with a nonzero
-offset returns `EINVAL`. Aligned blocks are recorded: passing `_aligned_free`,
-`_aligned_realloc` or `_aligned_msize` a pointer that `_aligned_malloc` did not
-return, or one already freed, stops the guest with a memory fault. Calls the
-UCRT sends to the invalid-parameter handler set `errno` and return the
-documented failure value; the handler is not modelled.
+### Threadpool work objects
 
-### C++ type identity
+`CreateThreadpoolWork`, `SubmitThreadpoolWork`,
+`WaitForThreadpoolWorkCallbacks` and `CloseThreadpoolWork` are registered as
+partial synthetic services through `kernel32.dll` and the documented threadpool
+API sets. The documented callback form is `Callback(Instance, Context, Work)`.
+Submission queues work; waiting runs pending callbacks synchronously on the
+calling guest scheduler thread in FIFO order. `fCancelPendingCallbacks` cancels
+queued callbacks before waiting. The model ignores `PTP_CALLBACK_ENVIRON`,
+creates no host worker threads, runs no callbacks in parallel, and does not
+model Windows threadpool scheduling or priority behavior. Original byte-built
+PE guests cover callback sequencing, cancel-on-wait, invalid arguments, and
+API-set binding. No Windows comparison, game execution, or independent
+acceptance is claimed.
 
-`__std_type_info_compare`, `__std_type_info_hash`, `__std_type_info_name` and
-`__std_type_info_destroy_list` are registered on `vcruntime140.dll`. They back
-`typeid` equality, `type_info::before`, `hash_code` and `name`. Each takes the
-type descriptor's data: an 8-byte cached-name slot followed by the decorated
-name, as in the publicly described MSVC RTTI type descriptor.
+### Threadpool work objects
 
-Two descriptors with the same decorated name compare equal and hash equally,
-so a type seen from two modules is one type. The hash is FNV-1a over the
-decorated name and is not claimed to match Microsoft's runtime. `name`
-undecorates plain class, struct, union and int-based enum names with their
-namespaces (`.?AVWidget@ui@@` becomes `class ui::Widget`), allocates the text
-on the guest heap and caches it in the descriptor; `destroy_list` frees those
-names. Templates, back-references, anonymous namespaces and non-class types
-stop the guest instead of returning a wrong name.
-
-`__std_exception_copy` and `__std_exception_destroy` manage the message record
-inside `std::exception`: the message pointer, then a one-byte flag that says
-whether the exception owns the text. A copy duplicates an owned message on the
-CRT heap, so `what()` stays the same after the original is destroyed, and
-shares a borrowed one. If the duplicate cannot be allocated, the copy gets an
-empty record. Destroy frees an owned message (guest `free` and these helpers
-use the same heap) and clears the record. Destroying an owned pointer the heap
-never allocated stops the guest with a memory fault.
-
-Throwing and catching exceptions, `dynamic_cast` and thread-safe static
-initialization are not implemented. `terminate` and `_purecall` are described
-under abnormal termination below.
-
-### Abnormal CRT termination
-
-`terminate` and `_purecall` (on `ucrtbase.dll` and
-`api-ms-win-crt-runtime-l1-1-0.dll`) and `__std_terminate` and `_purecall` (on
-`vcruntime140.dll`) end the guest process with exit code 3. Their default
-handlers call `abort`, and 3 is the code the Microsoft C runtime documents for
-`abort` without a `SIGABRT` handler. They use the same process exit as
-`ExitProcess`: handles close, the first exit decides the status, and the host
-process never ends. `abort` and `_exit` themselves are left to the separate
-CRT exit task.
-
-No handler can be installed: `signal`, `set_terminate` and
-`_set_purecall_handler` are not runtime services, so a guest that calls them
-stops there instead of getting a handler that is silently ignored. Debug-CRT message
-boxes and error reporting are not modelled.
-
-### CRT integer absolute value and division
-
-`abs`, `labs`, `llabs`, `div`, `ldiv` and `lldiv` are registered on
-`ucrtbase.dll` and `api-ms-win-crt-utility-l1-1-0.dll`. They follow the
-Windows LLP64 model, where `long` is 32 bits, so `labs` and `ldiv` match `abs`
-and `div` and ignore the upper half of each argument register. `div_t` and
-`ldiv_t` return in RAX with the quotient in the low 32 bits and the remainder
-in the high 32 bits. `lldiv_t` is 16 bytes, so the caller passes a result
-pointer in RCX, the operands arrive in RDX and R8, and RAX returns the pointer.
-Quotients truncate toward zero. The absolute value of the minimum integer
-wraps to itself. Division by zero and the minimum divided by -1 stop the guest
-with a divide error, as the x86 `idiv` instruction does.
-
-### CRT floating-point string conversion
-
-`strtod`, `strtof`, `wcstod`, `wcstof`, `atof` and `_wtof` are registered on
-`ucrtbase.dll` and `api-ms-win-crt-convert-l1-1-0.dll` and return their
-result in XMM0. They parse the ISO C grammar in the "C" locale: leading white
-space, an optional sign, then decimal digits with an optional `.` and an
-optional exponent (consumed only if a digit follows `e`), `inf`, `infinity`,
-or `nan` with an optional closed `(n-char-sequence)`, all case-insensitive.
-Decimal input is rounded once, directly to the result type, so `strtof` does
-not round through `double`. With no conversion the result is 0 and the end
-pointer is the string itself.
-
-Overflow returns a signed infinity and sets `ERANGE`, and so do nonzero digits
-that round to zero. Whether the UCRT also sets `ERANGE` for a subnormal
-nonzero result is not established from public documentation, so Xenora
-leaves `errno` unchanged there. A NaN payload is accepted and ignored; the
-result is the default quiet NaN with the parsed sign. Hexadecimal floating
-constants such as `0x1.8p3` stop the guest rather than being parsed as `0`.
-
-### XInput controllers
-
-`XInputGetState`, `XInputSetState`, `XInputGetCapabilities` and
-`XInputEnable` are registered on `xinput1_4.dll`; `xinput1_3.dll` and
-`xinput9_1_0.dll` reach the same services (`xinput9_1_0.dll` has no
-`XInputEnable`). Readings come from a `ControllerSource` the host connects
-with `ServicesState::set_controllers`. Without one, every slot reports
-`ERROR_DEVICE_NOT_CONNECTED`. `SimulatedControllers` is a deterministic source
-for tests; no physical controller or app input path is connected yet.
-
-The functions return their error code and leave last-error alone: a slot of 4
-or more, a null buffer or unknown capability flags return
-`ERROR_BAD_ARGUMENTS`, and an unmapped buffer returns `ERROR_NOACCESS`.
-`dwPacketNumber` advances only when the reading changes. While
-`XInputEnable(FALSE)` is in effect, `XInputGetState` reports a neutral
-controller and the motors stop; the last vibration request is applied again
-when XInput is enabled. Capabilities report a gamepad with every defined
-button, full trigger and stick resolution, and force feedback only when the
-source says the controller can vibrate. Battery, keystroke and audio-device
-functions are not implemented.
-
-### XAsync helpers
-
-`XAsyncRun`, `XAsyncGetStatus`, `XAsyncCancel` and `XAsyncGetResultSize` are
-registered on `xgameruntime.dll`. With a null queue in the `XAsyncBlock`, the
-work callback and optional completion callback run on the calling thread
-before `XAsyncRun` returns (immediate dispatch). With a non-null manual
-`XTaskQueue` handle, work is submitted to the work port and completion to the
-completion port; the guest must `XTaskQueueDispatch` those ports.
-`XAsyncGetStatus` with `wait=true` returns `ERROR_NOT_SUPPORTED`.
+`CreateThreadpoolWork`, `SubmitThreadpoolWork`,
+`WaitForThreadpoolWorkCallbacks` and `CloseThreadpoolWork` are registered as
+partial synthetic services through `kernel32.dll` and the documented threadpool
+API sets. The documented callback form is `Callback(Instance, Context, Work)`.
+Submission queues work; waiting runs pending callbacks synchronously on the
+calling guest scheduler thread in FIFO order. `fCancelPendingCallbacks` cancels
+queued callbacks before waiting. The model ignores `PTP_CALLBACK_ENVIRON`,
+creates no host worker threads, runs no callbacks in parallel, and does not
+model Windows threadpool scheduling or priority behavior. Original byte-built
+PE guests cover callback sequencing, cancel-on-wait, invalid arguments, and
+API-set binding. No Windows comparison, game execution, or independent
+acceptance is claimed.
 
 ### Guest modules
 
-GetModuleHandleA and GetModuleHandleW recognize synthetic Kernel32 and UCRT
-module names and their registered API-set aliases. GetProcAddress resolves
-case-sensitive named exports to guest service trampolines. The registry
-captures built-in bindings at standard service registration and excludes
-stubs. Missing names and unsupported ordinals fail explicitly. These APIs
-expose synthetic module handles and never load host libraries.
-`GetModuleFileNameA` / `GetModuleFileNameW` return synthetic paths:
-`C:\xenora\guest.exe` for a null handle, and
-`C:\Windows\System32\<module>` for built-in DLL handles. They do not reveal
-host filesystem paths.
 The program's module handle is the base address its image was loaded at.
 `GetModuleHandleA` and `GetModuleHandleW` return it for a null name, and
-otherwise recognize the built-in Kernel32, KernelBase and UCRT modules and the
-API sets registered for Kernel32 and the UCRT. Names compare without case, and
-`.dll` is appended to a name without a dot. Paths and the program's own file name
-are not recognized. Built-in handles are identities without an image.
+otherwise recognize the built-in Kernel32, KernelBase and UCRT modules, the
+API sets registered for Kernel32 and the UCRT, and prepared guest modules
+admitted to the in-memory dynamic catalog. Names compare without case; `.dll`
+is appended to a name without a dot, while a trailing dot means exactly that
+extensionless name. Paths and the program's own file name are not recognized.
+Built-in handles are identities without an image.
 
 `GetModuleHandleExA` and `GetModuleHandleExW` also count a reference, pin the
 module, leave the count alone, or find the module by an address. Pinning cannot
 be combined with an unchanged count. The address may lie anywhere in the program's
-image; a built-in module contains only its handle. The program, Kernel32 and
-KernelBase stay loaded whatever the count; the UCRT is unloaded with its last
-reference unless it was pinned. `FreeLibrary` releases only references that were
-counted.
+image or in a registered guest module's half-open image range; a built-in module
+contains only its handle. The program, Kernel32 and KernelBase stay loaded
+whatever the count; the UCRT is unloaded with its last reference unless it was
+pinned. `FreeLibrary` releases only references that were counted.
 
 `K32GetModuleInformation`, and `GetModuleInformation` of `psapi.dll`, give the
 program's base, `SizeOfImage` and entry point. They refuse built-in modules with
@@ -818,8 +2011,40 @@ guest service trampolines. The catalog is built after every other standard servi
 is registered and leaves out stubs. The program's own export table is not read.
 KernelBase exports only what Microsoft lists for it here. The services resolve
 through the API sets on Microsoft's pages. No host library is ever loaded.
-`crates/loader/tests/modules.rs` runs original C and C++ programs through them;
-nothing was compared with Windows.
+
+A crate-internal registration hook can admit an already prepared guest PE image
+to the same catalog under its closed-world logical file name, base address,
+half-open image size and retained export table. The hook performs no host file
+search, loading, relocation, initialization or execution; the caller must already
+have prepared the image. A registered module's handle is its base. Direct named
+and ordinal exports resolve to `base + RVA` guest image addresses, never service
+trampolines. Forwarder strings follow the package loader's documented last-dot
+grammar, are limited to eight edges, and may terminate in another registered
+guest module or in a captured built-in service export; only the service terminal
+produces a service trampoline. `GetModuleFileName` answers the logical module
+name, never a host path.
+
+`RtlPcToFileHeader` searches the same loaded image ranges. A PC inside the
+program image or a registered guest module's half-open image range answers that
+image's base in both the return value and the output pointer; an address outside
+those ranges answers null and clears the output pointer. A null output pointer
+asks only for the return value, and an unwritable output pointer faults rather
+than being ignored. Built-in service handles are identities without images and
+are deliberately not PC containers. The API sets listed for the function on
+Microsoft's page resolve to the same partial service.
+
+Dynamic modules are process-resident in the current lifecycle model. Registration
+adds one loader-owned reference and pins the image because unloading, unmapping
+and reference-count teardown do not exist yet. A guest `FreeLibrary` can release
+counted references, but it never unmaps the image or makes its exports invalid.
+This is a documented deviation from Windows loader teardown, not a claim of full
+`LoadLibrary` support: converting a guest load request into preparation and
+registration remains later work. Original byte-built synthetic modules cover
+handle identity, range containment, direct and ordinal exports, guest and
+kernel32 forwarder terminals, the eight-hop bound, logical file names, collision
+refusal and process-resident bookkeeping. `crates/loader/tests/modules.rs` runs
+original C and C++ programs through the built-in service surface; nothing was
+compared with Windows.
 
 ### Synthetic guest files
 
@@ -845,146 +2070,6 @@ original sharing reservation until the last duplicate closes. Access can
 be reduced per handle. DOS wildcard edge cases, persistence, and
 asynchronous I/O remain outside this subset.
 
-### Host-backed guest drives
-
-`ServicesState::mount` exposes a host directory to the guest as a drive
-letter from D: to Z:, through `HostMount::new(drive, root, writable)`. Without
-a mount, nothing on the host is reachable through these services. Mounts are
-read-only unless created writable.
-
-The partial `GetFileAttributesExA/W` services return attributes and 64-bit
-sizes for `GetFileExInfoStandard`. Host-mounted entries carry access and
-modification timestamps and creation time where the host supplies it.
-Synthetic files use the guest clock and accept explicit timestamp changes. Directory enumeration uses the same
-timestamp representation. `GetFileTime` reads these values from an open
-file with read access and accepts null pointers for omitted values.
-The partial `SetFileTime` service updates access and modification times on
-writable mounted files. On synthetic files it also accepts creation-time
-updates. Null inputs and zero FILETIMEs leave fields unchanged. Host
-creation-time updates and host timestamp suppression are unsupported.
-Synthetic handles accept all-ones access and write times to suppress
-automatic updates for that open file.
-Synthetic files update access time after a nonempty read and modification
-time after a nonempty write or truncation.
-The ANSI form accepts ASCII paths.
-
-The partial `FlushFileBuffers` service requires a writable file handle.
-It synchronizes the backing file on a host mount. Synthetic file writes
-are already visible in the guest's in-memory filesystem.
-
-The ANSI forms `CreateFileA`, `DeleteFileA`, and `GetFileAttributesA`
-accept ASCII paths and use the same guest namespace and mount rules as the
-wide forms.
-
-The partial `GetTempPathA/W` services use the first nonempty guest value
-among `TMP`, `TEMP`, and `USERPROFILE`, falling back to the synthetic
-`C:\` root. They add a trailing separator without checking whether the
-directory exists. The narrow entry point accepts ASCII. No host environment
-is consulted.
-
-The partial `GetTempFileNameW` service accepts ASCII prefixes on the synthetic
-drive and explicitly mounted drives. Automatic creation requires a writable
-mount and uses exclusive creation inside the resolved directory. A nonzero unique value formats a name without creating a file. A zero
-value picks an available name using the guest clock and creates an empty file
-without retaining a handle. Callers can remove it with `DeleteFileW`.
-
-The confinement policy below is enforced in `services/host_files.rs` and
-covered by `crates/loader/tests/runtime_host_files.rs` and unit tests in that
-module. Guest path confinement for this boundary was reviewed by Cursor
-security-review and implementation-review agents (not a human audit).
-
-- **Path resolution.** The root directory is opened once with
-  `O_DIRECTORY | O_NOFOLLOW`, so a symlink mount root is rejected. Every
-  operation resolves the guest path from that descriptor one component at a
-  time with `openat` and `O_NOFOLLOW`. `.` and `..` components, device names,
-  Windows-invalid characters and drive-relative paths are rejected. Names
-  match the host listing ignoring ASCII case. Two host entries that match
-  the same name under this rule are refused as ambiguous. Non-ASCII letters
-  must match the spelling in the listing. If the host filesystem treats a
-  different spelling as a collision, exclusive file creation returns
-  `ERROR_FILE_EXISTS` and directory creation returns `ERROR_ALREADY_EXISTS`.
-- **Hidden entries.** The guest cannot see or open symbolic links, devices,
-  sockets, FIFOs, non-UTF-8 names, or regular files with more than one hard
-  link. Hiding multiply linked files prevents a hard link from aliasing a
-  host file outside the root. The cost is that legitimately hard-linked files
-  are hidden too.
-- **Descriptor verification.** After each `openat`, the descriptor is
-  checked with `fstat`: it must be the expected type, a file must have one
-  link, and the device and inode must match what the listing reported. A host
-  change that swaps an entry between the listing and the open fails with
-  `ERROR_ACCESS_DENIED`. Removal opens and re-verifies the entry, re-checks
-  the directory listing, then uses name-based `unlinkat`. A concurrent host
-  rename in that window can still remove a different entry inside the mount
-  (never outside it). Host writers under the mount are trusted for that
-  residual race. A file unlink that did not drop the held inode's link count
-  fails closed; directories have no post-unlink check.
-- **File identity.** Reads, writes and truncation use the verified
-  descriptor, so they reach the same file after a host rename. Sharing checks
-  and the open-file check in DeleteFileW compare the live device and inode of
-  every open handle, not guest paths. A truncating open is checked for
-  sharing before it truncates. If an open handle's identity cannot be read,
-  the check treats it as the same file, so failures deny access rather than
-  grant it.
-- **Read-only enforcement.** Read-only mounts reject creation, truncation,
-  writes, deletion and directory changes with `ERROR_ACCESS_DENIED`. They also
-  open every file `O_RDONLY`, so the host kernel refuses writes as well.
-- **Resource limits.** A directory listing is bounded at 4,096 visible
-  entries. Larger directories report `ERROR_NOT_ENOUGH_MEMORY` rather than a
-  partial listing. Open handles share the 1,024-handle object table.
-  Transfers are limited to 1 MiB per call. On writable mounts, writes and
-  truncation cannot make a file larger than the mount's limit
-  (`HostMount::with_max_file_size`, 1 GiB by default); they report
-  `ERROR_DISK_FULL` instead.
-- **Mount quota.** `HostMount::with_quota(bytes, entries)` optionally bounds
-  the net bytes and the net number of files and directories that guest
-  operations add to a writable mount, relative to its contents when mounted.
-  Writes, extending `SetEndOfFile`, `CreateFileW`, `CreateDirectoryW` and
-  `GetTempFileNameW` are charged; shrinking, `DeleteFileW`
-  and `RemoveDirectoryW` give the amount back, never below zero. An operation
-  that would exceed a limit fails with `ERROR_DISK_FULL` and
-  leaves the host unchanged. CRT streams reach only the synthetic C: drive.
-  Changes made by host processes are not counted, and
-  `HostMount::usage` reports the current amounts. No quota is set by default.
-- **Errors.** Errors from reading a directory or examining an entry are
-  reported, except an entry removed while it is being listed. Host errors map
-  to specific Win32 codes (for example `ENOENT` to `ERROR_FILE_NOT_FOUND`,
-  `ENOTEMPTY` to `ERROR_DIR_NOT_EMPTY`, `ENOSPC` to `ERROR_DISK_FULL`);
-  unrecognized errors report `ERROR_GEN_FAILURE`.
-
-Not covered: another host process that moves a directory or file the guest
-already holds open out of the mount. The guest keeps its handle to that
-object, because handles refer to opened files, not paths. Host processes with
-write access to a mounted directory are therefore trusted if confinement
-matters against concurrent host writers. Name-based removal still has a short
-in-mount TOCTOU against such writers (check-then-unlink by name). Some file
-systems do not keep inode numbers stable (exFAT renumbers a file when its
-storage is first allocated), so identities are compared live rather than
-cached; if an open handle's identity cannot be read, sharing checks fail
-closed.
-
-CreateFileW, ReadFile, WriteFile, GetFileSizeEx, SetFilePointerEx,
-SetEndOfFile, GetFileAttributesW, FindFirstFileW and FindNextFileW work on
-mounted drives with the same handle types, rights, sharing modes and file
-positions as the synthetic drive. CreateDirectoryW, RemoveDirectoryW and
-DeleteFileW also work on writable mounts. Files on read-only mounts report
-`FILE_ATTRIBUTE_READONLY`. MoveFileW renames a closed file or a directory
-within one writable mount with an exclusive host rename, so it never replaces
-an existing name (`ERROR_ALREADY_EXISTS`); a change of case alone renames in
-place. An open file reports `ERROR_SHARING_VIOLATION`, since
-`FILE_SHARE_DELETE` is not supported. MoveFileExW accepts
-`MOVEFILE_REPLACE_EXISTING`, which atomically replaces a closed file (never a
-directory, `ERROR_ACCESS_DENIED`), `MOVEFILE_WRITE_THROUGH`, which flushes both
-host directories before returning, and `MOVEFILE_COPY_ALLOWED`; other flags
-return `ERROR_NOT_SUPPORTED`. The synthetic C: drive follows the same rules
-for files. Moves between drives return `ERROR_NOT_SAME_DEVICE`, or
-`ERROR_NOT_SUPPORTED` with `MOVEFILE_COPY_ALLOWED` (and from MoveFileW), since
-the copy Windows would then make is not implemented. As with deletion, the source
-is matched by name after a final listing check, so a concurrent host rename
-can move a different entry inside the mount, never one outside it.
-Times, alternate names and asynchronous I/O are not reported. The mount
-tests need a temporary directory that supports hard links and POSIX
-permissions: `/tmp`, or the directory named by `XENORA_TEST_TMP`.
-
 ### Event and semaphore signaling
 
 The synthetic runtime supports unnamed manual-reset and auto-reset events
@@ -1006,11 +2091,27 @@ object wait APIs support the same immediate behavior when alerting is
 disabled. Alertable calls and waits that would block return an unsupported
 error.
 
-`CreateSemaphoreA` and `CreateSemaphoreW` create unnamed semaphores
-with default security attributes. A successful wait consumes one permit.
-`ReleaseSemaphore` can return the previous count and rejects a release
-that exceeds the maximum without changing the count. Duplicates share
-the same permit count.
+`CreateSemaphoreA`, `CreateSemaphoreW` and their `Ex` forms support unnamed
+semaphores and case-sensitive names within the guest process. Named creation
+of an existing semaphore preserves its original count and maximum and sets
+`ERROR_ALREADY_EXISTS`. `OpenSemaphoreA` and `OpenSemaphoreW` return a new
+handle with the requested supported access mask or fail with
+`ERROR_FILE_NOT_FOUND` when the name has no live handle. Closing the last
+handle retires the name. Narrow names use the guest UTF-8 code page, and names
+are limited to 260 UTF-16 code units.
+`CreateSemaphoreW` also resolves through `api-ms-win-core-synch-l1-2-1.dll`.
+
+A successful wait consumes one permit and requires synchronize access.
+`ReleaseSemaphore` requires modify-state access, can return the previous
+count and rejects a release above the maximum without changing the count.
+All handles to the same semaphore, including duplicates, share the count.
+Security attributes, handle inheritance, cross-process names and scoped
+namespaces such as `Global\` and `Local\` remain unsupported.
+A spawned guest should close its own handles explicitly because its exit
+does not sweep the shared backing object table.
+
+See Microsoft's [semaphore creation](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createsemaphorew)
+and [reopening](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew) documentation.
 
 `CreateMutexA`, `CreateMutexW` and their `Ex` forms create unnamed mutexes,
 optionally owned by the caller. Ownership belongs to the calling guest
@@ -1066,8 +2167,9 @@ one-time initialization that another thread has pending.
   instructions that modify the header directly on another host thread.
 - TLS provides the documented 1,088 indexes. FLS provides the 128
   `FLS_MAXIMUM_AVAILABLE` slots defined in the MinGW-w64 headers. Values are
-  per guest thread, new indexes read as zero everywhere, and successful get
-  calls clear the last error. Values live in the runtime, not in the TEB
+  per guest thread, new indexes read as zero everywhere, and successful
+  `TlsGetValue` calls clear the last error; `TlsGetValue2` leaves it unchanged.
+  Values live in the runtime, not in the TEB
   `TlsSlots` array, so guest code that reads the TEB directly does not see
   them. `FlsFree` releases the slot, then calls its cleanup callback on the
   calling thread for each thread's nonnull value, in TEB order.
@@ -1079,24 +2181,13 @@ The guest sees a simulated machine described by `GuestSystemProfile` on
 reports the Mac's logical processors, physical memory and page size
 separately, for diagnostics.
 
+- `GetCurrentProcessorNumber` reports virtual processor zero, consistent with the guest scheduler and affinity model (#1201).
 - `GetSystemInfo` and `GetNativeSystemInfo` report an AMD64 processor
   (`PROCESSOR_ARCHITECTURE_AMD64`, `PROCESSOR_AMD_X8664`), 4 KiB pages,
   64 KiB allocation granularity and the x64 user address range
   `0x10000`–`0x7FFFFFFEFFFF`. The processor count comes from the profile and
   defaults to one, because guest code runs on one thread at a time. The
   processor level and revision are zero, because no CPU model is simulated.
-- `IsProcessorFeaturePresent` answers from the same fixed table that guest
-  `CPUID` returns, so the two always agree. A feature is present only when
-  every CPUID bit it depends on is set; today that table sets none of the
-  features the function can report, so every answer is `FALSE`. Features
-  with no CPUID test, such as `PF_NX_ENABLED` and `PF_FASTFAIL_AVAILABLE`,
-  and unknown numbers report `FALSE`.
-- `GetLogicalProcessorInformation` reports one core per profile processor
-  and one package holding them, 32 bytes each. No cache or NUMA entries are
-  reported, because no cache hierarchy is simulated. A short buffer fails with
-  `ERROR_INSUFFICIENT_BUFFER` and the required length.
-- `GetTimeZoneInformation` reports UTC: zero bias, both names "Coordinated
-  Universal Time", no daylight transition, and `TIME_ZONE_ID_UNKNOWN`.
 - `GlobalMemoryStatusEx` requires `dwLength` to be 64. Guest physical memory is
   the virtual-allocation and heap budgets together, 128 MiB. Available memory
   and `dwMemoryLoad` reflect current guest allocations. There is no paging
@@ -1115,6 +2206,18 @@ separately, for diagnostics.
   accepted. No APCs exist, so an alertable sleep always returns zero. Without a
   scheduler, `INFINITE` and sleeps longer than 10 seconds stop the guest with
   the runtime-limit fault, because a single guest thread could not be woken.
+
+### Pointer encoding
+
+`EncodePointer` and `DecodePointer` are exact inverses over a synthetic
+per-process cookie derived from the guest process id. Public Windows
+documentation does not specify a stable cookie algorithm, so Xenora chooses
+XOR with a mixed process id followed by a 13-bit rotation and marks both
+exports partial. Encoded pointers are stable within one guest process, differ
+between process ids, and are not Windows-compatible values or cryptographic
+protection. An original generated PE image imports both exports and round-trips
+a pointer through the translated service path. Local Apple Silicon verification
+only; no Windows comparison is claimed.
 
 ### Services that call guest code
 
@@ -1161,15 +2264,16 @@ listing: critical sections, SRW locks and mutexes use
 `api-ms-win-core-synch-l1-1-0`; condition variables and one-time
 initialization use `api-ms-win-core-synch-l1-2-0`; SLists use
 `api-ms-win-core-interlocked-l1-1-0`; TLS uses
-`api-ms-win-core-processthreads-l1-1-0`; and FLS uses
+`api-ms-win-core-processthreads-l1-1-0`, with `TlsGetValue2` also in
+`api-ms-win-core-processthreads-l1-1-8`; and FLS uses
 `api-ms-win-core-fibers-l1-1-0`.
 
 ### C runtime startup configuration
 
-A C program's startup code configures the C runtime before `main`. Nine
+A C program's startup code configures the C runtime before `main`. Ten
 services record what it sets and return what their public documentation says.
-They are declared in the typed registry (`docs/runtime/services.md`), all
-`partial`, because nothing acts on a recorded value:
+The startup settings are declared in the typed registry
+(`docs/runtime/services.md`). Each has the scope shown below.
 
 | Service | Returns | Not provided |
 | --- | --- | --- |
@@ -1177,10 +2281,35 @@ They are declared in the typed registry (`docs/runtime/services.md`), all
 | `_set_new_mode(mode)` | the previous mode; -1 and `errno` `EINVAL` unless the mode is 0 or 1 | `malloc` never calls a new handler |
 | `_configthreadlocale(request)` | the setting before the call (1 enabled, 2 disabled; a program starts disabled); -1 and `errno` `EINVAL` unless the request is 0, 1 or 2 | There is no locale |
 | `__setusermatherr(handler)` | nothing | The handler is never called |
-| `_set_invalid_parameter_handler(handler)` | the previous handler, null at first | No service calls it for an invalid argument |
+| `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
+| `_set_fmode(mode)` | zero after writing the guest `_fmode` cell for `_O_TEXT`, `_O_BINARY` or `_O_WTEXT`; `EINVAL` with `errno` `EINVAL` for any other mode | The invalid-parameter callback and Unicode translation behavior are not modelled |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
-| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first; `SIG_ERR` and `errno` `EINVAL` for a signal other than `SIGINT`, `SIGILL`, `SIGFPE`, `SIGSEGV`, `SIGTERM` and `SIGABRT` | No signal is ever raised. One table serves the process |
-| `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | No exception reaches it |
+| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
+| `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
+
+The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
+`_invalid_parameter_noinfo` and `_invalid_parameter_noinfo_noreturn`. They
+call the installed global handler with five zero arguments. A returning
+handler lets the ordinary call return. The nonreturning entry point
+terminates even if its handler returns. Both terminate when no handler is
+installed. Xenora models termination with `STATUS_INVALID_CRUNTIME_PARAMETER`
+(`0xC0000417`). Existing CRT validations keep their service-specific error
+paths. Fast-fail exceptions, debugger dispatch and Watson reporting are
+outside this model.
+
+The same runtime API set exposes `_seh_filter_exe` for compiled executable
+`__except` filters. The default disposition and unrecognized exception codes
+continue the SEH search. The handler table maps access violations to `SIGSEGV`
+and both illegal and privileged instructions to `SIGILL`. `SIG_IGN` asks SEH
+to resume and stays installed. A callable handler resets to `SIG_DFL` before
+guest code runs and asks SEH to resume when it returns. Compiled AMD64
+controls verify continuation and outer-handler paths on Apple Silicon.
+
+The enclosing SEH dispatcher retains the exception context. Signal handlers
+receive the signal number as their sole argument. Nondefault `SIGFPE` dispositions,
+including `SIG_IGN`, stop with `InvalidUnwind`. The callback boundary supports
+handlers that return to the filter. Process-wide signal state is shared by
+guest threads.
 
 `_fmode` and `_commode` share one 8-byte block allocated from the process heap
 on the first call to either. `ServicesState::crt_app_type` and
@@ -1190,6 +2319,49 @@ documentation of `signal` does not list; they are refused, and whether Windows
 accepts them was not checked. `memcpy` also resolves through
 `api-ms-win-crt-private-l1-1-0.dll`, the API set the mingw-w64 runtime imports
 it from. None of this has been compared with Windows.
+
+## Guest audio path
+
+`xaudio2_9.dll` exposes bounded XAudio2 engine and voice objects, deferred
+operation sets, source/submix routing, validated linear PCM and Microsoft
+RIFF ADPCM. The scheduled loader reads guest audio through its memory
+controller, renders 48 kHz stereo, and dispatches guest voice callbacks
+at playback boundaries. The limited WASAPI default render endpoint uses
+local COM activation and joins the same mix. The native `xenora-audio` crate
+uses an opt-in CoreAudio AudioUnit and a bounded atomic pull ring.
+The headless PCM capture and guest audio diagnostics remain available
+through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
+for supported formats, guest ABI, reproducible tests and limits. Commercial
+Xbox execution is unsupported.
+
+## Host media timestamp synchronization
+
+`xenora-media` provides a host-only synchronization primitive for decoded
+video frames. Media time uses 100-nanosecond integer units. The master clock
+is an audio sample clock between 8,000 and 384,000 Hz, converted with exact
+non-accumulating integer arithmetic. Streams are bounded to twenty-four hours,
+the clock clamps at the declared duration, and each audio-clock advance call is
+bounded to ten minutes at the stream rate.
+
+Decoded frames carry an opaque caller identifier, a nonnegative presentation
+timestamp and a positive duration. The queue is bounded to at most 32 frames.
+Validation rejects zero-duration or overlong frames, timestamp overflow, frames
+outside the stream duration, regressed or overlapping timestamps, input after
+end-of-stream and a full queue. `AvSynchronizer::evaluate` deterministically
+returns waiting, paused, hold, present, drop, loop-restart or end-of-stream
+states. A frame may be presented up to the configured lateness tolerance after
+its nominal end and is dropped beyond it; a queued newer frame that is already
+due supersedes a stale frame even inside that tolerance. The default tolerance
+is 20 ms and the maximum is ten seconds.
+
+Seeking is bounded to the declared duration, clears queued frames and requires
+the caller to feed replacement frames. Finite and infinite looping restart the
+clock at zero after end of input; zero-duration streams cannot loop. The type is
+internally synchronized, cloneable, closeable and performs bounded work per
+call. This interface does not expose Media Foundation COM objects, source
+readers, byte streams, codecs, containers, AVFoundation/VideoToolbox integration,
+DRM or protected content. It is original host middleware only, documented in
+[Host audio/video synchronization core](runtime/media-sync.md).
 
 ## Synthetic tiled textures
 
@@ -1209,6 +2381,53 @@ BC texture capability, then uploads the selected blocks as a single
 BC1 RGBA texture. A fixed Metal compute kernel reads each texel and returns
 row-major RGBA8 words. The texture path uses authored MSL and takes its
 input from the host fixture.
+
+### Bounded RDNA 2 2D surface tiling (`xenora_texture::tiling`)
+
+`SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`),
+`ElementLayout` (`1`, `2`, `4`, `8`, or `16` bytes per element, including
+compressed BC1/BC4 and BC2/BC3/BC5/BC6H/BC7 block sizes), and
+`TiledSurfaceLayout` model single-subresource 2D software swizzle addressing:
+
+- Tile extents partition the log2 tile byte size (`8`, `12`, or `16`) minus
+  `log2(element_bytes)` into `x_bits = ceil(elem_bits / 2)` and
+  `y_bits = floor(elem_bits / 2)`, with macro-tiles laid out row-major and
+  intra-tile offsets using bit-interleaved Morton order (`x` LSB first for
+  `*_S`, `y` LSB first for `Block64KBZ`).
+- `detile_to_linear` and `tile_from_linear` validate non-zero dimensions,
+  checked byte-count arithmetic, and exact backing slice lengths, and zero edge
+  padding when packing partial macro-tiles.
+- `TiledSurfaceDesc::pipe_bank_xor` requires `0`: hardware pipe/bank XOR seeds
+  and `GB_ADDR_CONFIG` fuse permutations remain unimplemented and fail
+  explicitly with `TextureError::InvalidLayout`.
+
+### Bounded RDNA 2 tiled BC arrays and Metal GPU detiling
+
+`TiledBcTextureLayout` composes the single-surface tiling model into a bounded
+BC texture array. Layers are contiguous, mip levels are contiguous inside each
+layer, and every mip is tiled independently as compressed blocks. This covers
+BC1/BC4 (8-byte blocks) and BC2/BC3/BC5/BC6H/BC7 (16-byte blocks). Hardware
+mip-tail packing, non-zero pipe/bank XOR seeds, depth/stencil tiling, and other
+swizzle forms remain outside the contract. `TiledBcUpload::linearize_cpu` is
+the separate CPU comparison path for one subresource.
+
+`NativeCompute::detile_tiled_bc` performs the transform in Metal compute. One
+command buffer contains one bounded dispatch per mip/layer. The trusted MSL
+kernel reconstructs the same macro-tile and Morton element address for each
+compressed block and copies its 8 or 16 bytes into a tightly packed linear
+output. Tile padding is never copied. The pipeline accepts base dimensions up
+to 4096 texels per axis, at most 64 subresources, 16,384 compressed blocks in
+total and 64 MiB in either the tiled or linear payload. Values outside those
+bounds fail before encoding.
+
+`NativeCompute::upload_tiled_bc` allocates a native compressed 2D texture or
+2D texture array with the same logical dimensions, mip count and layer count,
+then uploads every GPU-detiled subresource. The upload currently uses Metal's
+validated compressed-texture `replaceRegion` path from the shared compute
+output after the detile command has completed; it is not a private-storage,
+blit-only or zero-copy upload pipeline. This interface is a synthetic host
+resource bridge. It does not define or interpret a console texture resource
+format.
 
 ## Persistent guest graphics resources (X9)
 
@@ -1252,16 +2471,38 @@ are outside this interface.
 ### Translated offscreen stages
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
-one vertex position export, an optional four-component parameter export,
-and one pixel color export. Buffer 0 supplies positions to vertex vector
-registers 0–3 and buffer 1 supplies colors to registers 4–7. The pixel
-stage can consume parameter zero through matching, adjacent interpolation
-phase pairs. This maps to center-perspective interpolation in Metal.
+one vertex position export, up to eight independent four-component parameter
+exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3, optionally with one MRTZ depth export whose X component is written to a Depth32Float attachment.
+Buffer 0 supplies positions to
+vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
+The pixel stage can consume exactly the exported parameter slots attr0-7
+through matching, adjacent interpolation phase pairs; unused or unexported
+slots are rejected at link time. Every bounded MRT export carries VM; DONE
+must be set only on the final pixel export in program order, matching AMD
+RDNA 2 ISA guide Table 56. Color exports map to contiguous Metal
+`[[color(0)]]` through `[[color(3)]]` fields. Parameter interpolation maps to
+center-perspective interpolation in Metal.
 The vertex stage supports a bounded set of 32-bit floating-point add and
-multiply forms. The graphics ABI also supports register and finite
-literal moves. Unsupported stage instructions or export combinations
-fail explicitly. The Xbox graphics ABI, hardware-specific floating-point
-modes, image instructions, and additional varyings remain unsupported.
+multiply forms. Both stages support the VOP1 unary operations whose semantics
+the compute path implements (the bitwise complement, bit reverse, bit scans,
+binary32 rounding to an integral value, the binary32/integer and half-precision
+conversions) and the VOP2 integer and bitwise operations. Both stages also
+accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
+bitwise, integer-to-binary32 and binary16 conversion forms, binary16 rounding,
+fract and frexp, and FLR/RPI binary32-to-integer conversions. These forms lower through
+the same expression builders as the compute path with values kept in dword SSA
+slots and reinterpreted with `as_type`. Both stages also support the
+default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
+`V_PK_MIN_F16`, `V_PK_MAX_F16` and `V_PK_FMA_F16`, plus the default-field
+packed integer forms and the six integer dot products, all lowered through the
+compute path's packed expression builders and dot helper kernels. The graphics
+ABI also supports register and finite literal moves. Non-default selection, clamp or
+negate fields, binary32 arithmetic in the pixel stage and unsupported stage
+instructions or export combinations fail explicitly. The
+Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
+more than eight varyings, MRT4-7, compressed exports, stencil/sample-mask exports,
+other export targets and non-centered/non-perspective interpolation remain
+unsupported.
 
 ## Graphics draw and blend contracts
 
@@ -1280,6 +2521,33 @@ independently from the public Metal blend equations.
 `NativeCompute::render_depth` draws up to 16 triangles in order with an
 optional `Depth32Float` attachment, a chosen clear depth and a per-draw depth
 compare function. Colour and the stored depth are both read back.
+
+`NativeCompute::render_rgba8_mrt` executes the same trusted translated
+vertex/pixel MSL ABI as `render_rgba8`, but enables one through four contiguous
+RGBA8 color attachments and returns each tightly packed readback in attachment
+order. The caller chooses the attachment count; reflection-based validation of
+that count against the shader is not yet implemented. Unwritten enabled
+attachments keep their clear color. Formats other than RGBA8, sparse target
+sets, independent clear colors, blending state and depth remain outside this
+translated-shader convenience API.
+
+`NativeCompute::render_graphics_pass` is the bounded native primitive prepared
+for the guest constant-buffer and multi-target ABI. Trusted MSL may read up to
+four constant buffers in each of the vertex and fragment stages; vertex
+constant slots 1 through 4 are available because slot 0 carries positions,
+while fragment slots 0 through 3 are available. A pass writes one through four
+simultaneous color targets, each `RGBA8Unorm` or `RGBA16Float`, optionally with
+a stored `Depth32Float` attachment. Dimensions are bounded by 1920×1080 and a
+pass accepts at most 16 triangle draws. Color bytes are read back tightly
+packed; RGBA16Float readback preserves the exact binary16 channel bits. The
+pipeline is created with Metal binding reflection and every used constant-buffer
+slot must have a corresponding bound pass constant before encoding; used
+non-buffer bindings are rejected because this primitive does not bind textures
+or samplers. Attachment-count reflection is still not implemented. Stored
+depth is read back with a grid-stride compute dispatch, so depth readback is
+not limited to the older 4096-word fixture dispatch. This is a trusted-MSL
+primitive only: constant-buffer descriptors, guest command ordering and upload
+or readback rings are not yet exposed to guest code.
 
 These passes are checked on the GPU with Metal validation against expectations
 derived independently from the public semantics; synthetic fixtures only.
@@ -1300,11 +2568,29 @@ threads through it. A guest that exits the process still reports its own exit
 status.
 
 A hosted C++ guest additionally needs the C++ runtime services. `libstdc++-6.dll`
-provides `operator new` and `operator delete`, which reuse the same guest heap
-the C runtime's `malloc` and `free` use, `std::string`'s out-of-line
-`_M_dispose` and `_S_copy`, and libstdc++'s error paths. Those error paths are
-noreturn functions: Xenora implements no C++ exception machinery, so they stop
-the guest with the runtime-limit fault instead of returning.
+provides the scalar and array `operator new` and `operator delete` imports,
+which reuse the same guest heap the C runtime's `malloc` and `free` use,
+`std::string`'s out-of-line `_M_dispose` and `_S_copy`, and libstdc++'s error
+paths. On the 64-bit Windows target the public Itanium C++ ABI names the array
+forms `_Znay` and `_ZdaPv`; Xenora implements their allocation and release
+contract, while any array cookie for a non-trivially destructible element type
+is emitted by the compiler. Those error paths are noreturn functions: Xenora
+implements no C++ exception machinery, so they stop the guest with the
+runtime-limit fault instead of returning.
+
+The scalar and array C++17 aligned allocation operators are also registered:
+`_ZnwySt11align_val_t`, `_ZnaySt11align_val_t`, `_ZdlPvSt11align_val_t` and
+`_ZdaPvSt11align_val_t`. The alignment must be a nonzero power of two. The
+shared guest heap places the block at that alignment when it is representable,
+including alignments above Xenora's 64 KiB allocation granularity, and release
+uses exact block ownership: null deletion is harmless, while an interior or
+foreign pointer faults instead of releasing memory. An invalid alignment makes
+allocation return null with `EINVAL`; invalid aligned deletion stops the guest
+without releasing the block. Sized aligned deletion, exception propagation and
+`std::bad_alloc` remain unimplemented. An original no-CRT C++ fixture exercises
+compiler-emitted scalar and array forms at O0/O1/O2/Os, distinct live blocks,
+zero-size blocks, null deletion and an invalid-interior control. Local
+verification only; no Windows comparison or independent acceptance is claimed.
 
 `libgcc_s_seh-1.dll!__emutls_get_address` provides GCC's emulated
 thread-local storage. The compiler emits a descriptor holding one variable's
@@ -1312,10 +2598,44 @@ size and alignment and passes the descriptor's address; the runtime returns the
 calling thread's own block for that descriptor, so two guest threads never
 share a thread-local variable.
 
-C++ exceptions and stack unwinding are **not** implemented. They need a
-guest-side SEH unwinder that walks the guest stack through its
-`RUNTIME_FUNCTION` tables, not a service, so a C++ guest is built with
-`-fno-exceptions` until that milestone lands.
+`libstdc++-6.dll` also provides the three guard-variable services of the public
+[Itanium C++ ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#guard-variables)
+for thread-safe function-local statics. `__cxa_guard_acquire` reads one byte at
+the aligned guest guard address through bounded guest memory: it returns 1 when
+the caller takes ownership, 0 when the guard is already initialized, and -1 with
+`ERROR_INVALID_PARAMETER` for a null, unaligned, unmapped or contended guard.
+`__cxa_guard_release` writes the initialized byte and clears ownership;
+`__cxa_guard_abort` clears ownership without writing it. Ownership is keyed by
+guest guard address and the calling thread's TEB; no guest address is treated as
+a host pointer. A release or abort by any other thread stops the guest with the
+runtime-limit fault. Because the scheduler runs one guest thread at a time,
+Xenora refuses contention and recursive acquisition instead of blocking; this
+is a documented deviation from a general host ABI implementation. An original
+no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
+services directly, and the hosted C++ fixture now uses the default thread-safe
+initialization.
+
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+A scalar object active in a catch can be rethrown with `throw;`. Xenora
+shares canonical heap storage among all active and selected handlers of that
+exception and releases it after the last handler exits. Distinct synchronous
+scalar exceptions can also be nested inside an active catch. The runtime
+selects the innermost active scalar object, binds nested catch parameters in
+the parent object frame used by compiler funclets, and restores the exact
+saved context of an enclosing frame while unwinding out of a catch. The
+parent and catch funclet must share nonzero handler and EH3 metadata. Ambiguous
+recursive invocations of the same funclet are refused rather than selecting
+the wrong object frame.
+Copy-constructor metadata, inherited or virtual-base shapes, nested
+non-scalar exceptions and consolidation cases remain explicit refusals.
+Scalar metadata must describe one scalar with no destructor. Statically
+linked mingw C++ fixtures exercise the guest's own GNU unwinder; loading
+GNU runtime DLLs remains outside this implementation.
 
 ## Guest graphics command path
 
@@ -1343,10 +2663,139 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
+### Command list resource copies
+
+A command list can copy bytes between two buffers, or copy a whole resource
+into another one. Every copy runs in command order when the list executes, so
+the draws recorded around it observe the copied contents: a draw recorded
+before the copy reads the old contents and a draw recorded after it reads the
+new ones.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Copies into guest memory and a guest export are not provided. |
+| `cmd_copy_resource` | Copies the whole contents of `src` into `dst`. Both must be distinct, nonempty buffers or single-subresource packed `R8G8B8A8_UNORM` 2D textures on the command list's device, with identical shape, storage size and format. The destination cannot have guest backing. A shape, byte-length or format mismatch returns `GraphicsError::CopyResourceMismatch`; unsupported resources, self-copies and cross-device copies return `GraphicsError::Unsupported`. A refused recording adds no command. At execution, the source must include `COPY_SOURCE` with only modeled read states and the destination must be in `COPY_DEST`, taking preceding barriers into account. Invalid execution state returns `ResourceLifetimeViolation` before writing the destination. A guest-backed source is read at execution and a failed read leaves the destination untouched. A copy into the bound RGBA8 render target replaces the reported frame; a subsequent draw composes over its texels. A recording list retains both resource handles. |
+
+The handles are checked again when the list executes, so a resource destroyed
+after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
+`cmd_copy_buffer_region` copies between buffers only: there is no copy into
+guest memory, and the command has no guest export yet, so it is not reachable
+from `xenora_graphics.dll`.
+
+The source contract follows Microsoft's public
+[`CopyResource`](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource)
+reference for whole-resource dimensions and copy states. The synthetic host
+API implements a bounded subset: no region copies, format reinterpretation,
+multisampling, additional mip or array slices, or guest export for this
+command. A guest-backed source acts as an upload source in this model.
+
+### Translated typed image loads
+
+`NativeCompute::run_words_typed_image` executes a compiled gfx1030 compute
+kernel containing the bounded non-NSA 2D `IMAGE_LOAD` or `IMAGE_LOAD_MIP`
+forms. The input carries the same strictly validated linear RGBA8 unorm T#
+shape as the sampling contract in words 0-7. The backend compares width,
+height and mip count with the bound `MetalRgba8Texture` before dispatch. There
+is no sampler descriptor, sampler binding or sample-domain fault word. The
+kernel reads integer texels with Metal read access; Xenora's explicit bounded
+contract returns zero for an out-of-range coordinate or mip. Other image
+formats, dimensions, store operations, NSA and cache/modifier bits are
+unsupported.
+
+### Translated typed image stores
+
+`NativeCompute::run_words_typed_image_store` executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_STORE` or
+`IMAGE_STORE_MIP` forms. The backend performs the same T# validation as typed
+loads, binds the texture with Metal read/write usage, and provides a zeroed
+fault word at `[[buffer(2)]]`. Generated MSL sets the fault when an active
+lane uses an out-of-range coordinate or mip or non-finite store data; a
+nonzero fault makes the dispatch an error. In-range finite components follow
+Xenora's documented clamp/scale/round-to-nearest-even RGBA8 contract. Partial
+DMASK selects which source VGPRs are read, while unselected channels are
+zero-filled in the whole texel write as the public RDNA 2 text specifies,
+with simultaneous same-texel stores outside the deterministic verified domain.
+A typed store requires `s_waitcnt_vscnt null, 0` before dependent typed reads
+or termination; the compiler emits a texture-memory barrier at that point.
+Other image formats, dimensions, NSA and cache/modifier bits remain
+unsupported.
+
+### Translated bounded LOD-bias samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_B` form. Its address tuple is `(bias, u, v)`. The compiler accepts
+it only for statically wave-uniform coordinates, where the derivative LOD is
+zero in Xenora's bounded compute contract and the instruction bias becomes the
+explicit Metal mip level. The bias must be finite, integral and in the validated
+mip range; the sampler remains the existing point-filtered clamp sampler with
+zero sampler LOD bias. Non-uniform coordinates, fractional bias and general
+implicit derivative LOD computation are unsupported rather than emulated.
+
+### Translated explicit-derivative samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_D` form. Its six-word address tuple is `(dudx, dvdx, dudy, dvdy,
+u, v)`, following AMD's public `_D` derivative-register order. AMD's public
+text does not define the exact hardware LOD arithmetic, so Xenora uses an
+explicit bounded contract: each derivative component is scaled by the matching
+base-level width or height, the largest absolute binary32 component must be a
+positive exact power of two, negative powers clamp to mip zero, and nonnegative
+powers must name an existing mip. Zero, non-finite, fractional-power and
+out-of-range derivative footprints are refused through the existing sample-fault
+word. Generated MSL samples with `level(mip)` after the same bit-level check;
+it does not claim arbitrary hardware derivative rounding. Other dimensions,
+formats, NSA, packed forms, cache modifiers and comparison variants remain
+unsupported.
+
+### Translated single-component gathers
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_GATHER4` form. Its address tuple is `(u, v)`, the texture is mip zero
+and DMASK must select exactly one R/G/B/A channel. Unlike ordinary samples,
+the instruction always writes four consecutive destination VGPRs. Because the
+public RDNA 2 text does not specify the order of the four returned texels,
+Xenora explicitly defines its translation contract as the Apple Metal gather
+order `(-,+)`, `(+,+)`, `(+,-)`, `(-,-)` with half-texel unnormalized deltas.
+That contract is documented as Metal-compatible bounded behavior, not as
+independently verified AMD or Xbox hardware ordering. Generated MSL uses
+`texture2d::gather`, checks finite coordinates through the existing sample
+fault word, and preserves destinations in inactive EXEC lanes. Multi-bit DMASK,
+other formats or dimensions, explicit-LOD gather variants, NSA, packed forms
+and cache/modifier bits are unsupported.
+
+### Translated resource-information queries
+
+`NativeCompute::run_words_typed_image` also executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_GET_RESINFO` form.
+The backend performs the same T# validation as typed loads. The query uses the
+bound texture's Metal width, height and mip-count metadata; there is no
+sampler or fault word. DMASK is limited to 0xf. For a valid integer mip the
+destination order is width, height, depth and mip count, with depth one in the
+bounded 2D domain. An out-of-range mip deterministically returns four zero
+values under Xenora's explicit bounded contract because public RDNA 2
+documentation does not define that case. Other formats, dimensions, partial
+DMASK, NSA and cache/modifier bits are unsupported.
+
 ### Guest texture binding (descriptor tables)
 
-`GraphicsContext` lets a guest command list sample one texture in the pixel
-stage through a D3D12-shaped binding. A draw samples only if a root signature
+`XenoraCreateTexture2D` and `XenoraCreateShaderResourceView` accept RGBA8
+(`R8G8B8A8_UNORM`, 28) and BC1 (`BC1_UNORM`, 71). The view must match the
+resource format. Guest BC1 textures have one mip and one layer; both dimensions
+must be multiples of four, at most 64. Each 4×4 block uses eight bytes, in
+row-major block order without padding. Native BC1 drawing requires a device
+with BC texture support; render targets remain RGBA8.
+
+`GraphicsContext` supports sampling one texture in the pixel stage through a
+D3D12-shaped binding. Its host API supports the sampler modes described below.
+The guest `XenoraCreateSampler` export accepts point filtering with clamp, mirror or
+mirror-once on U and V; W must be clamp. The legacy guest code `1` still means
+clamp, not wrap. The export has no border-colour argument. Its descriptor-based
+counterpart, `XenoraCreateSamplerFromDesc`, uses the public Win64 `D3D12_SAMPLER_DESC`
+layout and native address codes, including wrap and border on U/V. See the
+[guest service reference](runtime/guest-graphics.md) for the accepted fields. Draws accumulate into the bound render
+target: a draw contributes only the pixels its triangle covers, so earlier
+draws remain visible until the next `SetRenderTargets` clears the target. This
+applies to flat and textured draws. A draw samples only if a root signature
 is bound. Draws without one keep the flat-colour path. The supported subset
 is fixed. Anything outside it fails with `GraphicsError::Unsupported` when the
 object is created, or with an error at execution. A rejected draw never
@@ -1358,50 +2807,300 @@ run.
 | `create_descriptor_heap` | Shader-visible `CBV_SRV_UAV` (0) or `SAMPLER` (1) heaps of 1–64 descriptors. RTV, DSV and CPU-only heaps are unsupported. |
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
-| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. |
-| `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
+| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, clamp, border or mirror-once addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode is refused. A border address mode is accepted only with one of the three border colours a native Metal sampler can hold: transparent black (`0, 0, 0, 0`), opaque black (`0, 0, 0, 1`) or opaque white (`1, 1, 1, 1`). Any other colour, including one with a NaN component, is refused. The border colour is ignored when no axis uses border addressing, as in D3D12. |
+| `create_root_signature` | Builds the same validated RTS0-shaped runtime model as the standalone payload path. The current executable shader ABI requires unambiguous pixel-visible SRV `t0` and sampler `s0` bindings in space 0. Tables may contain bounded multi-descriptor SRV or sampler ranges with explicit or `APPEND` offsets, and may include unused tables for other stages. Every range must fit within the 64-descriptor heap bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, root flags and range flags remain unsupported. |
+| `create_root_signature_rts0` | Decodes and structurally revalidates a standalone RTS0 payload, rejecting trailing, gap or overlapping payload bytes. The live runtime enforces the same generalized bounded table contract as `create_root_signature`: unambiguous pixel `t0`/`s0` resolution, multi-descriptor SRV/sampler ranges, explicit/`APPEND` offsets, unused non-pixel tables and the 64-descriptor capacity bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags fail explicitly. The 64 KiB payload cap, parameter/range bounds, root-cost accounting and lifetime ownership are enforced by the shared codec/runtime path. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
-| `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
+| `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type, on the command list's device. The whole declared table, after explicit/`APPEND` range offsets are resolved, must fit in that heap from the base slot. The descriptor selected for register zero must be filled when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
 
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
 value). `offset` returns `None` rather than carry into the next heap. CPU and
-GPU handles are separate spaces. A textured draw is a `DrawInstanced` of
-one instance of three vertices with start instance 0, starting at any vertex. Zero vertices or
-instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
+GPU handles are separate spaces. A textured non-indexed `DrawInstanced`
+draws one instance of a triangle list with start instance 0, starting at any
+vertex. Fewer than three vertices or zero instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
-least 32. Textured indexed draws are unsupported.
+least 32. A textured indexed draw uses the resolved index and base vertex
+for both position and texture coordinate. Both paths render every complete
+triangle and discard a trailing partial triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
-the translated `image_sample_lz` pixel stage. `NativeCompute::render_rgba8_sampled_bc1`
-binds a BC1 level natively for that purpose. The software reference has no
+the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
+installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
+`NativeCompute::render_rgba8_sampled` and BC1 levels with
+`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). Both textured entry points create their render pipeline with Metal binding reflection. Before encoding, used vertex bindings must stay inside the fixed positions/colors buffer contract and used fragment bindings must stay inside texture/sampler slot zero when a texture is bound; an unbound sampled texture or any other resource is rejected explicitly. This validates the translated shader against the backend binding contract, but it does not yet reflectively compare arbitrary guest root-signature layouts. The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
-`w = 1` is required, and point sampled with
-`min(floor(clamp(u, 0, 1) × width), width − 1)`. It decodes BC1 with the
-spec-exact `xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
+`w = 1` is required, and point sampled with the sampler's address mode applied
+to the texel index `floor(coord × size)`, where `size` is the texture width
+along U and its height along V: wrap repeats the index with the period of the
+texture, mirror reflects it with the period of twice the texture size, and
+clamp limits it to `0 … size − 1`. Mirror-once takes the absolute value of
+the coordinate, so the index is `floor(|coord| × size)`, and then applies the
+same clamp. Border reads the border colour instead of a texel when the index
+is outside the texture, and the colour is read when any border axis is
+outside it. An unsupported sampler is refused instead of being sampled as if
+it were clamped. It decodes BC1 with the spec-exact
+`xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
 interpolated palette entries differently (171/84 against 170/85, measured
 on an M5 Pro), so the tests use endpoint colours only. Pipeline
 state objects do not exist yet, so the backend, not the guest, chooses the
 pixel shader. These entry points are not yet wired to guest imports.
+
+### Scissor rectangles
+
+A command list can set one scissor rectangle, which limits every later draw
+in that list to the pixels it covers. The rectangle follows the public D3D12
+rules: `left` and `top` are inclusive and `right` and `bottom` are exclusive,
+so a pixel `(x, y)` of the target is written only when
+`left <= x < right` and `top <= y < bottom`. Coordinates are signed and may
+fall outside the target, which then bounds the rectangle; a rectangle with
+`right == left` or `bottom == top` is empty and writes nothing.
+
+| Command | Behaviour |
+| --- | --- |
+| `cmd_set_viewport` | Sets the width and height of the area a draw covers. Both are from 1 through 4096. |
+| `cmd_set_scissor_rect` | Sets the one rectangle a draw is clipped to, with the inclusive and exclusive bounds described above. A rectangle with `right < left` or `bottom < top` is refused with `GraphicsError::InvalidScissorRect` and nothing is recorded. |
+
+One rectangle is in force at a time: a later rectangle replaces the earlier
+one, and the rectangle stays in force for the draws that follow it,
+including across a render-target bind. A list that sets no rectangle is not
+clipped at all. That is a deliberate deviation from D3D12, which requires a
+rectangle to be set before a draw. No guest export sets a rectangle yet, so
+the command list API is the only way to set one.
+
+### Explicit render-target clears
+
+A command list can clear a render target explicitly, in command order, the
+way `ClearRenderTargetView` with no rectangles does. The clear fills every
+texel of the target when the command is reached; the scissor rectangle and
+the viewport do not limit it, and the draws recorded after it compose over
+the cleared texels.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_set_render_targets` | Binds the colour target and sets the colour that the bind clears it with. |
+| `cmd_clear_render_target` | Fills every texel of `target` with `color` when the command is reached in the list. A clear of the target that is currently bound also replaces the frame the execution reports, so a list that only clears still shows the cleared colour; a clear of a texture that is not bound changes only that texture, and a later `cmd_set_render_targets` starts a new cleared frame as it does today. The target must be a nonempty, single-subresource `R8G8B8A8_UNORM` 2D texture on the list’s device. Unsupported targets record nothing. The command checks `RENDER_TARGET` state at execution, after any preceding barriers. An unknown target is refused with `GraphicsError::InvalidResourceHandle`. Rectangles, depth and stencil clears and float colours are not supported. A texture a recording list names in a clear cannot be destroyed while the list records, as for every resource a recording list references. The command has no guest export, so it is reachable only through the command list API. |
+
+## Bounded GPU workload resource budget
+
+This is the consolidated description of the resource limits implemented today
+across the guest graphics command path, the persistent X9 resource profile,
+native compute submission and staged texture upload. It cross-references the
+[guest graphics command path](#guest-graphics-command-path),
+[guest texture binding](#guest-texture-binding-descriptor-tables),
+[persistent guest graphics resources](#persistent-guest-graphics-resources-x9),
+[synthetic tiled textures](#synthetic-tiled-textures), [graphics draw and blend
+contracts](#graphics-draw-and-blend-contracts), and the
+[guest graphics service ABI](runtime/guest-graphics.md). The source of truth is
+the validation code and named constants in `crates/loader/src/graphics.rs`,
+`crates/loader/src/services/graphics.rs`,
+`crates/metal/src/compute.rs`, `crates/metal/src/render.rs`,
+`crates/metal/src/texture_pipeline.rs` and `crates/texture/src/upload.rs`;
+this section collects their existing contracts, not a new API. The limits are
+independent per-subsystem caps, not
+one shared CPU/GPU ledger or a claim about a platform-wide allocation
+guarantee. A common accounting interface remains separate work.
+
+Failure is explicit where a bound is enforced. Recording-time checks reject an
+operation before it is appended; execution-time checks reject a draw, dispatch
+or transfer before it submits GPU work or writes a result. The caller sees an
+`HRESULT` from `xenora_graphics.dll`, a `FaultKind` from the X9 resource
+service, a `GraphicsError` from the loader API or a `MetalError` from the native
+backend. A rejection is never a silent clamp, an empty success, or a fallback
+to a smaller workload. If a command list fails during execution, commands
+already completed stay completed and the rejected command does not run. The
+guest command path refuses destruction while a queue, allocator or
+still-recording command list holds an object. The X9 profile instead retires a
+slot on destruction while a queued immutable view keeps its bytes. Each backend
+validates the inputs it consumes before execution; this section does not claim
+that every backend performs every check in the same place.
+
+### Guest-visible resource limits
+
+- The `xenora_graphics.dll` command path exposes opaque, generation-checked
+  handles, not host pointers. A flat
+  `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
+  vertex at the bound vertex buffer view's stride (at least 16 bytes) and
+  draws each complete triangle in order, discarding a trailing partial
+  triangle. A textured `DrawInstanced` draws complete triangles using the
+  texture coordinates in each vertex record. `DrawIndexedInstanced` draws
+  complete triangles from the start index,
+  applying the signed base vertex, and discards a trailing partial triangle.
+  A flat non-indexed draw accepts any
+  instance count. Each positive count draws the image of one instance, since
+  the flat pipeline has no per-instance input or instance-dependent shader
+  behavior. The host command API accepts any `startInstance` for a flat draw;
+  the guest `XenoraDraw` service provides zero. A textured or indexed draw
+  accepts one instance with zero `startInstance`; a textured draw allows any
+  `startVertex`. Non-indexed draws with fewer than three vertices or zero
+  instances draw nothing. Before the first flat triangle,
+  the complete vertices must fit in a buffer on the command list and queue
+  device and contain readable, finite `float4` positions. A flat draw
+  refuses a vertex buffer also bound as its render target. Textured and
+  indexed draws preflight the complete vertex ranges and finite attributes,
+  refuse an input aliased with the target, and require the input resources
+  to belong to the command list and queue device. Indexed draws also
+  preflight the complete index range.
+  Indexed draws with fewer than three indices or zero instances draw
+  nothing after rejecting an instance count above one or nonzero start
+  instance. Each
+  vertex holds a `float4` position plus, for a textured draw, a `float4`
+  texture coordinate; sampling is point filtering with clamp addressing.
+  Render targets are `R8G8B8A8_UNORM`;
+  sampled textures are `R8G8B8A8_UNORM` or `BC1_UNORM`. Both are at most 64
+  texels per side, and BC1 dimensions must be multiples of four. Viewports
+  accept dimensions from 1 through 4096. Shader-visible descriptor heaps hold
+  1 through 64 descriptors, with a 32-byte handle increment. Root signatures
+  consist of exactly one shader-resource-view table at `t0` and one sampler
+  table at `s0`; constant buffers, unordered-access views, render-target
+  views, depth views, upload heaps and readback heaps are not exposed.
+- At most 16 timeline fences are live in one graphics context and eight
+  distinct fences may be pending on one queue. A host wait is bounded to one
+  second and reports a timeout with the completed value when the target is not
+  reached. A queue wait whose producer has not signalled also reports a
+  timeout and keeps the dependency so the guest can signal and retry. The
+  maximum `u64` fence value is reserved, and decreasing signals are refused.
+- The X9 resource service gives each guest run eight generation-checked slots.
+  Buffers and compressed texture payloads are at most 4096 bytes; a view's
+  offset and length must be nonzero multiples of four and lie inside the
+  resource. At most one submission may be pending and at most 16 readbacks are
+  retained per profile. Queueing captures one immutable view, so a later
+  update or destruction cannot change queued bytes. Exhaustion returns
+  `ResourceLimit` or `SubmissionPending`; no new queue or readback is
+  performed. Guest exit drops the run's slots and queued views.
+
+### Native submission and compilation limits
+
+- `NativeCompute` inputs hold from one to 4096 words. The default threadgroup
+  width is at most 64 threads and no dispatch may require more than 64 groups;
+  an explicit width is bounded by the device and pipeline limits. An MSL source
+  string is at most 64 KiB and entry names must be nonempty. A batch accepts
+  one to eight commands in one command buffer and completion wait; distinct
+  output slots stay independent, a reused slot shares one output buffer, and a
+  buffer-scope barrier follows every dispatch except the last so a later
+  command sees an earlier write. Outputs are read after the whole batch
+  completes, so a shared slot yields its final contents rather than one
+  command's intermediate value. At most 16 compute submissions may be in
+  flight and at most 128 queued commands may be outstanding across them;
+  batch size and queue depth are checked before encoding, and a rejected batch
+  releases every buffer it acquired.
+- Idle shared Metal buffers are pooled only up to 32 buffers and 1 MiB of
+  idle storage. A buffer beyond that pool is released after use rather than
+  retained, so a large fixture cannot grow the pool without bound.
+- Each `NativeCompute` context caches at most 16 compute pipelines, keyed by
+  the exact source, entry and shader-validation setting with least-recently-
+  used eviction. Concurrent misses for one key share one build. A valid key
+  too large to own is compiled but not cached; source validation still applies.
+  This is a compute cache only. No render-pipeline cache, cross-process cache
+  or persisted shader artifact is part of this contract.
+- Native offscreen triangle, blend, indexed and depth fixture passes accept
+  at most 4096 output pixels. The newer constant-buffer/multi-target graphics
+  pass is instead bounded by dimensions of 1920×1080, four color targets and
+  16 draws. Blend and depth passes accept at most 16 draws. Indexed passes
+  accept at most 1024 vertices and 4096 indices, and reject index or resolved
+  vertex ranges that leave their buffers. These are bounded fixture paths, not
+  a general Direct3D implementation.
+- Native offscreen render passes accept at most 4096 output pixels. Blend and
+  depth passes accept at most 16 draws. Indexed passes accept at most 1024
+  vertices and 4096 indices, and reject index or resolved vertex ranges that
+  leave their buffers. These are bounded fixture paths, not a general
+  Direct3D implementation.
+- Placement `MTLHeap` arenas (`xenora_metal::HeapArena`) allocate at most
+  64 MiB (`MAX_HEAP_BYTES`) and 1,024 concurrent resources
+  (`MAX_HEAP_ALLOCATIONS`) using `MTLHeapType::Placement` in `Shared` or
+  `Private` storage. Every `MTLBuffer` and `MTLTexture` uses device-reported
+  `heapBufferSizeAndAlign` / `heapTextureSizeAndAlign` intervals, binds a
+  nonzero 4-byte-aligned non-overlapping caller `GuestGpuAddress` (never treated
+  as a host pointer), attaches the heap to a committed `MTLResidencySet` used
+  via `MTLCommandBuffer::useResidencySet:`, frees and coalesces intervals
+  deterministically on drop while rejecting use-after-release, and explicitly
+  refuses sparse/automatic heaps, `Managed`/`Memoryless` storage, console-ABI
+  memory contracts, and Metal runtimes lacking residency sets. Verified locally on
+  Apple Silicon only; no Xbox, DRM, or game execution is claimed.
+
+### Texture staging and transfer limits
+
+- A `StagingBudget` must be a nonzero multiple of the four-byte RGBA8 texel
+  size. A fresh staged upload supplies whole rows of every mip level in level
+  order; an update may supply a subset and omitted levels keep their contents.
+  No submission exceeds its budget. A budget smaller than one row, a missing
+  level in a fresh upload, a repeated level or a row-length violation is
+  rejected before GPU work starts.
+- The RGBA8 texture planner rejects dimensions whose total pixel count
+  overflows or exceeds its 16,384-times-16,384 structural cap. Guest-visible
+  texture and software textured-draw limits are smaller and bind first.
+- Native BC1 readback uses the 4096-texel compute limit. Original guest BC1
+  levels also use the guest's 64-texel side limit. Native BC7 readback uses one
+  word per texel at the same 4096-texel limit; BC6H returns four 32-bit words
+  per texel and is therefore limited to 1024 texels per level. Compressed
+  uploads keep their declared pitches and reject lengths that do not satisfy
+  the pitched layout.
+
+### Compatibility and future work
+
+The original fixtures described in the linked contracts stay within these
+bounds. A workload outside a listed bound is unsupported until a separate
+interface change defines it; none of these limits is a new GPU result. The
+backend identifier reported to the guest distinguishes a software frame from a
+native Metal frame; a synthetic service name alone does not establish GPU
+execution.
+
+Indirect draws and dispatches are not implemented. If they are added, argument
+buffers must be range-checked when recorded, and counts written by the GPU
+must be checked before consumption, either by device-side predication or by a
+bounded readback followed by explicit rejection. An over-budget count must not
+be clamped, truncated, or allowed to launch an unbounded workload. A future
+synthetic fixture should cover one in-budget GPU-written command that produces
+the expected output and one over-budget count that is rejected or suppressed
+before a draw or dispatch runs; no such fixture exists today. This is a future
+requirement, not current behavior.
+
+No game execution, Xbox graphics ABI, Windows driver behavior, all-device GPU
+capability or independent acceptance follows from this description. Hardware
+differences already recorded for BC decoding remain per-device observations.
 
 ## Native app: running an executable and the Metal HUD
 
 `Xenora.app` runs a chosen executable only through the `xenora run` worker,
 which `scripts/build-app.sh` bundles as `Contents/MacOS/xenora-cli` (not
 `xenora`: the default macOS file system ignores case, so that name would be
-the app's own `Xenora`). The Run action passes `run --experimental --pe
-<file>`, then `--trace` when the Metal HUD is on, then `--` and the program
-arguments typed in the window. The worker's separate process and 15-second
+the app's own `Xenora`). The Run action passes `--experimental`, `--pe`
+and `--startup-report` to the bundled `xenora run`. It adds `--trace` when
+the Metal HUD is on and passes the typed program arguments after `--`.
+The separate process and 15-second
 wall deadline apply exactly as on the command line, where a program has no
 step limit unless `--max-steps` gives one (#448), and the app
-adds no execution path of its own. The app shows the worker's exit status
-(the program's own; 124 is the wall deadline, 125 any other runner or guest
-failure, 2 a refused command line), the last `trace stage=` it printed, and
-up to 256 KiB of each output stream. `XENORA_CLI` names another worker, for
-`swift run`.
+adds no execution path of its own. The app shows the guest's full 32-bit exit
+status when a complete supervisor report matches the observed process exit.
+Without a matching guest result it uses the host exit code, where 124 denotes
+the wall deadline, 125 a runner or guest failure, and 2 a refused command line.
+It shows the last captured `trace stage=` and up to 256 KiB of each output
+stream. A validated final report is removed from the displayed stderr.
+After the runner exits, the app briefly drains both pipes and shows the
+captured result even if another process still holds a pipe open. The Run
+panel indicates when capture was cut short.
+`XENORA_CLI` names another worker for `swift run`. The app keeps the legacy
+arguments and host-code display for that override.
+
+The optional guest file export takes an absolute path on the synthetic C:
+drive and a new host filename chosen in the Run Program panel. The app passes
+both to `--export-guest-file` before the guest arguments. The CLI exports at
+most 16 MiB from a successful run and preserves any existing destination.
+The Run panel shows export errors in the worker output.
+
+The CLI resolves `.` and `..` in export sources against the synthetic C:
+root. A parent component at that root stays there. For example,
+`C:\scratch\..\guest-export.bin` names the same file as
+`C:\guest-export.bin` even if `scratch` has never existed.
+
+To exercise this path with the original file-writing guest, build it with
+`sh tests/compat_fixtures/build-guest-file-export.sh "$PWD/artifacts/app-guest-export"`,
+then set `XENORA_GUEST_FILE_EXPORT_FIXTURE="$PWD/artifacts/app-guest-export/guest-file-export.exe"`
+and `XENORA_CLI="$PWD/build/Xenora.app/Contents/MacOS/xenora-cli"` when running
+`scripts/build-app.sh --test`.
 
 The Metal HUD switch (View > Show Metal HUD, Shift-Command-H, or the Display
 section) is off by default and is stored in the app's defaults as
@@ -1411,3 +3110,538 @@ yet and `xenora run` takes `--metal-hud` for the embedded fixtures only, so
 for a program the switch turns on tracing instead. Apple's Metal Performance
 HUD cannot attach to these frames, which are read back from offscreen Metal
 targets and drawn as images.
+
+### Native app frame journal
+
+The original guest for the app's persistent frame loop opens
+`C:\xenora-app-frames.bin` on its synthetic drive. The guest keeps the file
+open across frame requests and pauses, seeks back to the beginning during
+teardown, checks its readback, and closes the file before confirming
+completion. The host derives the expected journal from accepted frames and
+the directions sampled at frame admission. A successful run requires an
+exact match and no remaining runtime handles at the guest's confirmation.
+
+The app shows the verified record count after the loop finishes or stops. C callers can
+read the finalized bytes through `xenora_session_frame_loop_journal` from the
+same session. Each byte represents one frame. Its low two bits identify the
+column, and the other bits are `0x10` for standard mode or `0x20`, `0x24`,
+and `0x28` for interactive neutral, right, and left respectively. A clean
+stop before the first frame produces a valid empty journal. Active or failed
+loops have no finalized journal. A short buffer receives the required size
+without receiving partial contents. The journal never uses the host filesystem.
+
+### Module file names
+
+`GetModuleFileNameA` and `GetModuleFileNameW` answer the path the program was
+started with - the same string the command line is built from - for a null
+module handle or the main image base. A small buffer receives the documented
+truncation form: what fits, terminated, with the capacity itself as the
+answer and ERROR_INSUFFICIENT_BUFFER. A foreign module fails with
+ERROR_MOD_NOT_FOUND because no library is ever loaded into the address
+space as an image. This is implemented behaviour verified through the unit
+tests. Nothing here was compared with Windows or with an Xbox console.
+
+### Guest registry preferences
+
+Each guest starts with an empty in-memory `HKEY_CURRENT_USER` tree.
+`RegCreateKeyExW` creates the named key and any missing parents. The
+three-argument `RegOpenKeyW` and `RegOpenKeyExA/W` open existing keys by
+case-insensitive names. `RegOpenKeyW` with a null or empty subkey returns the
+same handle. The extended forms return a new handle for an open named key.
+`RegCloseKey` releases an open handle. Keys and values last for the guest run.
+
+`RegSetValueExW` writes `REG_DWORD` values and `RegQueryValueExA/W` reads them.
+A null or empty value name addresses the default value. Named-key handles need
+the requested query or set access for that operation. Size-only queries report
+four bytes. A short data buffer returns `ERROR_MORE_DATA` and the required size.
+Missing keys and values return `ERROR_FILE_NOT_FOUND`.
+
+The store is isolated from the host and starts empty for a fresh guest.
+It supports up to 128 keys including the root, 256 DWORD values, 128 live
+handles and 32 key levels. Name reads are bounded to 1,024 UTF-8 bytes or UTF-16
+code units. Narrow calls use the guest's synthetic UTF-8 encoding. Names use
+simple Unicode uppercase matching. Both WOW64 selectors address the same
+synthetic view and specifying them together returns `ERROR_INVALID_PARAMETER`.
+Other predefined roots remain empty. Both normal and volatile creation options use
+the guest-run lifetime. Custom security descriptors and additional value types
+are unsupported. An original AMD64 PE verifies creation, reopening, queries,
+handle lifetime and fresh-session isolation locally on Apple Silicon.
+
+### Memory mappings
+
+`CreateFileMappingA/W` support paging-file-backed shared memory only:
+`INVALID_HANDLE_VALUE` creates an object tracked in the central handle
+table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
+serving content writes could not reach. `MapViewOfFile` allocates the
+zero-filled view fresh pages document; views from offsets or at chosen
+addresses are not modelled. `UnmapViewOfFile` releases the view.
+
+### Host archive streaming
+
+The independent `xenora-streaming` crate accepts the original `XSTRM01` synthetic
+chunk archive format, with stored bytes, zlib, raw DEFLATE and raw LZ4. CPU
+decoding validates exact framing and lengths before returning an owned output
+of at most 64 MiB. `AssetFile` retains an explicitly opened regular file and
+supports positioned reads of at most 128 MiB within its captured size. An
+`ArchiveQueueFactory` owns up to sixteen queues with up to 256 entries apiece
+and a shared 128 MiB pending encoded-byte budget. The caller stages requests,
+submits batches and processes one completion at a time, in priority order and
+FIFO order within a queue. Fence and event markers follow earlier requests,
+including failures. Errors retain the first failure and a count until retrieval.
+Host signal waits have a 60-second maximum.
+
+A separate DirectStorage-style host model in the same crate adds memory-only
+`StorageFactory` queues with priorities, capacity and byte budgets, automatic
+half-capacity request submission, cancellation tags, fence/event/status markers
+and first-failure records. It decodes independent zlib, raw DEFLATE, raw LZ4 and
+LZ4-frame payloads. Focused tests include 10,000-cycle queue and request churn
+with post-cycle budget checks. The model is caller-driven and deterministic,
+has no COM or guest registration, no GPU destination and no authentic Xbox
+`IDStorage*X` ABI. Its exact boundary and unsupported contracts are documented
+in
+[DirectStorage-style host streaming](runtime/directstorage.md).
+
+The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. Focused negative stress covers exhaustive short prefixes, deterministic byte corruption and 10,000 repeated decode cycles. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; GDeflate integration with the DirectStorage host queue remains a separate task.
+
+The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
+successful CPU decode. The separate `metal-codecs` feature runs exact archive
+decoding on Metal compute with 16 MiB aggregate input/output limits and bounded
+chunk work. The `metal-io` feature loads Apple-compressed zlib and LZ4 files
+through native Metal I/O, with runtime capability checks, up to sixteen active
+requests and a ten-second completion deadline. Native I/O uses Apple's own
+compression container. That path has experienced intermittent low-priority LZ4
+timeouts. The original archive scheduler and its decoder paths have no guest
+file binding, DirectStorage COM interface or authentic Xbox archive ABI.
+
+Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
+Metal device, the feature suite is
+`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
+
+### Host save containers
+
+The independent `xenora-save` crate implements a local provider/container/blob
+persistence model informed by public XGameSave documentation. It validates the
+documented container-name grammar, publishes containers after their first
+submitted update, supports multi-blob writes and deletes in one atomic update,
+and enforces a 16 MiB per-blob and per-update payload bound plus a default
+256 MiB provider quota. Committed containers use an original integrity-checked
+snapshot file replaced atomically. Its checksum covers the structural header
+fields as well as blob entries; failures leave the prior committed snapshot
+unchanged and corrupt snapshots fail closed. Concurrent commits for one
+provider are serialized.
+
+The host API additionally caps one serialized container at 64 MiB, each
+container at 1024 blobs and one provider at 1024 committed containers. Blob
+names are bounded to printable ASCII because the reviewed public pages do not
+define a complete blob character set. Container deletion is refused while a
+handle or update is open. There is no guest `XGameSave` registration,
+Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
+format or commercial-title compatibility. See `docs/runtime/save.md`; run the
+suite with `cargo test --locked -p xenora-save`.
+
+### Deterministic local user profiles
+
+The independent `xenora-profile` crate provides host-only local profile
+fixtures informed by public XUser documentation. A validated directory holds
+at most sixteen synthetic users, assigns session-local IDs, exposes bounded
+modern/classic gamertag components with exact UTF-8 buffer-size behavior, and
+reports fixture locale/region metadata. Handle duplication, user comparison,
+independent closure and directory-wide expiry are race-free, with at most 256
+live handles.
+
+The crate does not implement guest `XUser` registration, Xbox Live network
+authentication, account UI, real Microsoft account identity, tokens or any
+privilege elevation. Those operations fail explicitly. Fixture keys are not
+XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
+synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
+run the suite with `cargo test --locked -p xenora-profile`.
+
+### Read-only package VFS
+
+The independent `xenora-package-vfs` crate maps bounded Windows-style drive
+paths onto explicitly mounted host package directories. An immutable table holds
+up to sixteen ASCII drive mounts, rejects duplicate drives, resolves components
+case-insensitively, accepts both slash forms as separators, and refuses
+drive-relative paths, host absolute paths, `.`/`..` traversal, control
+characters, symlinks and escapes outside a mount. Only regular files up to
+64 MiB open; one table supports 256 live handles and a 128 MiB concurrent-read
+memory budget. Handles close independently and expire when the VFS closes.
+Tests include deterministic adversarial path inputs and 10,000-cycle open/close
+churn.
+
+This is not guest Win32 file-service registration, writable storage, package
+compression/encryption, or an authentic Xbox package format. Unicode lowercase
+matching is a documented host approximation rather than exact NTFS case-mapping
+evidence. See `docs/runtime/package-vfs.md`; run the suite with
+`cargo test --locked -p xenora-package-vfs`.
+
+### Chunked streaming acceptance guest
+
+`tests/compat_fixtures/stream_archive.c` is an original freestanding witness
+for the bounded overlapped-I/O and paging-backed mapping services. It creates
+a synthetic archive in the guest file system, associates the overlapped file
+with a completion port, writes four compressed chunks and then the header at
+explicit offsets, rereads and validates the header to obtain chunk lengths,
+reads the chunks back and drains the completion packets FIFO. It decompresses
+1,600,500 compressed payload bytes into a shared 2 MiB paging-backed view
+on four guest threads and verifies independently derived 64-bit FNV-1a
+checksums ([RFC 9923](https://www.rfc-editor.org/rfc/rfc9923.html)).
+`crates/loader/tests/guest_stream_archive.rs` builds the witness from source
+and runs it under scheduler quanta 1 and 64. The current service slice
+completes these overlapped transfers immediately before queueing their
+packets; the witness exercises the asynchronous completion contract and
+cooperative multi-thread interleaving, not deferred device I/O, host-parallel
+execution or host file-system access.
+
+### Process creation
+
+`CreateProcessA/W` support one bounded re-execution shape. The child image
+must name the retained root executable; another image fails honestly rather
+than inventing a second program. The call captures the command line, selected
+standard handles and environment, returns process and thread handles, and
+does not run the child immediately. Execution is deferred until the parent
+waits on the child or consumes a pipe it feeds. `STARTF_USESTDHANDLES`
+selects redirected standard handles; otherwise the parent's defaults are
+used. `CREATE_UNICODE_ENVIRONMENT` selects UTF-16 for an explicit
+environment block independently of the narrow or wide entry point, while a
+narrow block is used when the flag is clear. An explicit block replaces the
+child's inherited environment; a null block pointer preserves inheritance.
+Xenora reads at most 32,768 bytes of that block, including terminators, and
+rejects an unterminated or oversized block. The original portable guests in
+`crates/loader/tests/guest_createprocess.rs` and
+`crates/xtre/tests/self_spawn.rs` verify redirected pipes, child status,
+explicit environment selection and null-block inheritance. This remains a
+synthetic process model, not general Windows process creation. Nothing here
+was compared with Windows or with an Xbox console.
+
+## XNetworking connectivity, statistics, configuration and preferred-port queries
+
+`xgameruntime.dll!XNetworkingGetConnectivityHint` writes the documented 16-byte `XNetworkingConnectivityHint`: three little-endian 32-bit fields followed by four one-byte boolean fields. Xenora reports `networkInitialized` as true because its bounded networking facility exists, `connectivityLevel` as `None` (1), `connectivityCost` as `Unknown` (0), and `ianaInterfaceType` as IANA `softwareLoopback` (24). The data-limit and roaming booleans are false. This is the honest state of the current machine: it has process-local loopback sockets but no external network route, DNS, proxy, TLS or Internet connectivity truth. The query must not be read as evidence that a title endpoint is reachable.
+
+`xgameruntime.dll!XNetworkingQueryStatistics` accepts the three documented TCP queued-receive-buffer statistic type values 0, 1 and 2. Each writes exactly the documented 40-byte `XNetworkingTcpQueuedReceivedBufferUsageStatistics` structure: current, peak, total, configured-maximum-drop and any-failure-drop byte counters. Xenora has no kernel-mode TCP queued-receive-buffer allocator, so all five counters are honestly zero. These counters do not describe the process-local loopback stream FIFOs in Xenora's Winsock model and do not imply external network capability. Bytes beyond the exact 40-byte substructure are preserved, as the public union contract requires.
+
+`xgameruntime.dll!XNetworkingQueryConfigurationSetting` accepts the three documented maximum TCP queued-receive-buffer setting values 0, 1 and 2 and writes one little-endian `uint64_t`. Zero is the exact limit of this machine rather than the documented Xbox default, because Xenora has no configurable kernel-mode TCP queued-receive-buffer allocator. `XNetworkingSetConfigurationSetting` is absent rather than pretending that a write can reshape the network implementation.
+
+`xgameruntime.dll!XNetworkingQueryPreferredLocalUdpMultiplayerPort` writes exactly one host-endian `uint16_t` containing UDP port 3074, the documented default preferred local multiplayer port. In Xenora this is a fixed property of the process-local loopback network machine: the implementation has no external route, UPnP negotiation, NAT classification, user network-settings override or fallback decision. The value can be used for a loopback UDP bind, but it is not evidence of router configuration, external reachability or Xbox network behavior.
+
+A null, unmapped or partially unwritable output pointer returns `HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)` and writes no success result. Unknown statistic or configuration values return the same invalid-argument `HRESULT` without modifying the output. Registration, change callbacks, security-information queries, asynchronous preferred-port queries and configuration mutation are not implemented. This is locally verified behavior only; it has not been compared with Windows or Xbox hardware.
+
+Sources: [XNetworkingGetConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkinggetconnectivityhint), [XNetworkingConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingconnectivityhint), [XNetworkingConnectivityLevelHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconnectivitylevelhint), [XNetworkingQueryStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerystatistics), [XNetworkingStatisticsType](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingstatisticstype), [XNetworkingTcpQueuedReceivedBufferUsageStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingtcpqueuedreceivedbufferusagestatistics), [XNetworkingQueryConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingqueryconfigurationsetting), [XNetworkingConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconfigurationsetting), [XNetworkingQueryPreferredLocalUdpMultiplayerPort](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerypreferredlocaludpmultiplayerport), and [network initialization and connectivity](https://docs.xbox.com/build/console-features/networking/initialization-connectivity-networking).
+
+## Opt-in synthetic Gaming Runtime lifecycle
+
+`services::gaming_runtime::register_synthetic_lifecycle` registers partial
+`XGameRuntimeInitialize` and `XGameRuntimeUninitialize` services separately
+from standard services. This models one linked library: repeated initialize
+calls succeed without adding references, and teardown releases that library.
+Open GDK queue handles make teardown terminal; future initialization returns
+`E_GAMERUNTIME_UNINITIALIZE_ACTIVEOBJECTS` (0x89240105).
+
+Microsoft documents two layers: library initialization is idempotent, while
+the underlying DLL counts references from libraries. Xenora does not load
+that DLL, implement multi-library reference counts, or expose
+InitializeWithOptions. Existing queue operations retain their separate
+bounded contract. Leaked queue handles remain usable under that contract.
+Concurrent initialization and teardown remain unverified. The queue lock is
+held through teardown so the active-object snapshot stays consistent during
+the transition. Xbox startup remains unverified.
+
+The lifecycle unit suite builds the original Scarlett fixture with native
+ARM64 tools and executes it through the normal startup API twice, checking
+binding, exit status and empty output. The runtime-services suite calls bound
+lifecycle and queue imports through translated guest code, checking
+closed-handle recovery and terminal active-object failure. These are local
+synthetic checks. Independent runtime acceptance remains pending.
+
+Sources: [Initialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitialize),
+[Uninitialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeuninitialize),
+[InitializeWithOptions](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitializewithoptions).
+
+## XTRE application startup orchestration
+
+`xenora_xtre` adds a host-side orchestration API over the existing loader,
+service registry, cooperative scheduler and opt-in Gaming Runtime lifecycle.
+The name XTRE identifies this orchestration layer; it is not an Xbox runtime
+and does not authenticate a title.
+
+`ApplicationConfig::single(name, image, expected_exit_code)` describes one
+caller-supplied PE32+ executable with no companion modules. Callers may add
+`ModuleImage` values, choose a `GuestLayout`, set an entry `step_budget` of
+`1..=10_000_000`, set an optional cooperative quantum of `1..=4096`, opt into
+the synthetic Gaming Runtime with `gaming_runtime`, select an optional logical
+storage scope with `with_storage_scope`, select a graphics backend with
+`with_graphics_backend`, and declare the expected process exit status. A
+storage scope is 1 to 64 ASCII letters, digits, hyphens or underscores.
+`GraphicsBackend` is `none`, `reference` or `metal`. `validate` rejects empty
+or path-like names, duplicate image names, wrong PE kind, images over 64 MiB, a
+package over 256 MiB, an unaligned or overflowing guest layout, an invalid
+storage scope and out-of-range budgets before any session exists. Bytes come
+from the host; this layer performs no host filesystem search,
+console-container inference or title authentication.
+
+`RuntimeSession::new(config)` creates one isolated `ServicesState` with a
+deterministic clock and the logical application name as the guest command
+line. A selected storage scope is published to the guest as the
+`XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
+never converted to a host path. A selected `Metal` backend installs the
+existing `xenora::hosted_graphics::install_metal` adapter before launch and
+fails session creation if no native device is available. That adapter installs
+both flat and translated textured renderers, so guest texture sampling uses the
+same production path as the CLI. `Reference` selects the deterministic software
+rasterizer. `RuntimeSession::state()` exposes that
+same state to host integrations.
+`RuntimeSession::launch(self)` or the convenience function `run(config)`
+register standard services, optionally register `register_synthetic_lifecycle`,
+select single-image or explicit-package startup, and stop at the first
+observable failure. A session is consumed by launch; a later attempt needs a
+fresh session, and one session cannot observe another's handles, task queues,
+command line or Gaming Runtime state.
+
+`xenora::persistent_session` owns the authored persistent-session ABI shared
+by the CLI worker and XTRE. It registers `XenoraSessionNextInput`,
+`XenoraSessionPresent` and `XenoraSessionFinish` from
+`xenora-session-v1.dll`, checks that only the main guest thread calls them,
+validates the four-byte `XenoraSessionNextInput` destination before publishing
+Ready or reading a host request, requires one bounded presentation per input,
+and refuses to finish while any runtime handle is open. The CLI translates the
+same host operations to its worker pipes; XTRE does not define a second
+protocol.
+
+`PersistentInputs::new()` builds a host-owned queue with `input`, `inputs` and
+`stop` methods. `PersistentSession::new(config, inputs)` requires the
+`reference` or `metal` graphics backend and binds that queue to the shared
+protocol. `state()` exposes the same `ServicesState` before launch for journal
+or frame inspection; `launch()` runs the guest until it consumes the stop
+request and returns a `PersistentReport` with the ordinary `StartupReport` and
+each captured `PersistentFrame`. A guest that asks for input after the stop
+request, presents at the wrong boundary, uses the wrong backend, omits a
+presentation, or finishes with open handles stops at the first
+`persistent-session-abi` failure. The queue accepts at most 64 inputs.
+
+The native app and `xenora-pe-session` accept any bounded guest PE the user
+selects without asking for an executable or companion SHA-256. The CLI still
+accepts `--sha256` and a per-`--package` digest as optional caller-supplied
+integrity checks; a mismatch is an explicit refusal, not an authorization
+gate. Omitting a pin does not relax PE parsing, module role checks, the
+combined 64 MiB input bound, regular-file reads, import and mapping budgets,
+the session ABI, step and phase deadlines, or handle cleanup. The frame
+SHA-256 in the worker transcript verifies returned pixels, not the executable.
+No ownership, acquisition or provenance prompt is part of file loading.
+
+`StartupReport` records the application name, module count, Gaming Runtime
+flag, optional storage scope, graphics backend, ordered milestones, total
+bound imports, completed TLS callbacks, instructions executed, final
+`ExitReason`, numeric exit status, open-handle count and captured standard
+streams. `Milestone::kind()` uses stable strings: `config-validated`,
+`services-prepared`, `storage-scope-prepared` when a scope is selected,
+`graphics-prepared` when a backend is selected, `parsed`, `mapped`,
+`relocated`, `imports-bound`, `tls-completed`, `entering`, `exited` and, for a
+package, `package-initialized` and `package-shutdown`. The
+single-image path reports
+all loader bindings, including host services. The package path adds host-service
+dispositions to the loader's package-export slot count because those bindings
+occupy the same import address table but are reported in a different list.
+
+`summary_json` is a compact machine-readable summary. Its `exit_reason` uses a
+fixed vocabulary such as `process-exit`; the loader's human-facing `ExitReason`
+display text remains available in the `exited` milestone but is not a stable
+ABI. A `FirstFailure` reports a `FailurePhase` of `config`, `services`,
+`package`, `imports`, `initialization`, `execution` or `shutdown`, a stable code
+and a message. It never substitutes a later error for the first one, and an
+unexpected exit, a dirty module detach, an unresolved import or a leftover guest
+handle is a failure rather than silent success.
+
+The original `fixtures/pe/xtre-startup.cpp` is built by
+`fixtures/pe/build-xtre-startup.sh --check` with native ARM64 tools and an
+x86-64 PE32+ guest target. It drives the documented XAsync provider operations
+`Begin` (0), `DoWork` (1), `GetResult` (2) and `Cleanup` (4) through the merged
+`xgameruntime.dll` protocol, checks the completion callback and payload, and
+uses the opt-in Gaming Runtime lifecycle. Cancel (3) is not exercised. The
+acceptance suite also reuses the original multi-DLL package fixture and covers
+invalid configuration, an exit-status mismatch and an unresolved package export.
+Five tests in `crates/xtre/tests/startup_slice.rs` pass locally after rebasing
+onto current main (`a1b69294`).
+
+The original `fixtures/pe/xtre-storage.cpp` is built by
+`fixtures/pe/build-xtre-storage.sh --check`. It reads
+`XENORA_STORAGE_SCOPE`, creates `C:\xtre-storage-<scope>`, writes and rereads
+a sixteen-byte journal through `ucrtbase.dll` file services, and exits with the
+first failed check. The host verifies the journal through the session's
+`ServicesState` and checks that a second session cannot see the first session's
+directory. Four tests in `crates/xtre/tests/storage_scope.rs` cover two
+isolated scopes, the maximum scope length, a missing scope and invalid scope
+names. The fixture declares
+seven imports: `GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`,
+plus `_mkdir`, `_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
+
+The existing original `fixtures/pe/package-scene` package is the graphics
+acceptance fixture. Its executable and provider DLL draw two frames through the
+standard graphics services and export 96 bytes to `C:\package-frames.bin`; the
+host checks the export and the last `FramePresentation` through
+`ServicesState`. `crates/xtre/tests/graphics_startup.rs` covers the reference
+backend twice, the native Metal backend behind an `ignored` GPU test, a rejected
+provider DLL and backend-name validation. The reference case ran locally in the
+ordinary CPU suite and the native Metal case passed locally on Apple Silicon.
+
+This slice has no native launcher, CLI command or app UI. Scoped storage is a
+directory on the synthetic in-memory `C:` drive, not a host filesystem mapping;
+it has no persistence beyond the session and no quota separate from the drive.
+Headless Metal startup is covered; a native window, a first-frame host loop and
+the persistent interactive session remain in their separate lanes; dynamic
+module load/unload and wider C/C++ runtime completion remain with their owners. The full loader
+robustness suite still fails in debug on merged XAsync unchecked pointer
+arithmetic at `crates/loader/src/services/xasync.rs:269`, whose fix belongs to
+the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
+not mask that defect. No Xbox startup, hardware execution, authenticated SDK
+material, commercial title, independent acceptance or game compatibility is
+claimed.
+### Native cross-queue shared-event timelines (#2182)
+
+`NativeCompute::new_timeline_scheduler` creates an original `MetalTimeline`
+with separate compute, render and copy/upload command queues on the same native
+Metal device. Each queue owns one `MTLSharedEvent`. Successful submissions
+signal monotonically increasing nonzero values beginning at one; a submission
+may wait on as many as eight dependency values already issued by the same
+scheduler. The scheduler serializes reservation and commit order within each
+queue and also makes each command wait for the preceding value on its own
+shared event, so a later scalar signal cannot falsely satisfy a wait for
+earlier overlapping work, while different queues may still progress
+concurrently. At most sixteen committed or
+reserved command buffers may be incomplete. Foreign scheduler
+dependencies, zero or reserved values, excess dependencies and exceeding the
+in-flight bound are explicit validation errors.
+
+The encode callback receives a normal retained-reference `MTLCommandBuffer`,
+encodes its own trusted commands and must not commit it. Xenora encodes the
+requested event waits before the callback and the queue-timeline signal after
+it, then performs the single commit. Metal therefore retains command resources
+until execution completes; dropping a source buffer after submission is valid.
+The callback is trusted low-level Metal encoding, not a guest command language,
+shader compiler, resource-state model or display-composition contract.
+
+`MetalTimelineSubmission` exposes the queue and monotonic value and produces a
+dependency token for later submissions. `wait` uses a bounded one-second host
+wait. `wait_timeout` accepts a shorter explicit budget, is retryable after a
+timeout, and collects a terminal result exactly once. Collected results include
+queue, value, host round-trip time, wait time and an optional Metal GPU timestamp
+span when the runtime publishes usable timestamps. These are correctness-gated
+hooks for controlled benchmarks, not benchmark results or evidence of display
+presentation. Completed-value queries read the shared events directly. Dropping
+a token before completion does not cancel GPU work; the entry is abandoned and
+retired when terminal, bounding resource lifetime without hiding errors from a
+caller that still owns a token.
+
+The native tests use trusted authored integer kernels, a buffer copy and a small
+RGBA8 render target. They check an asynchronous compute -> copy/upload -> render
+-> compute chain by exact CPU readback, retryable timeout behavior, validation
+failures, the sixteen-command bound, retained-resource lifetime, and concurrent
+cross-queue stress retirement under Metal API/GPU validation. They are synthetic
+local verification only. They do not implement Xbox graphics fences, guest
+presentation, a command-list scheduler, game execution, independent acceptance
+or a performance claim.
+## Apple Silicon UMA zero-copy buffers (`xenora_metal::uma`)
+
+`UmaSharedBuffer` wraps 16 KiB VM-page-aligned host memory directly as a
+`StorageModeShared` `MTLBuffer` via
+`newBufferWithBytesNoCopy:length:options:deallocator:` (`deallocator = nil`):
+
+- Requires `MTLDevice::hasUnifiedMemory()`, non-zero size within
+  `MAX_UMA_BUFFER_BYTES` (`64 MiB`), and exact multiples of
+  `APPLE_VM_PAGE_SIZE` (`16 KiB`) for `allocate_exact_pages`.
+- Owns both the `Retained<MTLBuffer>` (dropped first) and the host
+  `PageAlignedBacking` allocation (freed second) so Metal never outlives the
+  mapped host pages.
+- `NativeCompute::dispatch_uma_words` enforces bounds and executes synchronously
+  with `waitUntilCompleted` so host and GPU accesses are cleanly ordered without
+  staging copies or readback blits. Asynchronous guest-timeline pipelining and
+  arbitrary caller-owned raw pointer borrowing remain outside this interface.
+
+## Persistent compute pipeline binary archives (`xenora_metal::archive`)
+
+`PipelineBinaryArchive` wraps Apple `MTLBinaryArchive` with bounded host persistence:
+
+- File hygiene: rejects empty paths, symlinks at the target path, non-regular files, and archives exceeding `MAX_ARCHIVE_BYTES` (`64 MiB`), and writes via an atomic sibling temporary file rename (`serializeToURL_error` + `fs::rename`).
+- Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
+- Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
+
+
+### Native bounded presentation surfaces (#2181)
+
+`xenora-metal` exposes `MetalPresenter`, an original bounded presentation
+contract for native ARM64 macOS. A surface is either a configured
+`CAMetalLayer`/`CAMetalDrawable` target using BGRA8Unorm, or a headless
+ring of shared RGBA8Unorm textures. Apple's layer-supported formats are
+listed in [CAMetalLayer.pixelFormat](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat). Constructors accept dimensions from 1 through 4096 pixels per
+axis. Frame numbers start at one, and one `MTLSharedEvent` tracks the ordered
+GPU work. Each encoded command waits for the preceding signal. Before frame
+`n` is acquired, the presenter checks that frame `n - 3` reached a successful
+terminal command status; at most three frames are in flight. The
+`completed_sequence` value advances through the contiguous prefix of
+successfully completed commands, even if later event signals arrive earlier.
+A timeout preserves the submitted command records for retry. A texture may
+be reused after completion. The command wait budget is one second per call, and
+failed or unavailable layer acquisition returns an explicit error.
+Layer surfaces may be resized to zero while a native view is minimized;
+acquisition then returns an explicit drawable-loss error. Resize first waits for already
+submitted frames so the three-frame bound survives the target exchange, then
+recreates the headless ring or updates the layer drawable size. `flush` waits
+for all submitted frame numbers and checks terminal command status.
+`finish_and_wait` also uses the bounded completion check. The unsafe RGBA8
+readback helper requires synchronized, non-mutating access and rejects
+mismatched format, storage, texture type, mip count, array length, depth,
+sample count and extent before calling Metal. Event completion
+records GPU work and provides no display-compositor evidence.
+
+The CLI example `xenora present --mode headless` renders authored RGBA8 clear
+frames into the headless ring and checks exact CPU readback. On native macOS,
+`xenora present --mode window` attaches the layer to a small AppKit window,
+pumps window events, applies bounded positive or zero resize dimensions,
+submits authored color frames and flushes before shutdown. These examples are
+synthetic host-authored frames only: they do not execute a game, do not use a
+compatibility layer, and make no display-compositor, Xbox hardware or
+independent-acceptance claim.
+
+The native adapter adds `objc2-app-kit` and `objc2-quartz-core` 0.3.2. The
+locked registry manifests declare Zlib OR Apache-2.0 OR MIT and identify
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`](https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b).
+MIT is the selected option. Preserve the existing [upstream licensing notice](../licenses/objc2-LICENSE.md)
+and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
+[redistribution review](licenses.md#runtime-redistribution-review) records the
+remaining SDK and earlier-attribution questions. No Apple SDK files ship here.
+
+Class A local synthetic evidence: ten focused native Metal tests, including
+three asynchronous submissions and incompatible metadata refusal, passed
+with API and GPU validation enabled. The headless command checked 350 exact
+RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
+CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
+command fault and physical display output were not exercised.
+
+
+## Host GameInput-style input snapshots (`xenora_gameinput`)
+
+`GameInputHost` is a host-only deterministic input model with explicit synthetic
+keyboard, mouse and gamepad devices, bounded printable display names, monotonic
+connection IDs and lifecycle metadata. Producers publish immutable microsecond-
+timestamped state snapshots; per-device timestamps cannot regress and payload
+kinds must match device kinds. Reading queries expose current, next, previous
+and at-or-before-time lookup over bounded retained history. Device lifecycle
+callbacks are registered by token, independently queue at most 256 events and
+are invoked only outside the input-state lock by explicit dispatch. At most 16
+devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
+registration, physical HID capture, XInput shaping/rumble, aggregate devices,
+keyboard-layout translation and commercial-title behavior remain unsupported.
+
+## Synthetic frame pipeline (`xenora_frame`)
+
+`xenora-frame` is the boundary between the guest runtime and its renderers. It
+has no dependencies. `Op` describes a texture upload, a clear, a render pass of
+`Draw`s or a texture readback; a `FrameBackend` owns texture contents and
+executes ops in order, and `validate_op` is the shared admission rule every
+backend applies to the whole submission before executing any of it. Buffers are
+not backend objects: the loader resolves each vertex, index and constant range
+into an immutable `BufferSlice`, and gives default-heap contents a cache key
+that never names two contents. `SoftwareBackend` is the reference;
+`xenora_metal::frame::MetalFrameBackend` is the native implementation and
+shares no rendering code with it. The guest ABI is described in
+[Guest frame pipeline](runtime/guest-frame.md). The programs are authored for
+Xenora; this interface makes no console compatibility claim.

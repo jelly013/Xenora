@@ -2,16 +2,20 @@
 
 //! Process startup for trusted, original PE32+ fixtures.
 
+use std::ops::Range;
+
 use crate::dbt::DbtMetrics;
-use crate::tls::TlsError;
+use crate::tls::{TlsError, setup_tls_avoiding};
 use crate::{
     CpuState, DbtEngine, ExecutionResult, ExitReason, ImportRegistry, LoadedImage, MemoryError,
     MemoryPermissions, ParsedPe, PeError, RelocationReport, apply_relocations,
-    execute_tls_callbacks, parse_tls_directory, setup_tls,
+    execute_tls_callbacks, parse_tls_directory,
 };
 
-const STACK_SIZE: usize = 64 * 1024;
-const JIT_CAPACITY: usize = 1024 * 1024;
+/// Minimum startup stack and the fixed stack used by explicit packages.
+pub(crate) const STACK_SIZE: usize = 64 * 1024;
+const STACK_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
+const MAX_HOSTED_STACK_RESERVE: u64 = 8 * 1024 * 1024;
 const RETURN_SENTINEL_PAGE_SIZE: usize = 0x1000;
 /// The TEB is placed this far above the TLS base and spans two 4 KiB pages.
 const TEB_OFFSET: u64 = 0x10000;
@@ -20,14 +24,53 @@ const TEB_SIZE: usize = 0x2000;
 const TEB_STACK_BASE: u64 = 0x08;
 const TEB_STACK_LIMIT: u64 = 0x10;
 const TEB_SELF: u64 = 0x30;
-const TEB_TLS_POINTER: u64 = 0x58;
+pub(crate) const TEB_TLS_POINTER: u64 = 0x58;
 
 /// Guest addresses reserved by the fixture harness.
 pub struct StartupLayout {
     pub image_base: u64,
-    /// End of the fixture stack. Must be 16-byte aligned.
+    /// End of the fixture stack. Must be 16-byte aligned. Single-executable
+    /// startup maps the PE reserve eagerly, with a 64 KiB minimum and an
+    /// 8 MiB limit. The runtime does not grow the stack through guard pages.
     pub stack_top: u64,
     pub tls_base: u64,
+}
+
+impl StartupLayout {
+    /// Derive the initial stack bounds without mapping guest memory.
+    ///
+    /// Pass the executable bytes for single-image startup, which uses the PE
+    /// stack reserve. Pass `None` for an explicit package's fixed stack.
+    pub fn stack_range(&self, executable: Option<&[u8]>) -> std::io::Result<Range<u64>> {
+        let stack_size = if let Some(bytes) = executable {
+            let (_, stack_sizes) = ParsedPe::parse_with_stack_sizes(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            hosted_stack_size(stack_sizes)?
+        } else {
+            STACK_SIZE
+        };
+        thread_stack_range(self.stack_top, stack_size).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the guest stack underflows address zero",
+            )
+        })
+    }
+
+    /// Return the thread-local storage array bounds if they fit.
+    pub fn tls_array_range(&self) -> Option<Range<u64>> {
+        Some(
+            self.tls_base
+                ..self
+                    .tls_base
+                    .checked_add(crate::tls::TLS_ARRAY_SIZE as u64)?,
+        )
+    }
+
+    /// Return the Win64 thread environment block bounds if they fit.
+    pub fn teb_range(&self) -> Option<Range<u64>> {
+        thread_teb_range(self.tls_base)
+    }
 }
 
 pub struct StartupResult {
@@ -87,11 +130,11 @@ pub fn run_synthetic_startup_with_observer(
         layout,
         imports,
         entry_budget,
+        crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
         observe,
-        |engine, memory, entry_cpu, budget| {
-            let mut entry_cpu = entry_cpu.clone();
-            engine.run(&mut entry_cpu, memory, budget)
-        },
+        #[cfg(test)]
+        |_| {},
+        DbtEngine::run,
     )
 }
 
@@ -112,14 +155,42 @@ pub fn run_synthetic_startup_scheduled(
     state: std::sync::Arc<crate::services::ServicesState>,
     entry_budget: usize,
     quantum: usize,
+    observe: impl FnMut(StartupEvent),
+) -> Result<StartupResult, Box<dyn std::error::Error>> {
+    run_synthetic_startup_scheduled_with_budget(
+        bytes,
+        layout,
+        imports,
+        state,
+        entry_budget,
+        quantum,
+        crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+        observe,
+    )
+}
+
+/// Run scheduled startup with a caller-selected budget for mapped PE bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_synthetic_startup_scheduled_with_budget(
+    bytes: &[u8],
+    layout: StartupLayout,
+    imports: ImportRegistry,
+    state: std::sync::Arc<crate::services::ServicesState>,
+    entry_budget: usize,
+    quantum: usize,
+    mapped_image_budget: u64,
+    observe: impl FnMut(StartupEvent),
 ) -> Result<StartupResult, Box<dyn std::error::Error>> {
     run_startup_with(
         bytes,
         layout,
         imports,
         entry_budget,
+        mapped_image_budget,
+        observe,
+        #[cfg(test)]
         |_| {},
-        move |engine, memory, entry_cpu, budget| match crate::scheduler::Scheduler::new(
+        move |engine, entry_cpu, memory, budget| match crate::scheduler::Scheduler::new(
             std::sync::Arc::clone(&state),
             quantum,
         )
@@ -151,17 +222,35 @@ fn scheduled_exit_reason(outcome: crate::scheduler::Outcome) -> ExitReason {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum StartupStage {
+    ValidateLayout,
+    Parse,
+    Map,
+    Relocate,
+    RegisterExceptions,
+    BindImports,
+    SetupTls,
+    SetupExecution,
+    RunTls,
+    RunEntry,
+}
+
 /// The shared startup, with the entry point left to the caller to run.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn run_startup_with(
     bytes: &[u8],
     layout: StartupLayout,
     mut imports: ImportRegistry,
     entry_budget: usize,
+    mapped_image_budget: u64,
     mut observe: impl FnMut(StartupEvent),
+    #[cfg(test)] mut stage_finished: impl FnMut(StartupStage),
     run_entry: impl FnOnce(
         &mut DbtEngine,
+        &mut CpuState,
         &mut crate::memory::GuestMemory,
-        &CpuState,
         usize,
     ) -> ExecutionResult,
 ) -> Result<StartupResult, Box<dyn std::error::Error>> {
@@ -172,30 +261,42 @@ fn run_startup_with(
         )
         .into());
     }
-    // Reject an impossible layout before parsing or mapping anything.
-    let (stack_base, teb_base) = layout_regions(&layout)?;
-    let pe = ParsedPe::parse(bytes)?;
+    // Reject an impossible minimum layout before parsing or mapping anything.
+    layout_regions(layout.stack_top, layout.tls_base)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::ValidateLayout);
+    let (pe, stack_sizes) = ParsedPe::parse_with_stack_sizes(bytes)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::Parse);
     observe(StartupEvent::Parsed {
         sections: pe.sections.len(),
         entry_rva: pe.entry_point_rva,
     });
-    let mut image = pe.load_at_base(bytes, layout.image_base)?;
+    let stack_size = hosted_stack_size(stack_sizes)?;
+    let (stack_base, teb_base) =
+        layout_regions_with_stack_size(layout.stack_top, layout.tls_base, stack_size)?;
+    let mut image = pe.load_at_base(bytes, layout.image_base, mapped_image_budget)?;
+    let pe = &image.pe;
     let image_base_field = image.image_base_field;
     let memory = &mut image.memory;
     memory
         .fetch_instruction_byte(image.entry_point)
         .map_err(|_| PeError::InvalidEntryPoint)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::Map);
     observe(StartupEvent::Mapped {
         entry_va: image.entry_point,
     });
 
-    let relocations = apply_relocations(&pe, bytes, layout.image_base, memory)?;
+    let relocations = apply_relocations(pe, bytes, layout.image_base, memory)?;
     // The mapped optional header names the base the image is loaded at. This
     // is written after the relocations so that an entry aimed at the field
     // itself cannot leave it holding anything else.
     memory
         .write_u64_bypass(image_base_field, layout.image_base)
         .map_err(PeError::SectionMappingError)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::Relocate);
     observe(StartupEvent::Relocated {
         applied_dir64: relocations.applied_dir64,
     });
@@ -211,22 +312,51 @@ fn run_startup_with(
         memory,
     )
     .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))?;
-    let bound_imports = imports.bind_imports(&pe, bytes, layout.image_base, memory)?;
-    observe(StartupEvent::ImportsBound {
-        count: bound_imports,
-    });
-    let tls = parse_tls_directory(bytes, &pe)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::RegisterExceptions);
+    // This runtime commits the bounded stack up front. Claim it before TLS
+    // and import binding so their allocations cannot overlap its reserve.
+    memory.map_region(stack_base, stack_size, MemoryPermissions::READ_WRITE)?;
+    // The thread's TLS array, data block and environment block belong to
+    // thread initialization, which Windows performs before the process heap
+    // serves its first allocation. Binding imports allocates from the guest
+    // heap for service state, and the dynamic allocator scans upward from
+    // the same base the harness layout gives the TLS array, so the thread
+    // complex is claimed first: a heap allocation landing where the array
+    // belongs would otherwise fail the TLS setup of any image that uses
+    // static TLS, and the TEB of any image at all. The array exists for
+    // every thread, whether or not the image has a TLS directory.
+    memory.map_region(
+        layout.tls_base,
+        crate::tls::TLS_ARRAY_SIZE,
+        MemoryPermissions::READ_WRITE,
+    )?;
+    let tls = parse_tls_directory(bytes, pe)?;
     if let Some(tls) = &tls {
-        setup_tls(
+        setup_tls_avoiding(
             tls,
             layout.image_base,
             pe.image_base,
             memory,
             layout.tls_base,
+            Some(teb_base..teb_base + TEB_SIZE as u64),
         )?;
     }
-
-    memory.map_region(stack_base, STACK_SIZE, MemoryPermissions::READ_WRITE)?;
+    map_teb(
+        memory,
+        teb_base,
+        layout.stack_top,
+        layout.tls_base,
+        stack_base,
+    )?;
+    #[cfg(test)]
+    stage_finished(StartupStage::SetupTls);
+    let bound_imports = imports.bind_imports(pe, bytes, layout.image_base, memory)?;
+    #[cfg(test)]
+    stage_finished(StartupStage::BindImports);
+    observe(StartupEvent::ImportsBound {
+        count: bound_imports,
+    });
     // Keep guest code and data out of the page that holds the return
     // addresses the engine intercepts. An image or layout that already covers
     // it is refused here, and a later guest allocation there fails.
@@ -236,11 +366,11 @@ fn run_startup_with(
         MemoryPermissions::NO_ACCESS,
     )?;
 
-    map_teb(memory, teb_base, &layout, stack_base)?;
-
-    let mut engine = DbtEngine::new(JIT_CAPACITY)?;
+    let mut engine = DbtEngine::new_hosted()?;
     engine.set_import_registry(imports);
 
+    #[cfg(test)]
+    stage_finished(StartupStage::SetupExecution);
     let mut tls_cpu = CpuState::new(image.entry_point, layout.stack_top);
     tls_cpu.gs_base = teb_base;
     let mut tls_callbacks = 0;
@@ -269,6 +399,8 @@ fn run_startup_with(
         }
     }
 
+    #[cfg(test)]
+    stage_finished(StartupStage::RunTls);
     observe(StartupEvent::TlsCompleted {
         callbacks: tls_callbacks,
         native_steps: engine.metrics.instructions_executed,
@@ -299,7 +431,9 @@ fn run_startup_with(
     memory.write_u64_bypass(layout.stack_top - 40, crate::imports::ENTRY_RETURN)?;
     let mut entry_cpu = CpuState::new(image.entry_point, layout.stack_top - 40);
     entry_cpu.gs_base = teb_base;
-    let execution = run_entry(&mut engine, memory, &entry_cpu, entry_budget);
+    let execution = run_entry(&mut engine, &mut entry_cpu, memory, entry_budget);
+    #[cfg(test)]
+    stage_finished(StartupStage::RunEntry);
     Ok(StartupResult {
         image,
         relocations,
@@ -312,42 +446,76 @@ fn run_startup_with(
 
 /// Validate the harness layout and return `(stack_base, teb_base)`.
 ///
-/// The stack occupies `[stack_top - STACK_SIZE, stack_top)` and the TEB
-/// `[tls_base + TEB_OFFSET, + TEB_SIZE)`. Both ranges must fit in the address
-/// space and must not overlap each other.
-fn layout_regions(layout: &StartupLayout) -> Result<(u64, u64), MemoryError> {
-    let stack_base = layout
-        .stack_top
-        .checked_sub(STACK_SIZE as u64)
-        .ok_or(MemoryError::Overflow)?;
-    let teb_base = layout
-        .tls_base
-        .checked_add(TEB_OFFSET)
-        .ok_or(MemoryError::Overflow)?;
-    let teb_end = teb_base
-        .checked_add(TEB_SIZE as u64)
-        .ok_or(MemoryError::Overflow)?;
-    if teb_base < layout.stack_top && stack_base < teb_end {
+fn hosted_stack_size(sizes: crate::pe::PeStackSizes) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind};
+
+    if sizes.reserve != 0 && sizes.commit > sizes.reserve {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "PE stack commit {:#x} exceeds its declared reserve {:#x}",
+                sizes.commit, sizes.reserve
+            ),
+        ));
+    }
+    // Some original PE fixtures leave the reserve zero. Keep the historical
+    // minimum for them and cover any declared commit as well.
+    let reserve = sizes.reserve.max(sizes.commit).max(STACK_SIZE as u64);
+    if reserve > MAX_HOSTED_STACK_RESERVE {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "PE stack reserve {reserve:#x} exceeds the hosted limit {MAX_HOSTED_STACK_RESERVE:#x}"
+            ),
+        ));
+    }
+    Ok((reserve.div_ceil(STACK_ALLOCATION_GRANULARITY) * STACK_ALLOCATION_GRANULARITY) as usize)
+}
+
+/// Calculate the fixed minimum stack and TEB layout used by packages.
+pub(crate) fn layout_regions(stack_top: u64, tls_base: u64) -> Result<(u64, u64), MemoryError> {
+    layout_regions_with_stack_size(stack_top, tls_base, STACK_SIZE)
+}
+
+/// The stack and TEB ranges must fit in the address space and be disjoint.
+fn layout_regions_with_stack_size(
+    stack_top: u64,
+    tls_base: u64,
+    stack_size: usize,
+) -> Result<(u64, u64), MemoryError> {
+    let stack = thread_stack_range(stack_top, stack_size).ok_or(MemoryError::Overflow)?;
+    let teb = thread_teb_range(tls_base).ok_or(MemoryError::Overflow)?;
+    if teb.start < stack.end && stack.start < teb.end {
         return Err(MemoryError::OverlappingRegion {
-            base: teb_base,
+            base: teb.start,
             size: TEB_SIZE as u64,
         });
     }
-    Ok((stack_base, teb_base))
+    Ok((stack.start, teb.start))
+}
+
+fn thread_stack_range(stack_top: u64, stack_size: usize) -> Option<Range<u64>> {
+    Some(stack_top.checked_sub(stack_size as u64)?..stack_top)
+}
+
+fn thread_teb_range(tls_base: u64) -> Option<Range<u64>> {
+    let start = tls_base.checked_add(TEB_OFFSET)?;
+    Some(start..start.checked_add(TEB_SIZE as u64)?)
 }
 
 /// Map the Win64 TEB and write the fields the harness provides.
-fn map_teb(
+pub(crate) fn map_teb(
     memory: &mut crate::GuestMemory,
     teb_base: u64,
-    layout: &StartupLayout,
+    stack_top: u64,
+    tls_base: u64,
     stack_base: u64,
 ) -> Result<(), MemoryError> {
     memory.map_region(teb_base, TEB_SIZE, MemoryPermissions::READ_WRITE)?;
-    memory.write_u64_bypass(teb_base + TEB_STACK_BASE, layout.stack_top)?;
+    memory.write_u64_bypass(teb_base + TEB_STACK_BASE, stack_top)?;
     memory.write_u64_bypass(teb_base + TEB_STACK_LIMIT, stack_base)?;
     memory.write_u64_bypass(teb_base + TEB_SELF, teb_base)?;
-    memory.write_u64_bypass(teb_base + TEB_TLS_POINTER, layout.tls_base)
+    memory.write_u64_bypass(teb_base + TEB_TLS_POINTER, tls_base)
 }
 
 #[cfg(test)]
@@ -365,14 +533,14 @@ mod tests {
 
     #[test]
     fn valid_layout_places_stack_and_teb() {
-        let regions = layout_regions(&layout(0x2_0001_0000, 0x3_0000_0000));
+        let regions = layout_regions(0x2_0001_0000, 0x3_0000_0000);
         assert_eq!(regions, Ok((0x2_0000_0000, 0x3_0001_0000)));
     }
 
     #[test]
     fn stack_below_zero_is_rejected() {
         assert_eq!(
-            layout_regions(&layout(0x8000, 0x3_0000_0000)),
+            layout_regions(0x8000, 0x3_0000_0000),
             Err(MemoryError::Overflow)
         );
     }
@@ -381,7 +549,7 @@ mod tests {
     fn teb_address_overflow_is_rejected_not_saturated() {
         for tls_base in [u64::MAX, u64::MAX - 0xFFFF, u64::MAX - TEB_OFFSET - 0x1FFF] {
             assert_eq!(
-                layout_regions(&layout(0x2_0001_0000, tls_base)),
+                layout_regions(0x2_0001_0000, tls_base),
                 Err(MemoryError::Overflow),
                 "tls_base {tls_base:#x}"
             );
@@ -389,7 +557,7 @@ mod tests {
         // The highest TEB that fits ends at u64::MAX: an end of 2^64 is not
         // representable, and GuestMemory could not map that range either.
         let top = u64::MAX - TEB_OFFSET - TEB_SIZE as u64;
-        assert!(layout_regions(&layout(0x2_0001_0000, top)).is_ok());
+        assert!(layout_regions(0x2_0001_0000, top).is_ok());
     }
 
     #[test]
@@ -397,11 +565,11 @@ mod tests {
         // TEB at 0x2_0000_8000..0x2_0000_A000 lies inside the stack 0x2_0000_0000..0x2_0001_0000.
         let collide = layout(0x2_0001_0000, 0x1_FFFF_8000);
         assert!(matches!(
-            layout_regions(&collide),
+            layout_regions(collide.stack_top, collide.tls_base),
             Err(MemoryError::OverlappingRegion { .. })
         ));
         // Directly above the stack is fine.
-        assert!(layout_regions(&layout(0x2_0001_0000, 0x2_0000_0000)).is_ok());
+        assert!(layout_regions(0x2_0001_0000, 0x2_0000_0000).is_ok());
     }
 
     #[test]
@@ -424,13 +592,139 @@ mod tests {
     #[test]
     fn teb_fields_are_at_win64_offsets() {
         let l = layout(0x2_0001_0000, 0x3_0000_0000);
-        let (stack_base, teb) = layout_regions(&l).unwrap();
+        let (stack_base, teb) = layout_regions(l.stack_top, l.tls_base).unwrap();
         let mut memory = GuestMemory::new();
-        map_teb(&mut memory, teb, &l, stack_base).unwrap();
+        map_teb(&mut memory, teb, l.stack_top, l.tls_base, stack_base).unwrap();
         assert_eq!(memory.read_u64(teb + 0x08), Ok(0x2_0001_0000));
         assert_eq!(memory.read_u64(teb + 0x10), Ok(0x2_0000_0000));
         assert_eq!(memory.read_u64(teb + 0x30), Ok(teb));
         assert_eq!(memory.read_u64(teb + 0x58), Ok(0x3_0000_0000));
         assert!(memory.read_u8(teb + TEB_SIZE as u64).is_err());
+    }
+
+    #[test]
+    #[ignore = "manual CPU startup profile; run in release mode on an idle host"]
+    fn synthetic_startup_profile() {
+        const TICKET_ADDRESS: u64 = 0x1_5000_3000;
+        profile_startup(
+            "runtime-services",
+            include_bytes!("../../../fixtures/pe/runtime-services.exe"),
+            0x1_5000_0000,
+            |imports| {
+                imports.register("xenora.dll", "fixture_draw", |args, _, memory| {
+                    let ticket_address = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+                    assert_eq!(ticket_address, TICKET_ADDRESS);
+                    assert_eq!(memory.read_u64(ticket_address), Ok(23));
+                    Ok(0x42)
+                });
+            },
+            |result| {
+                assert_eq!(result.bound_imports, 3);
+                assert_eq!(result.tls_callbacks, 1);
+                assert_eq!(result.relocations.applied_dir64, 4);
+                assert_eq!(result.execution.final_state.get(crate::Register::Rax), 0x42);
+            },
+        );
+        // Run the original two-section fixture at its preferred base. Its
+        // CPU-only submission service ends the frame loop after three frames.
+        profile_startup(
+            "frame-loop",
+            include_bytes!("../../../fixtures/pe/frame-loop.exe"),
+            0x1_4000_0000,
+            |imports| {
+                imports.register("xenora.dll", "frame_submit", |args, _, _| {
+                    assert!(args.rcx <= 2);
+                    Ok(u64::from(args.rcx < 2))
+                });
+            },
+            |result| {
+                assert_eq!(result.bound_imports, 1);
+                assert_eq!(result.tls_callbacks, 0);
+                assert_eq!(result.relocations.applied_dir64, 0);
+                assert_eq!(result.execution.final_state.get(crate::Register::Rbx), 3);
+                assert_eq!(result.execution.final_state.get(crate::Register::Rax), 0);
+            },
+        );
+    }
+
+    fn profile_startup(
+        fixture: &str,
+        bytes: &[u8],
+        image_base: u64,
+        register_fixture: impl Fn(&mut ImportRegistry),
+        check: impl Fn(&StartupResult),
+    ) {
+        use crate::services::{ServicesState, SystemClock, register_standard_services};
+        use std::{hint::black_box, sync::Arc, time::Instant};
+
+        const WARMUP: usize = 5;
+        const SAMPLES: usize = 31;
+        const BATCH: usize = 64;
+        const STAGES: [&str; 10] = [
+            "validate_layout",
+            "parse",
+            "map",
+            "relocate",
+            "register_exceptions",
+            "bind_imports",
+            "setup_tls",
+            "setup_execution",
+            "run_tls",
+            "run_entry",
+        ];
+        let mut measurements: [Vec<f64>; STAGES.len()] =
+            std::array::from_fn(|_| Vec::with_capacity(SAMPLES));
+        for sample in 0..WARMUP + SAMPLES {
+            let mut totals = [0.0; STAGES.len()];
+            for _ in 0..BATCH {
+                let mut imports = ImportRegistry::new();
+                register_standard_services(
+                    &mut imports,
+                    Arc::new(ServicesState::new(Arc::new(SystemClock))),
+                );
+                register_fixture(&mut imports);
+                let mut previous = Instant::now();
+                let result = run_startup_with(
+                    black_box(bytes),
+                    StartupLayout {
+                        image_base,
+                        stack_top: 0x2_0001_0000,
+                        tls_base: 0x3_0000_0000,
+                    },
+                    imports,
+                    1_000,
+                    crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+                    |_| {},
+                    |stage| {
+                        let now = Instant::now();
+                        totals[stage as usize] += (now - previous).as_nanos() as f64;
+                        previous = now;
+                    },
+                    DbtEngine::run,
+                )
+                .unwrap_or_else(|error| panic!("{fixture} synthetic startup: {error}"));
+                check(&result);
+                assert_eq!(result.execution.exit_reason, ExitReason::Halt);
+                black_box(result);
+            }
+            if sample >= WARMUP {
+                for (measurements, total) in measurements.iter_mut().zip(totals) {
+                    measurements.push(total / BATCH as f64);
+                }
+            }
+        }
+        for (stage, measurements) in STAGES.into_iter().zip(measurements.iter_mut()) {
+            measurements.sort_by(f64::total_cmp);
+            let mean = measurements.iter().sum::<f64>() / SAMPLES as f64;
+            let variance = measurements
+                .iter()
+                .map(|sample| (sample - mean).powi(2))
+                .sum::<f64>()
+                / (SAMPLES - 1) as f64;
+            println!(
+                "{fixture}/{stage}: n={SAMPLES} batch={BATCH} median_ns={:.1} sample_variance_ns2={variance:.1}",
+                measurements[SAMPLES / 2],
+            );
+        }
     }
 }

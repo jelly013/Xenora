@@ -1,0 +1,29 @@
+[package]
+name = "xenora-acceptance"
+description = "Vertical acceptance workloads, evidence records and runners for Xenora milestones V1 to V9"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xenora-acceptance"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"
+xenora = { path = "../../crates/cli" }
+xenora-loader = { path = "../../crates/loader" }
+xenora-ref = { path = "../../crates/ref" }
+xenora-shader = { path = "../../crates/shader" }
+xenora-xtre = { path = "../../crates/xtre" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLCommandQueue", "MTLDevice"] }
+xenora-metal = { path = "../../crates/metal" }
+xenora-texture = { path = "../../crates/texture" }
